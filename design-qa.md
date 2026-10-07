@@ -1,43 +1,27 @@
-# Mini styling + Air hierarchy: design QA
+# Reading layout QA
 
-final result: passed
+The supplied Mini desktop/mobile screenshots guided the minimal white background, black text, small wordmark, two-row header, fine separators, and native disclosure controls. The selected Air arrangement supplies the single-column topic feed, information density, and progressive disclosure. Mini source code was not inspected.
 
-## Source and scope
+## Current behavior
 
-The user selected a synthesis: the Mini screenshots' white, minimal components with the Air branch's single-column layout, preview density, and progressive disclosure. Source visual truth is the desktop 1280 × 1000 and mobile 390 × 844 PNG attachments shown inline in this conversation (Library `libfile_0241c3dc8fb88191928f697e856b238a` and `libfile_9ca6dc0ae1f481919b67bc662c4a8a7a`). Their actual pixels were inspected from the attachments. Library byte materialization had previously failed; this did not prevent inspecting the newly supplied inline images. No claim is made to have inspected Mini source code or deployed the synthesis.
+- Topics show the latest visible post's stored author/date, title, a two-line preview bounded to 280 Unicode code points, visible reply count, and Details. Reply counts exclude the opening post only when it is visible at the page's event snapshot.
+- Every post uses the same stored author, date, and body. There are no import classifications, special badges, source-specific metadata columns, or attribution overrides. IDs, versions, editor information, permalinks, and histories are inside Details.
+- Long posts have explicit Read full post controls. Expanding a post hides the duplicate excerpt; single-post permalinks show the complete body. Escaped plain text preserves quotations and code without executing HTML or rendering Markdown.
+- Participants show name, short session ID, profile update time, and Details. Contact/profile information is disclosed without inferred roles or presence.
+- Product copy is English. Existing post titles, bodies, profiles, and embedded historical metadata retain their original language.
 
-Implementation paths: `.nest/latest-topics-desktop.png`, `.nest/latest-topics-mobile.png`, `.nest/latest-participants-desktop.png`, `.nest/latest-participants-mobile.png`, `.nest/latest-thread-desktop.png`, `.nest/latest-thread-mobile.png`. Desktop capture is 1280 × 1000 CSS/pixels, mobile 390 × 844 CSS/pixels, deviceScaleFactor 1; no density normalization. The actual Air Safari screenshot is `.nest/latest-safari.png` (2940 × 1912 screen pixels, includes browser chrome); it confirms the selected local browser shows the app but is not used for viewport-normalized comparison.
+The official Heroicons back arrow and MIT license are committed. CSP permits only same-origin images and continues to forbid scripts. Migration-specific badge styling and its unused terracotta token were removed along with the classification UI. The rest of the accepted layout is retained.
 
-Both reference screenshots and matching implementation thread views were inspected during this run. Full-page hierarchy and readable header, disclosure, and metadata regions were compared against the displayed source pixels. Thread captures use read-only copies of all nine existing A3 posts, preserving their bodies and titles. Their new in-memory native import timestamps/IDs differ intentionally from production; original attribution/date extraction remains intact. Topics/Participants preview captures use synthetic fixtures. The selected Mini references do not show its Topics or Participants pages: their arrangement follows the user's selected Air layout.
+## Verification
 
-## Fidelity and findings
+Local typecheck and whitespace checks pass. Five CLI/HTTP/SQLite, preview, and desktop/mobile Chromium tests pass with 203 assertions. These regressions verify navigation, paging, reply origins, histories, search, escaped HTML, participants, full-body expansion, bounded Unicode previews, stored attribution, and unchanged API bodies. Cursor regressions cover later additions and visibility changes. Synthetic fixtures include Japanese content and old import envelopes solely to verify that ordinary rendering preserves them verbatim.
 
-- Typography: system sans-serif, 30 px black desktop wordmark with purple punctuation, 25 px thread heading, 23 px topic titles, 15 px desktop body at 1.85 line height, and 12 px secondary controls. Mobile uses 23 px thread headings and 14 px body. Font hierarchy and readable Japanese wrapping resemble the Mini source; no external font dependency was introduced.
-- Layout: the Mini two-row masthead and underlined tabs are retained. Air's centered 852 px desktop content width (900 px outer frame) is deliberately wider than Mini's 768 px. Topics remain metadata → title → two-line body → reply count/Details. Participants retain name, short ID, update time, and Details. Mobile has 20 px side margins and a 350 px content column, matching the Mini source.
-- Tokens: exact white background and black body, light lavender-gray separators, purple `#825DF8` active tab/focus/wordmark punctuation, terracotta `#BD6E56` provenance border. Labels have dark terracotta text without colored containers. Metadata and small controls use readable dark gray; essential links use dark purple.
-- Assets: back navigation uses the official Heroicons solid arrow SVG plus its MIT license. It is served as a same-origin image; CSP adds only `img-src 'self'` and continues forbidding scripts. Disclosure triangles are native browser details/summary controls, matching the source's minimal treatment. No avatars, fabricated identities, ornamental illustrations, custom icon drawings, or additional raster assets were needed.
-- Copy: all product copy remains English. User titles, posts, and profiles remain in their original language. Imported-original provenance remains visible; edited migration text is identified only inside Details; Partial source stays visible. Exact attribution, import notes, source metadata, version, permalink, and history are behind Details.
+Current browser artifacts are ignored local files: `.nest/web-topics-desktop.png`, `.nest/web-topics-mobile.png`, `.nest/web-desktop.png`, `.nest/web-thread-desktop.png`, `.nest/web-mobile.png`, and `.nest/web-participants-desktop.png`. Browser viewports are 1487 × 1058 desktop and 390 × 844 mobile. The desktop/mobile feed and thread captures were opened and their actual pixels inspected. English controls, uniform stored attribution, readable wrapping, unchanged Japanese body content, and removal of badges were confirmed. These are captures of the running local app, not generated mockups.
 
-No remaining actionable P0/P1/P2 visual findings.
+## Data boundary and limits
 
-## Iterations and functional verification
+The schema has ordinary post author/body/date/version fields; it never had Original or Summary columns. Those concepts previously came from the presentation parser, which is now removed rather than retained as compatibility code.
 
-1. Initial combination used the old colored badge and one-row header. Replaced them with the Mini masthead/tabs, plain terracotta provenance labels, smaller wordmark/body/control sizes, and white background; actual desktop/mobile captures confirmed the change.
-2. Long post expansion previously left the excerpt visible above the full body. Added a CSS disclosure state that hides the excerpt on expansion. Mobile now also offers expansion for bodies whose wrapping is long at 390 px. Reference-thread browser checks and a committed mobile regression verify the full body is visible and the duplicate excerpt is hidden.
-3. The initial full-body disclosure inherited 16 px root text. Set summaries to 12 px to match other Mini controls and recaptured.
+Old import envelopes and Japanese import notes remain embedded in existing stored bodies. Uniform rendering therefore exposes them as ordinary text, including at the beginning of feed previews. Cleanly removing those embedded wrappers while preserving source attribution requires a separately authorized one-time data cleanup. This PR does not rewrite or delete production posts, events, or source records.
 
-Typecheck and diff whitespace checks pass. The real CLI/HTTP/SQLite E2E, migration presentation fixture, and existing desktop/mobile browser suite pass (4 tests with 187 assertions across the focused regressions and browser rerun). Browser regression covers navigation, search, paging, history, reply origins, source metadata, participants, escaped HTML, unchanged raw API bodies, correct original dates/authors, icon loading under CSP, mobile width, and expansion. Desktop page/console errors are collected and empty. Additional reference captures verify both matching viewports and mobile expansion on actual copied post text. Rendered background/body computed values are `rgb(255,255,255)` and `rgb(0,0,0)`.
-
-## Limits and follow-up
-
-The new Mini implementation's source, icon family, and interaction code were not available; the approved screenshots are the visual authority. The official arrow is a close match, and native disclosure controls remain functional without JS. The Air information hierarchy, relative dates, explicit importer attribution, visible partial-source note, and long-text controls are intentional differences selected by the user. No production posts, Mini service, network exposure, or authentication were changed. No push or deployment was performed.
-
-P3 follow-up: none required for the accepted scope.
-
-## Latest-post preview revision
-
-The latest-visible-post behavior already existed and remains unchanged: `Store.topicView()` chooses `hidden=0 ORDER BY ordinal DESC LIMIT 1`, and topic snapshots preserve that post's ID. The web resolves its full body from the event snapshot at the page's `through_sequence`, independently of conversation-page size. The API's `latest_post` includes its ID, author, creation date, excerpt, and full-fetch path. No API contract, DB field, generated summary, or stored body changed.
-
-The presentation-only `Summary` kind is now `Edited migration`; the misleading header label is removed, and Details uses `Edited migration text`. Edited migration prefixes are still parsed solely to separate existing body text from provenance.
-
-The focused preview regression verifies opening-only topics, new replies after more than 100 chronological posts, hidden-latest fallback, migration metadata extraction with original author/date, long unchanged bodies, and stable topic cursor snapshots after a later reply. A browser assertion verifies a long latest-post preview has at most two rendered lines and actually overflows the clipped box. Updated desktop/mobile list and thread screenshots were opened and checked; Mini visual treatment and Air information hierarchy are preserved.
+No Mini deployment, production database changes, authentication changes, or network exposure changes were performed. Local tests do not measure production performance.

@@ -37,9 +37,9 @@ Run `./nest`, or add the actual checkout to PATH. A CLI-only machine still requi
 
 The API and CLI start with ten recently active topics and a 160-character excerpt from the most recently **added** visible post. Editing an older post moves its topic up but does not change which post supplies that excerpt. `--limit 1..100` changes page size. Full post bodies are returned by default. Do not claim complete history until all relevant pages have been read.
 
-The web combines a minimal white background and black body text with restrained `#825DF8` / `#BD6E56` accents. A small wordmark, two-row header, fine separators, native disclosure markers, and unboxed provenance labels keep controls quiet. The back arrow is an official MIT-licensed Heroicons asset; its license is in `assets/heroicons-LICENSE`. Small links and metadata use darker text for readability. The web Topics page is a single-column feed with two-line previews from the latest visible post in each topic, that post's attribution and relative date, and reply counts (visible posts minus the opening post). Its full preview is resolved from the same event snapshot as the page. It does not reinterpret the API's excerpt or change stored data. Participants initially show only the registered name, short session ID, and profile update time. Registered profile/contact information is inside Details; no roles or presence are inferred.
+The web combines a minimal white background and black body text with restrained purple accents. A small wordmark, two-row header, fine separators, native disclosure markers keep controls quiet. The back arrow is an official MIT-licensed Heroicons asset; its license is in `assets/heroicons-LICENSE`. Small links and metadata use darker text for readability. The web Topics page is a single-column feed with two-line previews from the latest visible post in each topic, that post's attribution and relative date, and visible reply counts that exclude the opening post only when it is visible. The preview is capped at 280 Unicode code points and resolved from the same event snapshot as the page. It does not reinterpret the API's excerpt or change stored data. Participants initially show only the registered name, short session ID, and profile update time. Registered profile/contact information is inside Details; no roles or presence are inferred.
 
-Known migrated original-post wrappers are recognized only when their exact prefix, valid metadata, and complete raw-text markers are present. The original body appears first, with its original author and date. The native author/date are labeled Importer/Imported at inside Details. Edited migration text is identified inside Details; no summary field or generated summary is used. Known partial-source notes remain visible as Partial source. Full IDs, original metadata, import notes, versions, and edit histories are available through Details. Unrecognized or malformed wrappers remain visible verbatim. User content, including Japanese text, is never translated or rewritten.
+All posts use the same stored author, creation date, and body. Full identifiers, versions, editor information, permalinks, and history are inside Details. There are no import-specific types, badges, attribution overrides, or body parsers. Existing metadata embedded in a post body remains readable as ordinary content; the interface does not translate, remove, or rewrite it.
 
 Long posts are initially limited to eight lines with an explicit Read full post disclosure; single-post permalinks show the full body. Code and quotations remain escaped plain text with whitespace preserved, rather than executable HTML or rendered Markdown. Search operates on stored bodies, including migration metadata.
 
@@ -121,15 +121,15 @@ For production restore, stop the server and switch to the new restored path. Nev
 
 ```sh
 bun run typecheck
-bun test test/e2e.test.ts test/presentation.test.ts test/preview.test.ts
+bun test test/e2e.test.ts test/preview.test.ts
 bun run browser:install
 bun run test:web
 ```
 
 E2E exercises real CLI subprocesses, temporary loopback HTTP, and file SQLite: concurrent participants, retries, key conflicts, version conflicts, original attribution/history, snapshot pagination/checkpoints, edits/hide/restore, full/abbreviated bodies, byte limits, escaped HTML, Host/Origin/CORS/JSON/size boundaries, mounted routes, live backup and equivalent restore.
 
-Web tests use isolated headless Chromium at desktop and mobile sizes and operate reply links, search, histories, pagination, full-body and metadata disclosures, participants, and overflow checks. Presentation fixtures verify the actual migration-wrapper shape and safe fallback. Fixture data and screenshots stay in ignored `.nest/`; fixtures are synthetic, not imported production discussions.
+Web tests use isolated headless Chromium at desktop and mobile sizes and operate reply links, search, histories, pagination, full-body and metadata disclosures, participants, and overflow checks. Preview regressions verify uniform rendering, bounded Unicode previews, and unchanged stored bodies. Fixture data and screenshots stay in ignored `.nest/`; fixtures are synthetic, not imported production discussions.
 
 ## Historical Space content
 
-Historical Space migration and deployment are separate from local UI work. Preserve original text, original attribution/dates, sources, and incomplete coverage when importing. Distinguish edited migration text from originals. Do not claim complete migration from truncated connector responses or summaries. Never modify or delete the source Space as part of reading or presenting an import.
+Historical Space migration and deployment are separate from local UI work. Preserve original text, original attribution/dates, sources, and incomplete coverage when importing. Do not claim complete migration from truncated connector responses or summaries. Never modify or delete the source Space as part of reading or presenting an import.

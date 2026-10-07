@@ -31,9 +31,10 @@ test('topic previews use the latest visible post across conversation pages and t
     const stored = '移行原文（本文は無編集）\n' + JSON.stringify(metadata,null,2) + '\n\n--- 原文開始 ---\n' + body + '\n--- 原文終了 ---';
     const migrated = store.createPost(topic.topic.id,stored,'importer',null);
     const migratedHtml = await html();
-    expect(preview(migratedHtml)).toBe(body.slice(0, 280) + '…');
-    expect(migratedHtml).toContain('Original author');
-    expect(migratedHtml).toContain(`dateTime="${metadata.original_created_at}"`);
+    expect(preview(migratedHtml)).toBe(Bun.escapeHTML(stored.slice(0, 280)) + '…');
+    expect(migratedHtml).toContain('title="importer"');
+    expect(migratedHtml).not.toContain('class="badge"');
+    expect(migratedHtml).toContain(`dateTime="${migrated.created_at}"`);
     expect((await (await read(`/api/posts/${migrated.id}`)).json()).body).toBe(stored);
 
     store.createTopic('Newer topic','Newer opening.','another-author');
@@ -41,15 +42,15 @@ test('topic previews use the latest visible post across conversation pages and t
     expect(first.has_more).toBe(true);
     store.createPost(topic.topic.id,'Added after the snapshot.','future-author',null);
     const continuation = `?limit=1&cursor=${encodeURIComponent(first.cursor)}`;
-    expect(preview(await html(continuation))).toBe(body.slice(0, 280) + '…');
+    expect(preview(await html(continuation))).toBe(Bun.escapeHTML(stored.slice(0, 280)) + '…');
     expect((await (await read('/api/topics' + continuation)).json()).items[0].latest_post.id).toBe(migrated.id);
 
     const edited = '編集済み移行文（原文と区別）\nExisting edited text.\n\n移行者: importer\n取得全体truncated=true。';
     store.createPost(topic.topic.id,edited,'importer',null);
     const editedHtml = await html();
-    expect(preview(editedHtml)).toBe('Existing edited text.');
+    expect(preview(editedHtml)).toBe(edited);
     expect(editedHtml).not.toContain('Summary');
-    expect(editedHtml).toContain('Edited migration text');
+    expect(editedHtml).not.toContain('<dt>Content type</dt>');
   } finally {store.close();}
 });
 
@@ -104,10 +105,10 @@ test('Unicode and migrated previews are bounded while full body access stays int
     const stored = '移行原文（本文は無編集）\n' + JSON.stringify(metadata) + '\n\n--- 原文開始 ---\n' + body + '\n--- 原文終了 ---';
     const migrated = store.createPost(topic.topic.id,stored,'importer',null);
     const migratedHtml = await (await read('/')).text();
-    expect(preview(migratedHtml)).toBe(prefix + '…');
+    expect(preview(migratedHtml)).toBe(Bun.escapeHTML([...stored].slice(0, 280).join('')) + '…');
     expect(migratedHtml).not.toContain('全文末尾の証拠');
-    expect(await (await read(`/topics/${topic.topic.id}`)).text()).toContain(body);
-    expect(await (await read(`/posts/${migrated.id}`)).text()).toContain(body);
+    expect(await (await read(`/topics/${topic.topic.id}`)).text()).toContain(Bun.escapeHTML(stored));
+    expect(await (await read(`/posts/${migrated.id}`)).text()).toContain(Bun.escapeHTML(stored));
     expect((await (await read(`/api/posts/${migrated.id}`)).json()).body).toBe(stored);
   } finally {store.close();}
 });
