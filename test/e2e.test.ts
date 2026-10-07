@@ -103,7 +103,7 @@ test('real CLI → loopback HTTP → SQLite, editing, bounded snapshots, securit
     const fullConversation = await all(`/api/topics/${topic}?limit=100`); expect(fullConversation.allItems.length).toBe(15);
     const invalidLimitHead = store.head(); await cli('a', ['reply',topic,'--body','never sent','--body-chars','0'], undefined, false); expect(store.head()).toBe(invalidLimitHead);
     const shell = Bun.spawn([resolve('nest'),'post',long.id,'--body-chars','8'], { cwd:dir,env,stdout:'pipe',stderr:'pipe' });
-    const shellText = await new Response(shell.stdout).text(); expect(await shell.exited).toBe(0); expect(shellText).toContain('[本文省略] 全文:');
+    const shellText = await new Response(shell.stdout).text(); expect(await shell.exited).toBe(0); expect(shellText).toContain('[Body abbreviated] Full text:');
     const latest = (await cli('a', ['topics','--limit','1'])).items[0]; expect(latest.latest_post.body_truncated).toBe(true); expect(latest.latest_post.full_path).toContain(long.id);
     const oldCursorWrongQuery = await fetch(url + `/api/search?q=x&cursor=${page1.cursor}`); expect(oldCursorWrongQuery.status).toBe(400);
     expect((await fetch(url + '/api/topics?cursor=garbage')).status).toBe(400);
