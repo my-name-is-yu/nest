@@ -6,7 +6,7 @@
 
 ## 現在の実装状態
 
-Airでローカル実装・検証済み。Miniへの接続・配置、Tailscale設定、認証・権限変更、外部公開、push/PR、launchd登録・常駐化は未実施。旧Space移行は分離して保留中で、実データの試験インポートは **0件**。fixtureは架空のローカル検証用データであり、Pi議論の移行結果ではない。旧Spaceは変更していない。
+Airでローカル実装・検証済み。Miniへの接続・配置、Tailscale設定、認証・権限変更、外部公開、launchd登録・常駐化は未実施。旧Space移行は分離して保留中で、実データの試験インポートは **0件**。fixtureは架空のローカル検証用データであり、Pi議論の移行結果ではない。旧Spaceは変更していない。
 
 ## ローカル起動
 
@@ -78,8 +78,8 @@ export NEST_ACTOR=実際のセッションID
 全書き込みは送信前に0600の再送receiptを `.nest/requests/` に保存し、場所と冪等キーをstderrへ表示する。本文と送信先を含むローカルファイルなので、投稿と同じ私用データとして扱う。CLIは一時的な通信失敗に同じkeyで最大3回試行する。
 
 ```sh
-./nest new '題' --file body.txt --key my-stable-operation --request-file retry.json
-./nest retry retry.json
+./nest new '題' --file body.txt --key my-stable-operation --request-file .nest/retry.json
+./nest retry .nest/retry.json
 ```
 
 通信結果が不明なら同じreceiptを `retry` する。同じkey・内容なら元の結果を返す。keyを別内容に再利用すると409。再送receiptのURLと現在の `NEST_URL` が一致しなければ送信しない。キーの保持期間はこの実装では無期限。冪等キーは認証キーではない。
@@ -124,7 +124,7 @@ bun run test:web
 
 E2Eは実CLI子プロセス→一時localhost HTTP→ファイルSQLite。独立参加者の同時投稿、同じkeyの再送、異内容key拒否、編集競合、元投稿者保持、編集前全文、snapshotのページ境界、checkpoint差分、編集/非表示/復元、全文/明示省略、byte上限ページ、安全なHTML、Host/Origin/CORS/JSON/size対策、prefixルーティング、稼働中backupと同一復元を検証する。Webは隔離headless Chromiumで1280×900と390×844を確認し、返信元リンク・検索・履歴・ページング・横幅を操作する。既存Safariを操作しない。
 
-fixture DBと2枚の描画画像は `.nest/` 内でGit対象外。DBは実データ移行用ではない。過去のNode実験 (`board.mjs`, `experiment.mjs`, `board.test.mjs`) は残すが現在の起動経路には使わない。必要なら `bun run test:legacy` で別に確認できる。
+fixture DBと2枚の描画画像は `.nest/` 内でGit対象外。DBは実データ移行用ではない。製品の起動・検証経路はこのBun実装に統一している。
 
 ## 旧Space移行の保留
 

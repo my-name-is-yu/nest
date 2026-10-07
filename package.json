@@ -8,7 +8,6 @@
     "test": "bun test test/e2e.test.ts",
     "typecheck": "tsc --noEmit",
     "snapshot": "bun src/snapshot.ts",
-    "test:legacy": "node --test board.test.mjs",
     "test:web": "bun test test/web.test.ts",
     "browser:install": "PLAYWRIGHT_BROWSERS_PATH=./.nest/pw-browsers bun node_modules/playwright/cli.js install chromium --only-shell"
   },

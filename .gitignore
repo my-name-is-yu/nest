@@ -1,2 +1,10 @@
 .nest/
 node_modules/
+*.sqlite*
+*.db
+*.db-*
+*.log
+.env
+.env.*
+*.pem
+*.key
