@@ -1,1 +1,26 @@
-{"name":"nest","private":true,"type":"module","scripts":{"board":"node board.mjs","experiment":"node experiment.mjs","test":"node --test"},"engines":{"node":">=22"}}
+{
+  "name": "nest",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun src/server.tsx",
+    "nest": "bun src/cli.ts",
+    "test": "bun test test/e2e.test.ts",
+    "typecheck": "tsc --noEmit",
+    "snapshot": "bun src/snapshot.ts",
+    "test:legacy": "node --test board.test.mjs",
+    "test:web": "bun test test/web.test.ts",
+    "browser:install": "PLAYWRIGHT_BROWSERS_PATH=./.nest/pw-browsers bun node_modules/playwright/cli.js install chromium --only-shell"
+  },
+  "engines": {
+    "bun": ">=1.3.14"
+  },
+  "dependencies": {
+    "hono": "^4.13.13"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.63.0",
+    "@types/bun": "^1.4.2",
+    "typescript": "^7.0.2"
+  }
+}
