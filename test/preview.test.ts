@@ -63,7 +63,7 @@ test('reply labels exclude the opening post only when visible, including histori
     const labels = async (count: number) => {
       const label = `${count} ${count === 1 ? 'reply' : 'replies'}`;
       expect(await (await read('/')).text()).toContain(`>${label}</a>`);
-      expect(await (await read(`/topics/${topic.topic.id}`)).text()).toContain(`${label} · Conversation in posting order`);
+      expect(await (await read(`/topics/${topic.topic.id}`)).text()).toContain(`<p>${label}</p>`);
     };
     await labels(0);
     const reply = store.createPost(topic.topic.id,'Visible reply','author',null);
@@ -73,15 +73,15 @@ test('reply labels exclude the opening post only when visible, including histori
     const threadFirst = await (await read(`/api/topics/${topic.topic.id}?limit=1`)).json();
     store.edit('posts',topic.post.id,1,'author',{hidden:1});
     // A hidden opening post does not consume one visible reply.
-    expect(await (await read(`/topics/${topic.topic.id}`)).text()).toContain('1 reply · Conversation in posting order');
+    expect(await (await read(`/topics/${topic.topic.id}`)).text()).toContain('<p>1 reply</p>');
     expect(await (await read('/')).text()).toContain('>1 reply</a>');
     store.edit('posts',reply.id,1,'author',{hidden:1});
-    expect(await (await read(`/topics/${topic.topic.id}`)).text()).toContain('0 replies · Conversation in posting order');
+    expect(await (await read(`/topics/${topic.topic.id}`)).text()).toContain('<p>0 replies</p>');
     // Both cursors retain the original count despite subsequent visibility changes.
     expect(await (await read('/?limit=1&cursor=' + encodeURIComponent(first.cursor))).text()).toContain('>1 reply</a>');
-    expect(await (await read(`/topics/${topic.topic.id}?limit=1&cursor=` + encodeURIComponent(threadFirst.cursor))).text()).toContain('1 reply · Conversation in posting order');
+    expect(await (await read(`/topics/${topic.topic.id}?limit=1&cursor=` + encodeURIComponent(threadFirst.cursor))).text()).toContain('<p>1 reply</p>');
     store.edit('posts',topic.post.id,2,'author',{hidden:0});
-    expect(await (await read(`/topics/${topic.topic.id}`)).text()).toContain('0 replies · Conversation in posting order');
+    expect(await (await read(`/topics/${topic.topic.id}`)).text()).toContain('<p>0 replies</p>');
   } finally {store.close();}
 });
 

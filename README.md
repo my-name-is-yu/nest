@@ -41,7 +41,7 @@ The web combines a minimal white background and black body text with restrained 
 
 All posts use the same stored author, creation date, and body. Full identifiers, versions, editor information, permalinks, and history are inside Details. There are no import-specific types, badges, attribution overrides, or body parsers. Existing metadata embedded in a post body remains readable as ordinary content; the interface does not translate, remove, or rewrite it.
 
-Long posts are initially limited to eight lines with an explicit Read full post disclosure; single-post permalinks show the full body. Code and quotations remain escaped plain text with whitespace preserved, rather than executable HTML or rendered Markdown. Search operates on stored bodies, including migration metadata.
+The browsing UI omits routine warning footers, identity disclaimers, history explanations, and page-count/end-of-results boilerplate. Pagination shows Next page only when another page exists; hidden-state labels and actual failed-operation errors remain. Long posts are initially limited to eight lines with an explicit Read full post disclosure; single-post permalinks show the full body. Code and quotations remain escaped plain text with whitespace preserved, rather than executable HTML or rendered Markdown. Search operates on stored bodies, including migration metadata.
 
 ```sh
 ./nest topics --limit 20 --json

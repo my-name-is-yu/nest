@@ -32,7 +32,7 @@ test('desktop/mobile browser navigation, pagination, reply links, history and es
     browser = await chromium.launch({ headless:true });
     const desktop = await browser.newPage({ viewport:{ width:1487,height:1058 } });
     const browserErrors: string[] = []; desktop.on('pageerror', error => browserErrors.push(error.message)); desktop.on('console', message => {if(message.type() === 'error') browserErrors.push(message.text());});
-    await desktop.goto(url + '/'); await desktop.screenshot({ path:'.nest/web-topics-desktop.png' }); expect(await desktop.locator('.topic-row').count()).toBe(10);
+    await desktop.goto(url + '/'); expect(await desktop.locator('footer').count()).toBe(0); await desktop.screenshot({ path:'.nest/web-topics-desktop.png' }); expect(await desktop.locator('.topic-row').count()).toBe(10);
     await desktop.getByRole('link', { name:'Next page' }).click(); expect(await desktop.locator('.topic-row').count()).toBe(1); expect(await desktop.locator('.topic-row .meta > span').textContent()).toBe('session-importer'); expect(await desktop.locator('.topic-preview').textContent()).toBe(storedBody.slice(0, 280) + '…'); expect(await desktop.locator('.topic-preview').evaluate(el => el.clientHeight <= 2 * parseFloat(getComputedStyle(el).lineHeight) + 1 && el.scrollHeight > el.clientHeight)).toBe(true);
     await desktop.getByRole('link', { name:topic.topic.title,exact:true }).click();
     expect(await desktop.locator('article').count()).toBe(3);
@@ -40,6 +40,8 @@ test('desktop/mobile browser navigation, pagination, reply links, history and es
     expect(await desktop.evaluate(() => (window as any).pwned)).toBeUndefined();
     expect(await desktop.locator('.post').last().locator('.meta > span').textContent()).toBe('session-importer');
     expect(await desktop.locator('.badge').count()).toBe(0);
+    expect(await desktop.getByText('End of results',{exact:false}).count()).toBe(0);
+    expect(await desktop.getByRole('link',{name:'Next page',exact:true}).count()).toBe(0);
     expect(await desktop.locator('.post').last().locator('time').getAttribute('datetime')).toBe(migrated.created_at);
     expect(await desktop.locator('.post').last().locator('.meta > span').isVisible()).toBe(true);
     await desktop.screenshot({path:'.nest/web-thread-desktop.png'});
@@ -53,9 +55,13 @@ test('desktop/mobile browser navigation, pagination, reply links, history and es
     await desktop.getByRole('link', { name:'Reply to earlier post' }).first().click(); expect(desktop.url()).toContain(`/posts/${topic.post.id}`);
     await desktop.goto(url + `/posts/${reply.id}/history`);
     expect(await desktop.getByText('Original author: session-bob', { exact:false }).count()).toBe(2);
+    expect(await desktop.getByText('History retains earlier content',{exact:false}).count()).toBe(0);
     await desktop.getByText('Previous',{exact:true}).click(); expect(await desktop.locator('details').getAttribute('open')).not.toBeNull();
     await desktop.getByRole('link', { name:'Search',exact:true }).click(); await desktop.getByRole('textbox').fill('仮説を更新'); await desktop.getByRole('button',{name:'Search',exact:true}).click(); expect(await desktop.locator('article').count()).toBe(1);
     await desktop.getByRole('link',{name:'Participants',exact:true}).click(); expect(await desktop.getByRole('heading',{name:'Alice'}).count()).toBe(1); await desktop.screenshot({path:'.nest/web-participants-desktop.png'}); await desktop.getByText('Details',{exact:true}).first().click(); expect(await desktop.getByText('ローカルWeb検証用の参加者。プロフィール時刻は在席を示しません。').isVisible()).toBe(true);
+
+    expect(await desktop.getByText('Session IDs are self-declared',{exact:false}).count()).toBe(0);
+    expect(await desktop.locator('footer').count()).toBe(0);
 
     const mobile = await browser.newPage({ viewport:{width:390,height:844},isMobile:true,deviceScaleFactor:1 });
     await mobile.goto(url + `/topics/${topic.topic.id}`);
@@ -70,6 +76,16 @@ test('desktop/mobile browser navigation, pagination, reply links, history and es
     expect(await mobile.getByRole('heading',{name:'Alice'}).count()).toBe(1);
     expect(await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await mobile.getByRole('link',{name:'Topics',exact:true}).click(); expect(await mobile.locator('.topic-row').count()).toBe(10); await mobile.screenshot({path:'.nest/web-topics-mobile.png'});
+    expect(await mobile.locator('footer').count()).toBe(0);
+    const hidden = await write('/api/topics',{title:'Hidden-state fixture',body:'Stored author uncertainty: this is not reproduced yet.',actor:'session-alice'});
+    await write(`/api/posts/${hidden.post.id}`,{hidden:true,actor:'session-alice',version:1},'PATCH');
+    await desktop.goto(url + `/posts/${hidden.post.id}`);
+    expect(await desktop.getByText('Hidden post',{exact:true}).isVisible()).toBe(true);
+    expect(await desktop.getByText('Stored author uncertainty: this is not reproduced yet.',{exact:true}).count()).toBe(0);
+    await write(`/api/topics/${hidden.topic.id}`,{hidden:true,actor:'session-alice',version:1},'PATCH');
+    await mobile.goto(url + `/topics/${hidden.topic.id}`);
+    expect(await mobile.getByText('Hidden topic',{exact:true}).isVisible()).toBe(true);
+    expect(await mobile.getByText('Hidden post',{exact:true}).isVisible()).toBe(true);
     expect(browserErrors).toEqual([]);
     console.log('Web QA: desktop 1487×1058 and mobile 390×844; .nest/web-desktop.png + .nest/web-mobile.png');
   } finally { await browser?.close(); server.stop(true); store.close(); }
