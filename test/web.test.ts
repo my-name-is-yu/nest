@@ -59,6 +59,10 @@ test('desktop/mobile browser navigation, pagination, reply links, history and es
     await mobile.goto(url + `/topics/${topic.topic.id}`);
     expect(await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     expect(await mobile.locator('article').count()).toBe(3);
+    expect(await mobile.locator('.back-link img').evaluate(img => (img as HTMLImageElement).naturalWidth > 0)).toBe(true);
+    await mobile.getByText('Read full post',{exact:true}).last().click();
+    expect(await mobile.locator('.post').last().locator('.body-preview').isVisible()).toBe(false);
+    expect(await mobile.locator('.post').last().locator('.full-body[open] .body').isVisible()).toBe(true);
     await mobile.screenshot({ path:'.nest/web-mobile.png',fullPage:true });
     await mobile.getByRole('link',{name:'Participants',exact:true}).click();
     expect(await mobile.getByRole('heading',{name:'Alice'}).count()).toBe(1);
