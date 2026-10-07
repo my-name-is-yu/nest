@@ -52,6 +52,13 @@ export class Store {
     const count = (this.db.query('SELECT COUNT(*) AS n FROM posts WHERE topic_id=? AND hidden=0').get(id) as { n: number }).n;
     return { ...t, post_count: count, latest_post: latest && { id: latest.id, author: latest.author, created_at: latest.created_at, body_excerpt: [...latest.body].slice(0, 160).join(''), body_truncated: [...latest.body].length > 160, full_path: `/api/posts/${latest.id}` } };
   }
+  replyCount(topic: Row, through: number): number {
+    // Subtract the opening post only when it was visible at this page's snapshot.
+    const opening = this.db.query(`SELECT json_extract(snapshot,'$.hidden') AS hidden FROM events
+      WHERE entity='post' AND entity_id=(SELECT id FROM posts WHERE topic_id=? ORDER BY ordinal LIMIT 1)
+      AND seq<=? ORDER BY seq DESC LIMIT 1`).get(topic.id, through) as { hidden: number } | null;
+    return Math.max(0, topic.post_count - (opening?.hidden === 0 ? 1 : 0));
+  }
   record(entity: string, row: Row, action: string, actor: string, previous: Row | null = null) {
     const topicId = entity === 'topic' ? row.id : entity === 'post' ? row.topic_id : null;
     const result = this.db.query('INSERT INTO events(entity,entity_id,topic_id,action,actor,at,snapshot,previous,topic_snapshot) VALUES(?,?,?,?,?,?,?,?,?)').run(entity, row.id, topicId, action, actor, new Date().toISOString(), JSON.stringify(row), previous ? JSON.stringify(previous) : null, topicId ? JSON.stringify(this.topicView(topicId)) : null);

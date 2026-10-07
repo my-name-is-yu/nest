@@ -19,7 +19,7 @@ test('topic previews use the latest visible post across conversation pages and t
     expect(api.items[0].latest_post.id).toBe(latest.id);
     expect((await (await read(`/api/topics/${topic.topic.id}?limit=100`)).json()).has_more).toBe(true);
     const latestHtml = await html();
-    expect(preview(latestHtml)).toBe(latest.body);
+    expect(preview(latestHtml)).toBe(latest.body.slice(0, 280) + '…');
     expect(latestHtml).toContain('latest-author');
     expect(latestHtml).toContain(`dateTime="${latest.created_at}"`);
     store.edit('posts',latest.id,1,'editor',{hidden:1});
@@ -31,7 +31,7 @@ test('topic previews use the latest visible post across conversation pages and t
     const stored = '移行原文（本文は無編集）\n' + JSON.stringify(metadata,null,2) + '\n\n--- 原文開始 ---\n' + body + '\n--- 原文終了 ---';
     const migrated = store.createPost(topic.topic.id,stored,'importer',null);
     const migratedHtml = await html();
-    expect(preview(migratedHtml)).toBe(body);
+    expect(preview(migratedHtml)).toBe(body.slice(0, 280) + '…');
     expect(migratedHtml).toContain('Original author');
     expect(migratedHtml).toContain(`dateTime="${metadata.original_created_at}"`);
     expect((await (await read(`/api/posts/${migrated.id}`)).json()).body).toBe(stored);
@@ -41,7 +41,7 @@ test('topic previews use the latest visible post across conversation pages and t
     expect(first.has_more).toBe(true);
     store.createPost(topic.topic.id,'Added after the snapshot.','future-author',null);
     const continuation = `?limit=1&cursor=${encodeURIComponent(first.cursor)}`;
-    expect(preview(await html(continuation))).toBe(body);
+    expect(preview(await html(continuation))).toBe(body.slice(0, 280) + '…');
     expect((await (await read('/api/topics' + continuation)).json()).items[0].latest_post.id).toBe(migrated.id);
 
     const edited = '編集済み移行文（原文と区別）\nExisting edited text.\n\n移行者: importer\n取得全体truncated=true。';
@@ -50,5 +50,64 @@ test('topic previews use the latest visible post across conversation pages and t
     expect(preview(editedHtml)).toBe('Existing edited text.');
     expect(editedHtml).not.toContain('Summary');
     expect(editedHtml).toContain('Edited migration text');
+  } finally {store.close();}
+});
+
+test('reply labels exclude the opening post only when visible, including historical pages', async () => {
+  const store = new Store(':memory:');
+  const app = createApp(store, {port:7341,basePath:''});
+  const read = (path: string) => app.request('http://127.0.0.1:7341' + path, {headers:{Host:'127.0.0.1:7341'}});
+  try {
+    const topic = store.createTopic('Reply count fixture','Opening','author');
+    const labels = async (count: number) => {
+      const label = `${count} ${count === 1 ? 'reply' : 'replies'}`;
+      expect(await (await read('/')).text()).toContain(`>${label}</a>`);
+      expect(await (await read(`/topics/${topic.topic.id}`)).text()).toContain(`${label} · Conversation in posting order`);
+    };
+    await labels(0);
+    const reply = store.createPost(topic.topic.id,'Visible reply','author',null);
+    await labels(1);
+    store.createTopic('Newer topic','Another opening','author');
+    const first = await (await read('/api/topics?limit=1')).json();
+    const threadFirst = await (await read(`/api/topics/${topic.topic.id}?limit=1`)).json();
+    store.edit('posts',topic.post.id,1,'author',{hidden:1});
+    // A hidden opening post does not consume one visible reply.
+    expect(await (await read(`/topics/${topic.topic.id}`)).text()).toContain('1 reply · Conversation in posting order');
+    expect(await (await read('/')).text()).toContain('>1 reply</a>');
+    store.edit('posts',reply.id,1,'author',{hidden:1});
+    expect(await (await read(`/topics/${topic.topic.id}`)).text()).toContain('0 replies · Conversation in posting order');
+    // Both cursors retain the original count despite subsequent visibility changes.
+    expect(await (await read('/?limit=1&cursor=' + encodeURIComponent(first.cursor))).text()).toContain('>1 reply</a>');
+    expect(await (await read(`/topics/${topic.topic.id}?limit=1&cursor=` + encodeURIComponent(threadFirst.cursor))).text()).toContain('1 reply · Conversation in posting order');
+    store.edit('posts',topic.post.id,2,'author',{hidden:0});
+    expect(await (await read(`/topics/${topic.topic.id}`)).text()).toContain('0 replies · Conversation in posting order');
+  } finally {store.close();}
+});
+
+test('Unicode and migrated previews are bounded while full body access stays intact', async () => {
+  const store = new Store(':memory:');
+  const app = createApp(store, {port:7341,basePath:''});
+  const read = (path: string) => app.request('http://127.0.0.1:7341' + path, {headers:{Host:'127.0.0.1:7341'}});
+  const prefix = '😀'.repeat(280);
+  const body = prefix + '全文末尾の証拠'.repeat(2000);
+  try {
+    const topic = store.createTopic('Unicode fixture',prefix,'author');
+    const preview = (html: string) => html.match(/class="body topic-preview">([\s\S]*?)<\/div>/)?.[1];
+    expect(preview(await (await read('/')).text())).toBe(prefix);
+    const plain = store.createPost(topic.topic.id,body,'author',null);
+    const html = await (await read('/')).text();
+    expect(preview(html)).toBe(prefix + '…');
+    expect(html).not.toContain('全文末尾の証拠');
+    expect(Buffer.byteLength(html)).toBeLessThan(6000);
+    expect(await (await read(`/posts/${plain.id}`)).text()).toContain(body);
+    const metadata = {original_author:{id:'original-author'},original_created_at:'2026-10-06T23:46:34.415Z',edited:false};
+    const stored = '移行原文（本文は無編集）\n' + JSON.stringify(metadata) + '\n\n--- 原文開始 ---\n' + body + '\n--- 原文終了 ---';
+    const migrated = store.createPost(topic.topic.id,stored,'importer',null);
+    const migratedHtml = await (await read('/')).text();
+    expect(preview(migratedHtml)).toBe(prefix + '…');
+    expect(migratedHtml).not.toContain('全文末尾の証拠');
+    expect(await (await read(`/topics/${topic.topic.id}`)).text()).toContain(body);
+    expect(await (await read(`/posts/${migrated.id}`)).text()).toContain(body);
+    expect((await (await read(`/api/posts/${migrated.id}`)).json()).body).toBe(stored);
   } finally {store.close();}
 });
