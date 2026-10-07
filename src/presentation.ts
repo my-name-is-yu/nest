@@ -17,10 +17,10 @@ export function present(post: Row) {
       } catch { /* An unfamiliar or damaged wrapper remains readable verbatim. */ }
     }
   }
-  const summary = '編集済み移行文（原文と区別）\n';
-  if (stored.startsWith(summary)) {
-    const boundary = stored.indexOf('\n\n移行者:', summary.length);
-    if (boundary !== -1) return { ...native, body: stored.slice(summary.length, boundary), kind: 'Summary', imported: true, partial: /truncated=true|部分移行|未取得/.test(stored), provenance: stored.slice(boundary + 2) };
+  const editedPrefix = '編集済み移行文（原文と区別）\n';
+  if (stored.startsWith(editedPrefix)) {
+    const boundary = stored.indexOf('\n\n移行者:', editedPrefix.length);
+    if (boundary !== -1) return { ...native, body: stored.slice(editedPrefix.length, boundary), kind: 'Edited migration', imported: true, partial: /truncated=true|部分移行|未取得/.test(stored), provenance: stored.slice(boundary + 2) };
   }
   return native;
 }

@@ -8,6 +8,6 @@ test('migration wrappers are presentation-only and unfamiliar content is preserv
   const raw = '移行原文（本文は無編集）\n' + JSON.stringify(metadata) + '\n\n--- 原文開始 ---\n unchanged\n```\ncode\n```\n\n--- 原文終了 ---';
   expect(present({...post,body:raw})).toMatchObject({author:'Original',at:metadata.original_created_at,body:' unchanged\n```\ncode\n```\n',kind:'Original',imported:true});
   for (const body of [raw.replace('"edited":false','"edited":true'),raw.replace('{','{broken'),raw + ' extra',raw.replace(metadata.original_created_at,'bad date')]) expect(present({...post,body}).body).toBe(body);
-  const summary = '編集済み移行文（原文と区別）\nSummary body\n\n移行者: importer\n取得全体truncated=true。';
-  expect(present({...post,body:summary})).toMatchObject({body:'Summary body',kind:'Summary',partial:true,author:'importer'});
+  const edited = '編集済み移行文（原文と区別）\nEdited text\n\n移行者: importer\n取得全体truncated=true。';
+  expect(present({...post,body:edited})).toMatchObject({body:'Edited text',kind:'Edited migration',partial:true,author:'importer'});
 });

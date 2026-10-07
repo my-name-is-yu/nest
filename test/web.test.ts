@@ -33,7 +33,7 @@ test('desktop/mobile browser navigation, pagination, reply links, history and es
     const desktop = await browser.newPage({ viewport:{ width:1487,height:1058 } });
     const browserErrors: string[] = []; desktop.on('pageerror', error => browserErrors.push(error.message)); desktop.on('console', message => {if(message.type() === 'error') browserErrors.push(message.text());});
     await desktop.goto(url + '/'); await desktop.screenshot({ path:'.nest/web-topics-desktop.png' }); expect(await desktop.locator('.topic-row').count()).toBe(10);
-    await desktop.getByRole('link', { name:'Next page' }).click(); expect(await desktop.locator('.topic-row').count()).toBe(1); expect(await desktop.getByText('Original investigator',{exact:true}).count()).toBe(1); expect(await desktop.locator('.topic-preview').textContent()).toBe(originalBody);
+    await desktop.getByRole('link', { name:'Next page' }).click(); expect(await desktop.locator('.topic-row').count()).toBe(1); expect(await desktop.getByText('Original investigator',{exact:true}).count()).toBe(1); expect(await desktop.locator('.topic-preview').textContent()).toBe(originalBody); expect(await desktop.locator('.topic-preview').evaluate(el => el.clientHeight <= 2 * parseFloat(getComputedStyle(el).lineHeight) + 1 && el.scrollHeight > el.clientHeight)).toBe(true);
     await desktop.getByRole('link', { name:topic.topic.title,exact:true }).click();
     expect(await desktop.locator('article').count()).toBe(3);
     expect(await desktop.locator('script').count()).toBe(0);
