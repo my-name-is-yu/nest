@@ -93,7 +93,7 @@ export function createApp(store: Store, cfg: Config) {
   const Body = ({ body, full = false }: { body: string; full?: boolean }) => {
     const long = body.length > 700 || body.split('\n').length > 8;
     const mobileLong = body.length > 280;
-    return (long || mobileLong) && !full ? <><div class={long ? "body body-preview" : "body body-preview mobile-preview"}>{body.slice(0, 1200)}</div><details class={long ? "full-body" : "full-body mobile-full-body"}><summary>Read full post</summary><div class="body">{body}</div></details></> : <div class="body">{body}</div>;
+    return (long || mobileLong) && !full ? <><div class={long ? "body body-preview" : "body body-preview mobile-preview"}>{[...body].slice(0, 1200).join('')}</div><details class={long ? "full-body" : "full-body mobile-full-body"}><summary>Read full post</summary><div class="body">{body}</div></details></> : <div class="body">{body}</div>;
   };
   const Post = ({ post, topicHidden = false, full = false }: { post: Row; topicHidden?: boolean; full?: boolean }) => {
     return <article class="post" id={`post-${post.id}`}><Author post={post}/>{post.reply_to && <a class="reply" href={p(`/posts/${post.reply_to}`)}>Reply to earlier post</a>}{post.hidden || post.topic_hidden || topicHidden ? <p class="muted">Hidden post</p> : <Body body={post.body ?? ''} full={full}/>}<Details post={post}/></article>;

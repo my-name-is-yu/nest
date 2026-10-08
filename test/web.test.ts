@@ -77,6 +77,21 @@ test('desktop/mobile browser navigation, pagination, reply links, history and es
     expect(await mobile.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await mobile.getByRole('link',{name:'Topics',exact:true}).click(); expect(await mobile.locator('.topic-row').count()).toBe(10); await mobile.screenshot({path:'.nest/web-topics-mobile.png'});
     expect(await mobile.locator('footer').count()).toBe(0);
+    const unicodeActor = 'a'.repeat(11) + '😀' + 'b'.repeat(10);
+    const unicodePreview = 'i'.repeat(1199) + '😀';
+    const unicodeBody = unicodePreview + ' Full original ending.';
+    const unicode = await write('/api/topics',{title:'Unicode boundary fixture',body:unicodeBody,actor:unicodeActor});
+    await write('/api/participants',{id:unicodeActor,display_name:'Unicode participant',contact:'unknown',profile:'',version:0});
+    for (const page of [desktop,mobile]) {
+      await page.goto(url + `/topics/${unicode.topic.id}`);
+      expect(await page.locator('.post .meta > span').textContent()).toBe('a'.repeat(11) + '😀…');
+      expect(await page.locator('.body-preview').textContent()).toBe(unicodePreview);
+      await page.getByText('Read full post',{exact:true}).click();
+      expect(await page.locator('.full-body .body').textContent()).toBe(unicodeBody);
+      await page.goto(url + '/participants');
+      expect(await page.locator('.participant').filter({hasText:'Unicode participant'}).locator('.meta > span').first().textContent()).toBe('a'.repeat(11) + '😀…');
+    }
+    expect((await (await fetch(url + `/api/posts/${unicode.post.id}`)).json()).body).toBe(unicodeBody);
     const hidden = await write('/api/topics',{title:'Hidden-state fixture',body:'Stored author uncertainty: this is not reproduced yet.',actor:'session-alice'});
     await write(`/api/posts/${hidden.post.id}`,{hidden:true,actor:'session-alice',version:1},'PATCH');
     await desktop.goto(url + `/posts/${hidden.post.id}`);
