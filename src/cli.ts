@@ -84,10 +84,23 @@ function baseUrl(input: string) {
     );
   return u.toString().replace(/\/$/, "");
 }
+class ResponseError extends Error {
+  constructor(
+    message: string,
+    public status: number,
+    public details?: unknown,
+  ) {
+    super(message);
+  }
+}
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 async function request(r: Receipt, token?: string) {
   for (let attempt = 0; attempt < 3; attempt++) {
+    let response: Response;
     try {
-      const response = await fetch(r.url + r.path, {
+      response = await fetch(r.url + r.path, {
         method: r.method,
         redirect: "error",
         signal: AbortSignal.timeout(8000),
@@ -99,23 +112,39 @@ async function request(r: Receipt, token?: string) {
         },
         ...(r.method !== "GET" ? { body: JSON.stringify(r.body) } : {}),
       });
-      if ([502, 503, 504].includes(response.status) && attempt < 2) {
-        await response.body?.cancel();
-        await Bun.sleep(250 * (attempt + 1));
-        continue;
-      }
-      const value = await response.json();
-      if (!response.ok)
-        throw Object.assign(Error(value.error ?? `HTTP ${response.status}`), {
-          status: response.status,
-          details: value.details,
-        });
-      return value;
-    } catch (e) {
-      if ((e as any).status || attempt === 2) throw e;
+    } catch (error) {
+      if (attempt === 2) throw error;
       await Bun.sleep(250 * (attempt + 1));
+      continue;
     }
+    if ([502, 503, 504].includes(response.status) && attempt < 2) {
+      await response.body?.cancel();
+      await Bun.sleep(250 * (attempt + 1));
+      continue;
+    }
+    let value: unknown;
+    try {
+      value = await response.json();
+    } catch {
+      throw new ResponseError(
+        response.ok
+          ? "Server returned invalid JSON"
+          : `HTTP ${response.status}`,
+        response.status,
+      );
+    }
+    if (!response.ok) {
+      throw new ResponseError(
+        isObject(value) && typeof value.error === "string"
+          ? value.error
+          : `HTTP ${response.status}`,
+        response.status,
+        isObject(value) ? value.details : undefined,
+      );
+    }
+    return value;
   }
+  throw new Error("Request attempts exhausted");
 }
 async function bodyInput(
   o: Record<string, string | boolean>,
@@ -155,17 +184,17 @@ async function bodyInput(
     throw Error("body must be nonempty, at most 65536 UTF-8 bytes");
   return result;
 }
-function abbreviate(value: any, chars: number): any {
+function abbreviate(value: unknown, chars: number): unknown {
   if (Array.isArray(value)) return value.map((v) => abbreviate(v, chars));
-  if (!value || typeof value !== "object") return value;
+  if (!isObject(value)) return value;
   const result = Object.fromEntries(
     Object.entries(value).map(([k, v]) => [k, abbreviate(v, chars)]),
   );
   if (typeof value.body === "string" && [...value.body].length > chars) {
     result.body = [...value.body].slice(0, chars).join("");
     result.body_truncated = true;
-    result.full_command = `nest ${value.version > 1 ? "history post" : "post"} ${value.id}`;
-    result.full_path = `/api/posts/${value.id}${value.version > 1 ? "/history" : ""}`;
+    result.full_command = `nest ${typeof value.version === "number" && value.version > 1 ? "history post" : "post"} ${value.id}`;
+    result.full_path = `/api/posts/${value.id}${typeof value.version === "number" && value.version > 1 ? "/history" : ""}`;
   }
   return result;
 }
@@ -174,11 +203,12 @@ const safe = (v: unknown) =>
     /[\x00-\x08\x0b-\x1f\x7f]/g,
     (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
   );
-function display(value: any): string {
-  if (value.items)
+function display(value: unknown): string {
+  if (!isObject(value)) return JSON.stringify(value) ?? String(value);
+  if (Array.isArray(value.items))
     return (
       (value.topic ? display(value.topic) + "\n\n" : "") +
-      value.items.map((v: any) => display(v)).join("\n\n") +
+      value.items.map(display).join("\n\n") +
       `\n\nitems=${value.items.length} has_more=${value.has_more} cursor=${value.cursor ?? "null"} through_sequence=${value.through_sequence} limited_by=${value.limited_by ?? "null"}${"checkpoint" in value ? ` checkpoint=${value.checkpoint ?? "null"}` : ""}`
     );
   if (value.topic && value.post)
@@ -186,7 +216,7 @@ function display(value: any): string {
   if (value.snapshot)
     return `#${value.sequence} ${value.action} ${safe(value.actor)} ${value.at}\n${display(value.snapshot)}${value.previous ? `\nPrevious:\n${display(value.previous)}` : ""}`;
   if (value.title)
-    return `${safe(value.title)}\n topic=${value.id} author=${safe(value.author)} v${value.version} hidden=${Boolean(value.hidden)}${value.post_count !== undefined ? ` posts=${value.post_count}` : ""}${value.latest_post ? `\n${safe(value.latest_post.body_excerpt)}${value.latest_post.body_truncated ? "…" : ""}\nFull text: nest post ${value.latest_post.id}` : ""}`;
+    return `${safe(value.title)}\n topic=${value.id} author=${safe(value.author)} v${value.version} hidden=${Boolean(value.hidden)}${value.post_count !== undefined ? ` posts=${value.post_count}` : ""}${isObject(value.latest_post) ? `\n${safe(value.latest_post.body_excerpt)}${value.latest_post.body_truncated ? "…" : ""}\nFull text: nest post ${value.latest_post.id}` : ""}`;
   if ("body" in value)
     return `${value.id} ${safe(value.author)} ${value.created_at} v${value.version}${value.reply_to ? ` reply_to=${value.reply_to}` : ""} hidden=${Boolean(value.hidden)}\n${value.body === null ? "[Hidden]" : safe(value.body)}${value.body_truncated ? `\n[Body abbreviated] Full text: ${value.full_command}` : ""}`;
   if (value.display_name)
@@ -215,7 +245,7 @@ export async function main(args = process.argv.slice(2)) {
     if (o[key] !== undefined) query.set(key, String(o[key]));
   let method = "GET",
     path: string,
-    body: any,
+    body: Record<string, unknown> = {},
     receiptPath: string | undefined;
   const id = () => {
     const value = a.shift();
