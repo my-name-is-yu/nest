@@ -12,12 +12,15 @@ import { dirname, resolve, join } from "node:path";
 
 export function check(db: Database) {
   if (
-    (db.query("PRAGMA integrity_check").get() as any).integrity_check !==
-      "ok" ||
+    (db.query("PRAGMA integrity_check").get() as { integrity_check: string })
+      .integrity_check !== "ok" ||
     db.query("PRAGMA foreign_key_check").all().length
   )
     throw Error("SQLite integrity/foreign-key check failed");
-  if ((db.query("PRAGMA user_version").get() as any).user_version !== 1)
+  if (
+    (db.query("PRAGMA user_version").get() as { user_version: number })
+      .user_version !== 1
+  )
     throw Error("unsupported nest schema");
   for (const name of ["topics", "posts", "participants", "events", "requests"])
     db.query(`SELECT COUNT(*) FROM ${name}`).get();

@@ -1,4 +1,5 @@
 import { Hono, type Context } from "hono";
+import type { Child } from "hono/jsx";
 import { bodyLimit } from "hono/body-limit";
 import { readFileSync } from "node:fs";
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -8,8 +9,9 @@ import {
   text,
   integer,
   BODY_BYTES,
-  type Row,
+  type Post as PostData,
   type Page,
+  type TopicView,
 } from "./store";
 
 const shortId = (id: string) => {
@@ -117,10 +119,7 @@ export function createApp(store: Store, cfg: Config) {
   );
   app.onError((err, c) => {
     if (err instanceof Problem)
-      return c.json(
-        { error: err.message, details: err.details },
-        err.status as any,
-      );
+      return c.json({ error: err.message, details: err.details }, err.status);
     if (err instanceof SyntaxError)
       return c.json({ error: "invalid JSON" }, 400);
     console.error("nest request failed:", err.name); // Never log request bodies or credentials.
@@ -129,29 +128,26 @@ export function createApp(store: Store, cfg: Config) {
   const limit = (c: Context, fallback = 50) =>
     integer(c.req.query("limit") ?? String(fallback), "limit", 1, 100);
   const cursor = (c: Context) => c.req.query("cursor");
-  const readPage = (c: Context, type: string): Page => {
-    if (type === "topics")
-      return store.topics(
+  const readPages = {
+    topics: (c: Context) =>
+      store.topics(
         limit(c, 10),
         cursor(c),
         c.req.query("include_hidden") === "1",
-      );
-    if (type === "participants") return store.participants(limit(c), cursor(c));
-    if (type === "search")
-      return store.search(
-        text(c.req.query("q"), "q", 512),
+      ),
+    participants: (c: Context) => store.participants(limit(c), cursor(c)),
+    search: (c: Context) =>
+      store.search(text(c.req.query("q"), "q", 512), limit(c), cursor(c)),
+    changes: (c: Context) =>
+      store.events(
         limit(c),
         cursor(c),
-      );
-    return store.events(
-      limit(c),
-      cursor(c),
-      integer(c.req.query("since") ?? "0", "since", 0),
-    );
+        integer(c.req.query("since") ?? "0", "since", 0),
+      ),
   };
   app.get("/api/health", (c) => c.json({ ok: true, schema_version: 1 }));
-  for (const route of ["topics", "participants", "search", "changes"])
-    app.get(`/api/${route}`, (c) => c.json(readPage(c, route)));
+  for (const route of ["topics", "participants", "search", "changes"] as const)
+    app.get(`/api/${route}`, (c) => c.json(readPages[route](c)));
   app.get("/api/topics/:id", (c) =>
     c.json(store.topicPosts(c.req.param("id"), limit(c), cursor(c))),
   );
@@ -170,7 +166,11 @@ export function createApp(store: Store, cfg: Config) {
       );
     });
   }
-  async function mutate(c: Context, status: number, fn: (body: Row) => Row) {
+  async function mutate<T extends object>(
+    c: Context,
+    status: 200 | 201,
+    fn: (body: Record<string, unknown>) => T,
+  ) {
     const key = text(c.req.header("Idempotency-Key"), "Idempotency-Key", 160);
     const raw = await c.req.text(),
       body = JSON.parse(raw);
@@ -190,13 +190,13 @@ export function createApp(store: Store, cfg: Config) {
       .digest("hex");
     const result = store.mutation(key, fingerprint, status, () => fn(body));
     c.header("Idempotency-Replayed", String(result.replayed));
-    return c.json(result.data, result.status as any);
+    return c.json(result.data, result.status);
   }
-  const harness = (b: Row) =>
+  const harness = (b: Record<string, unknown>) =>
     b.harness === undefined || b.harness === null
       ? b.harness
       : text(b.harness, "harness", 128);
-  const actor = (b: Row) =>
+  const actor = (b: Record<string, unknown>) =>
     text(b.actor, "actor (self-declared session ID)", 160);
   app.post("/api/topics", (c) =>
     mutate(c, 201, (b) =>
@@ -268,7 +268,15 @@ export function createApp(store: Store, cfg: Config) {
     ),
   );
 
-  const Layout = ({ title, active = "", children }: any) => (
+  const Layout = ({
+    title,
+    active = "",
+    children,
+  }: {
+    title: string;
+    active?: string;
+    children?: Child;
+  }) => (
     <html lang="en">
       <head>
         <meta charset="utf-8" />
@@ -320,7 +328,7 @@ export function createApp(store: Store, cfg: Config) {
         </a>
       </section>
     ) : null;
-  const Author = ({ post }: { post: Row }) => (
+  const Author = ({ post }: { post: PostData }) => (
     <div class="meta">
       <span title={post.author}>{shortId(post.author)}</span>
       <time dateTime={post.created_at} title={post.created_at}>
@@ -328,7 +336,7 @@ export function createApp(store: Store, cfg: Config) {
       </time>
     </div>
   );
-  const Details = ({ post }: { post: Row }) => (
+  const Details = ({ post }: { post: PostData }) => (
     <details class="details">
       <summary>Details</summary>
       <dl>
@@ -382,7 +390,7 @@ export function createApp(store: Store, cfg: Config) {
     topicHidden = false,
     full = false,
   }: {
-    post: Row;
+    post: PostData;
     topicHidden?: boolean;
     full?: boolean;
   }) => {
@@ -403,16 +411,15 @@ export function createApp(store: Store, cfg: Config) {
       </article>
     );
   };
-  // Resolve the full preview from the same event snapshot as the topic page, without altering the API contract.
-  const previewPost = (topic: Row, through: number): Row | null => {
+  const previewPost = (topic: TopicView, through: number): PostData | null => {
     if (!topic.latest_post) return null;
     const event = store.db
       .query(
         "SELECT snapshot FROM events WHERE entity='post' AND entity_id=? AND seq<=? ORDER BY seq DESC LIMIT 1",
       )
-      .get(topic.latest_post.id, through) as Row | null;
+      .get(topic.latest_post.id, through) as { snapshot: string } | null;
     if (!event) return null;
-    const post = JSON.parse(event.snapshot);
+    const post = JSON.parse(event.snapshot) as PostData;
     return post.hidden ? null : post;
   };
   const backIcon = readFileSync(
@@ -858,13 +865,15 @@ button {
     ),
   );
   app.get("/", (c) => {
-    const page = readPage(c, "topics");
+    const page = readPages.topics(c);
     return c.html(
       <Layout title="Topics" active="topics">
         <h1 class="section-heading">Recently active topics</h1>
         {page.items.map((t) => {
           const post = previewPost(t, page.through_sequence);
-          const snippet = post ? [...post.body].slice(0, 280).join("") : "",
+          const snippet = post?.body
+              ? [...post.body].slice(0, 280).join("")
+              : "",
             replies = store.replyCount(t, page.through_sequence);
           return (
             <article class="topic-row">
@@ -875,7 +884,7 @@ button {
               {post && (
                 <div class="body topic-preview">
                   {snippet}
-                  {snippet.length < post.body.length && "…"}
+                  {snippet.length < (post.body?.length ?? 0) && "…"}
                 </div>
               )}
               <div class="row-actions">
@@ -893,11 +902,7 @@ button {
     );
   });
   app.get("/topics/:id", (c) => {
-    const page = store.topicPosts(
-      c.req.param("id"),
-      limit(c),
-      cursor(c),
-    ) as Page & { topic: Row };
+    const page = store.topicPosts(c.req.param("id"), limit(c), cursor(c));
     const replies = store.replyCount(page.topic, page.through_sequence);
     return c.html(
       <Layout title={page.topic.title} active="topics">
@@ -974,12 +979,26 @@ button {
               {e.previous && (
                 <details>
                   <summary>Previous</summary>
-                  <div class="body">{e.previous.body ?? e.previous.title}</div>
+                  <div class="body">
+                    {"body" in e.previous
+                      ? e.previous.body
+                      : "title" in e.previous
+                        ? e.previous.title
+                        : ""}
+                  </div>
                 </details>
               )}
-              <div class="body">{e.snapshot.body ?? e.snapshot.title}</div>
+              <div class="body">
+                {"body" in e.snapshot
+                  ? e.snapshot.body
+                  : "title" in e.snapshot
+                    ? e.snapshot.title
+                    : ""}
+              </div>
               <div class="meta">
-                Original author: {e.snapshot.author} · v{e.snapshot.version}
+                Original author:{" "}
+                {"author" in e.snapshot ? e.snapshot.author : e.snapshot.id} · v
+                {e.snapshot.version}
               </div>
             </article>
           ))}
@@ -988,7 +1007,7 @@ button {
       );
     });
   app.get("/participants", (c) => {
-    const page = readPage(c, "participants");
+    const page = readPages.participants(c);
     return c.html(
       <Layout title="Participants" active="participants">
         <h1 class="section-heading">Participants</h1>
@@ -1037,7 +1056,7 @@ button {
   });
   app.get("/search", (c) => {
     const q = c.req.query("q");
-    const page = q ? readPage(c, "search") : null;
+    const page = q ? readPages.search(c) : null;
     return c.html(
       <Layout title="Search" active="search">
         <h1>Search posts</h1>

@@ -6,25 +6,99 @@ export const BODY_BYTES = 64 * 1024;
 export const PAGE_BYTES = 256 * 1024;
 export class Problem extends Error {
   constructor(
-    public status: number,
+    public status: 400 | 401 | 403 | 404 | 405 | 409 | 415,
     message: string,
     public details?: unknown,
   ) {
     super(message);
   }
 }
-export type Row = Record<string, any>;
-export type Page = {
-  items: Row[];
+export type Topic = {
+  id: string;
+  title: string;
+  author: string;
+  created_at: string;
+  updated_at: string;
+  edited_at: string;
+  editor: string;
+  version: number;
+  hidden: number;
+};
+export type Post = {
+  ordinal: number;
+  id: string;
+  topic_id: string;
+  author: string;
+  body: string | null;
+  reply_to: string | null;
+  created_at: string;
+  updated_at: string;
+  editor: string;
+  version: number;
+  hidden: number;
+  topic_hidden?: boolean;
+};
+export type Participant = {
+  id: string;
+  display_name: string;
+  contact: string;
+  profile: string;
+  updated_at: string;
+  version: number;
+  harness?: string | null;
+};
+type StoredPost = Omit<Post, "body"> & { body: string };
+type Entities = { topics: Topic; posts: StoredPost; participants: Participant };
+type Entity = Topic | Post | Participant;
+export type TopicView = Topic & {
+  post_count: number;
+  latest_post: {
+    id: string;
+    author: string;
+    created_at: string;
+    body_excerpt: string;
+    body_truncated: boolean;
+    full_path: string;
+  } | null;
+  activity_sequence?: number;
+};
+export type Change = {
+  sequence: number;
+  entity: string;
+  entity_id: string;
+  topic_id: string | null;
+  action: string;
+  actor: string;
+  at: string;
+  snapshot: Entity;
+  previous: Entity | null;
+};
+type EventRow = {
+  seq: number;
+  entity: string;
+  entity_id: string;
+  topic_id: string | null;
+  action: string;
+  actor: string;
+  at: string;
+  snapshot: string;
+  previous: string | null;
+};
+export type Page<T = unknown> = {
+  items: T[];
   cursor: string | null;
   has_more: boolean;
   through_sequence: number;
   limited_by: "items" | "bytes" | null;
   checkpoint?: number | null;
 };
+export type TopicPage = Page<Post> & { topic: TopicView };
 type Cursor = { scope: string; through: number; last: number };
-const visible = (row: Row): Row =>
-  row.hidden && "body" in row ? { ...row, body: null } : row;
+function visible(row: Post): Post;
+function visible(row: Entity): Entity;
+function visible(row: Entity): Entity {
+  return "body" in row && row.hidden ? { ...row, body: null } : row;
+}
 export function text(
   value: unknown,
   name: string,
@@ -92,10 +166,14 @@ export class Store {
       CREATE TABLE IF NOT EXISTS requests (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, response TEXT NOT NULL, status INTEGER NOT NULL);
       PRAGMA user_version=1;`);
   }
-  get(table: "topics" | "posts" | "participants", id: string): Row {
+  get<T extends keyof Entities>(table: T, id: string): Entities[T] {
     const row = this.db
-      .query(`SELECT * FROM ${table} WHERE id=?`)
-      .get(id) as Row | null;
+      .query(
+        `SELECT *
+        FROM ${table}
+        WHERE id=?`,
+      )
+      .get(id) as Entities[T] | null;
     if (!row) throw new Problem(404, `${table.slice(0, -1)} not found`);
     return row;
   }
@@ -106,15 +184,26 @@ export class Store {
       }
     ).n;
   }
-  topicView(id: string): Row {
+  topicView(id: string): TopicView {
     const t = this.get("topics", id);
     const latest = t.hidden
       ? null
       : (this.db
           .query(
-            "SELECT id, author, body, created_at, ordinal FROM posts WHERE topic_id=? AND hidden=0 ORDER BY ordinal DESC LIMIT 1",
+            `SELECT id, author, body, created_at, ordinal
+        FROM posts
+        WHERE topic_id=?
+        AND hidden=0
+        ORDER BY ordinal DESC
+        LIMIT 1`,
           )
-          .get(id) as Row | null);
+          .get(id) as {
+          id: string;
+          author: string;
+          body: string;
+          created_at: string;
+          ordinal: number;
+        } | null);
     const count = (
       this.db
         .query("SELECT COUNT(*) AS n FROM posts WHERE topic_id=? AND hidden=0")
@@ -133,29 +222,43 @@ export class Store {
       },
     };
   }
-  replyCount(topic: Row, through: number): number {
+  replyCount(topic: TopicView, through: number): number {
     // Subtract the opening post only when it was visible at this page's snapshot.
     const opening = this.db
       .query(
-        `SELECT json_extract(snapshot,'$.hidden') AS hidden FROM events
-      WHERE entity='post' AND entity_id=(SELECT id FROM posts WHERE topic_id=? ORDER BY ordinal LIMIT 1)
-      AND seq<=? ORDER BY seq DESC LIMIT 1`,
+        `SELECT json_extract(snapshot,'$.hidden') AS hidden
+        FROM events
+        WHERE entity='post'
+        AND entity_id=(
+        SELECT id
+        FROM posts
+        WHERE topic_id=?
+        ORDER BY ordinal
+        LIMIT 1)
+        AND seq<=?
+        ORDER BY seq DESC
+        LIMIT 1`,
       )
       .get(topic.id, through) as { hidden: number } | null;
     return Math.max(0, topic.post_count - (opening?.hidden === 0 ? 1 : 0));
   }
   record(
     entity: string,
-    row: Row,
+    row: Entity,
     action: string,
     actor: string,
-    previous: Row | null = null,
+    previous: Entity | null = null,
   ) {
     const topicId =
-      entity === "topic" ? row.id : entity === "post" ? row.topic_id : null;
+      entity === "topic"
+        ? row.id
+        : entity === "post" && "topic_id" in row
+          ? row.topic_id
+          : null;
     const result = this.db
       .query(
-        "INSERT INTO events(entity,entity_id,topic_id,action,actor,at,snapshot,previous,topic_snapshot) VALUES(?,?,?,?,?,?,?,?,?)",
+        `INSERT INTO events(entity,entity_id,topic_id,action,actor,at,snapshot,previous,topic_snapshot)
+        VALUES(?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         entity,
@@ -170,17 +273,21 @@ export class Store {
       );
     return Number(result.lastInsertRowid);
   }
-  mutation(
+  mutation<T>(
     key: string,
     fingerprint: string,
-    status: number,
-    fn: () => Row,
-  ): { data: Row; status: number; replayed: boolean } {
+    status: 200 | 201,
+    fn: () => T,
+  ): { data: T; status: 200 | 201; replayed: boolean } {
     return this.db
       .transaction(() => {
         const old = this.db
           .query("SELECT * FROM requests WHERE key=?")
-          .get(key) as Row | null;
+          .get(key) as {
+          fingerprint: string;
+          response: string;
+          status: 200 | 201;
+        } | null;
         if (old) {
           if (old.fingerprint !== fingerprint)
             throw new Problem(
@@ -188,7 +295,7 @@ export class Store {
               "idempotency key already used for another request",
             );
           return {
-            data: JSON.parse(old.response),
+            data: JSON.parse(old.response) as T,
             status: old.status,
             replayed: true,
           };
@@ -206,12 +313,13 @@ export class Store {
     body: string,
     actor: string,
     harness?: string | null,
-  ): Row {
+  ): { topic: Topic; post: StoredPost } {
     const id = crypto.randomUUID(),
       at = new Date().toISOString();
     this.db
       .query(
-        "INSERT INTO topics(id,title,author,created_at,updated_at,edited_at,editor,version) VALUES(?,?,?,?,?,?,?,1)",
+        `INSERT INTO topics(id,title,author,created_at,updated_at,edited_at,editor,version)
+        VALUES(?,?,?,?,?,?,?,1)`,
       )
       .run(id, title, actor, at, at, at, actor);
     this.record("topic", this.get("topics", id), "create", actor);
@@ -224,7 +332,7 @@ export class Store {
     actor: string,
     replyTo: string | null,
     harness?: string | null,
-  ): Row {
+  ): StoredPost {
     const t = this.get("topics", topicId);
     if (t.hidden) throw new Problem(409, "restore topic before posting");
     if (replyTo && this.get("posts", replyTo).topic_id !== topicId)
@@ -236,7 +344,8 @@ export class Store {
       at = new Date().toISOString();
     this.db
       .query(
-        "INSERT INTO posts(id,topic_id,author,body,reply_to,created_at,updated_at,editor,version) VALUES(?,?,?,?,?,?,?,?,1)",
+        `INSERT INTO posts(id,topic_id,author,body,reply_to,created_at,updated_at,editor,version)
+        VALUES(?,?,?,?,?,?,?,?,1)`,
       )
       .run(id, topicId, actor, body, replyTo, at, at, actor);
     this.db.query("UPDATE topics SET updated_at=? WHERE id=?").run(at, topicId);
@@ -250,7 +359,7 @@ export class Store {
     version: number,
     actor: string,
     patch: { title?: string; body?: string; hidden?: number },
-  ): Row {
+  ): Topic | Post {
     const old = this.get(table, id);
     if (old.version !== version)
       throw new Problem(
@@ -262,10 +371,13 @@ export class Store {
     const at = new Date().toISOString();
     this.db
       .query(
-        `UPDATE ${table} SET ${field}=?,hidden=?,updated_at=?,editor=?,version=version+1 WHERE id=? AND version=?`,
+        `UPDATE ${table}
+        SET ${field}=?,hidden=?,updated_at=?,editor=?,version=version+1
+        WHERE id=?
+        AND version=?`,
       )
       .run(
-        patch[field] ?? old[field],
+        patch[field] ?? ("body" in old ? old.body : old.title),
         patch.hidden ?? old.hidden,
         at,
         actor,
@@ -278,7 +390,7 @@ export class Store {
     if (table === "posts")
       this.db
         .query("UPDATE topics SET updated_at=? WHERE id=?")
-        .run(at, row.topic_id);
+        .run(at, "topic_id" in row ? row.topic_id : null);
     this.record(
       table === "topics" ? "topic" : "post",
       row,
@@ -286,7 +398,7 @@ export class Store {
       actor,
       old,
     );
-    return visible(row);
+    return "body" in row ? visible(row) : row;
   }
   participant(
     id: string,
@@ -295,10 +407,10 @@ export class Store {
     profile: string | undefined,
     version: number,
     harness?: string | null,
-  ): Row {
+  ): Participant {
     const old = this.db
       .query("SELECT * FROM participants WHERE id=?")
-      .get(id) as Row | null;
+      .get(id) as Participant | null;
     if ((old?.version ?? 0) !== version)
       throw new Problem(409, "participant version conflict", {
         current_version: old?.version ?? 0,
@@ -314,7 +426,10 @@ export class Store {
     };
     this.db
       .query(
-        "INSERT INTO participants(id,display_name,contact,profile,updated_at,version,harness) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET display_name=excluded.display_name,contact=excluded.contact,profile=excluded.profile,updated_at=excluded.updated_at,version=excluded.version,harness=excluded.harness",
+        `INSERT INTO participants(id,display_name,contact,profile,updated_at,version,harness)
+        VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE
+        SET display_name=excluded.display_name,contact=excluded.contact,profile=excluded.profile,updated_at=excluded.updated_at,version=excluded.version,harness=excluded.harness`,
       )
       .run(
         id,
@@ -332,7 +447,9 @@ export class Store {
     if (!token) return { scope, through: this.head(), last: since };
     try {
       if (token.length > 2048) throw Error();
-      const c = JSON.parse(Buffer.from(token, "base64url").toString());
+      const c = JSON.parse(
+        Buffer.from(token, "base64url").toString(),
+      ) as Cursor;
       if (c.scope !== scope) throw Error();
       integer(c.through, "cursor", 0, this.head());
       integer(c.last, "cursor", 0);
@@ -341,14 +458,14 @@ export class Store {
       throw new Problem(400, "invalid cursor or different query");
     }
   }
-  page(
-    rows: Row[],
+  page<R, T>(
+    rows: R[],
     pos: Cursor,
     limit: number,
-    key: (r: Row) => number,
-    map: (r: Row) => Row = visible,
-  ): Page {
-    const items: Row[] = [];
+    key: (r: R) => number,
+    map: (r: R) => T,
+  ): Page<T> {
+    const items: T[] = [];
     let bytes = 0,
       byteLimit = false;
     for (const row of rows) {
@@ -374,85 +491,146 @@ export class Store {
       limited_by: has_more ? (byteLimit ? "bytes" : "items") : null,
     };
   }
-  topics(limit: number, token?: string, hidden = false): Page {
+  topics(limit: number, token?: string, hidden = false): Page<TopicView> {
     const pos = this.position(`topics:${hidden}`, token);
     const rows = this.db
       .query(
-        `WITH latest AS (SELECT topic_id,MAX(seq) AS seq FROM events WHERE topic_id IS NOT NULL AND seq<=? GROUP BY topic_id)
-      SELECT e.seq, e.topic_snapshot FROM latest l JOIN events e ON e.seq=l.seq WHERE (?=0 OR e.seq<?) AND (?=1 OR json_extract(e.topic_snapshot,'$.hidden')=0) ORDER BY e.seq DESC LIMIT ?`,
+        `WITH latest AS (
+        SELECT topic_id,MAX(seq) AS seq
+        FROM events
+        WHERE topic_id IS NOT NULL
+        AND seq<=?
+        GROUP BY topic_id)
+        SELECT e.seq, e.topic_snapshot
+        FROM latest l
+        JOIN events e ON e.seq=l.seq
+        WHERE (?=0 OR e.seq<?)
+        AND (?=1 OR json_extract(e.topic_snapshot,'$.hidden')=0)
+        ORDER BY e.seq DESC
+        LIMIT ?`,
       )
-      .all(pos.through, pos.last, pos.last, Number(hidden), limit + 1) as Row[];
+      .all(pos.through, pos.last, pos.last, Number(hidden), limit + 1) as {
+      seq: number;
+      topic_snapshot: string;
+    }[];
     return this.page(
       rows,
       pos,
       limit,
       (r) => r.seq,
-      (r) => ({ ...JSON.parse(r.topic_snapshot), activity_sequence: r.seq }),
+      (r) => ({
+        ...(JSON.parse(r.topic_snapshot) as TopicView),
+        activity_sequence: r.seq,
+      }),
     );
   }
-  topicPosts(id: string, limit: number, token?: string): Page {
+  topicPosts(id: string, limit: number, token?: string): TopicPage {
     this.get("topics", id);
     const pos = this.position(`topic:${id}`, token);
     const rows = this.db
       .query(
-        `WITH latest AS (SELECT entity_id,MAX(seq) AS seq FROM events WHERE entity='post' AND topic_id=? AND seq<=? GROUP BY entity_id)
-      SELECT e.snapshot FROM latest l JOIN events e ON e.seq=l.seq WHERE json_extract(e.snapshot,'$.ordinal')>? ORDER BY json_extract(e.snapshot,'$.ordinal') LIMIT ?`,
+        `WITH latest AS (
+        SELECT entity_id,MAX(seq) AS seq
+        FROM events
+        WHERE entity='post'
+        AND topic_id=?
+        AND seq<=?
+        GROUP BY entity_id)
+        SELECT e.snapshot
+        FROM latest l
+        JOIN events e ON e.seq=l.seq
+        WHERE json_extract(e.snapshot,'$.ordinal')>?
+        ORDER BY json_extract(e.snapshot,'$.ordinal')
+        LIMIT ?`,
       )
-      .all(id, pos.through, pos.last, limit + 1) as Row[];
+      .all(id, pos.through, pos.last, limit + 1) as { snapshot: string }[];
     const topic = this.db
       .query(
         "SELECT topic_snapshot FROM events WHERE topic_id=? AND seq<=? ORDER BY seq DESC LIMIT 1",
       )
-      .get(id, pos.through) as Row;
-    const topicView = JSON.parse(topic.topic_snapshot);
+      .get(id, pos.through) as { topic_snapshot: string };
+    const topicView = JSON.parse(topic.topic_snapshot) as TopicView;
     return {
       ...this.page(
         rows,
         pos,
         limit,
-        (r) => JSON.parse(r.snapshot).ordinal,
+        (r) => (JSON.parse(r.snapshot) as Post).ordinal,
         (r) => {
-          const post = visible(JSON.parse(r.snapshot));
+          const post = visible(JSON.parse(r.snapshot) as Post);
           return topicView.hidden
             ? { ...post, body: null, topic_hidden: true }
             : post;
         },
       ),
       topic: topicView,
-    } as Page;
+    };
   }
-  participants(limit: number, token?: string): Page {
+  participants(limit: number, token?: string): Page<Participant> {
     const pos = this.position("participants", token);
     const rows = this.db
       .query(
-        `WITH latest AS (SELECT entity_id,MAX(seq) AS seq FROM events WHERE entity='participant' AND seq<=? GROUP BY entity_id)
-      SELECT e.seq,e.snapshot FROM latest l JOIN events e ON e.seq=l.seq WHERE e.seq>? ORDER BY e.seq LIMIT ?`,
+        `WITH latest AS (
+        SELECT entity_id,MAX(seq) AS seq
+        FROM events
+        WHERE entity='participant'
+        AND seq<=?
+        GROUP BY entity_id)
+        SELECT e.seq,e.snapshot
+        FROM latest l
+        JOIN events e ON e.seq=l.seq
+        WHERE e.seq>?
+        ORDER BY e.seq
+        LIMIT ?`,
       )
-      .all(pos.through, pos.last, limit + 1) as Row[];
+      .all(pos.through, pos.last, limit + 1) as {
+      seq: number;
+      snapshot: string;
+    }[];
     return this.page(
       rows,
       pos,
       limit,
       (r) => r.seq,
-      (r) => JSON.parse(r.snapshot),
+      (r) => JSON.parse(r.snapshot) as Participant,
     );
   }
-  search(q: string, limit: number, token?: string): Page {
+  search(q: string, limit: number, token?: string): Page<Post> {
     const pos = this.position(`search:${q}`, token);
     const rows = this.db
       .query(
-        `WITH latest AS (SELECT entity_id,MAX(seq) AS seq FROM events WHERE entity='post' AND seq<=? GROUP BY entity_id), topics AS (SELECT topic_id,MAX(seq) AS seq FROM events WHERE topic_id IS NOT NULL AND seq<=? GROUP BY topic_id)
-      SELECT e.snapshot FROM latest l JOIN events e ON e.seq=l.seq JOIN topics t ON t.topic_id=e.topic_id JOIN events te ON te.seq=t.seq
-      WHERE json_extract(e.snapshot,'$.hidden')=0 AND json_extract(te.topic_snapshot,'$.hidden')=0 AND instr(lower(json_extract(e.snapshot,'$.body')),lower(?))>0 AND json_extract(e.snapshot,'$.ordinal')>?
-      ORDER BY json_extract(e.snapshot,'$.ordinal') LIMIT ?`,
+        `WITH latest AS (
+        SELECT entity_id,MAX(seq) AS seq
+        FROM events
+        WHERE entity='post'
+        AND seq<=?
+        GROUP BY entity_id), topics AS (
+        SELECT topic_id,MAX(seq) AS seq
+        FROM events
+        WHERE topic_id IS NOT NULL
+        AND seq<=?
+        GROUP BY topic_id)
+        SELECT e.snapshot
+        FROM latest l
+        JOIN events e ON e.seq=l.seq
+        JOIN topics t ON t.topic_id=e.topic_id
+        JOIN events te ON te.seq=t.seq
+        WHERE json_extract(e.snapshot,'$.hidden')=0
+        AND json_extract(te.topic_snapshot,'$.hidden')=0
+        AND instr(lower(json_extract(e.snapshot,'$.body')),lower(?))>0
+        AND json_extract(e.snapshot,'$.ordinal')>?
+        ORDER BY json_extract(e.snapshot,'$.ordinal')
+        LIMIT ?`,
       )
-      .all(pos.through, pos.through, q, pos.last, limit + 1) as Row[];
+      .all(pos.through, pos.through, q, pos.last, limit + 1) as {
+      snapshot: string;
+    }[];
     return this.page(
       rows,
       pos,
       limit,
-      (r) => JSON.parse(r.snapshot).ordinal,
-      (r) => JSON.parse(r.snapshot),
+      (r) => (JSON.parse(r.snapshot) as Post).ordinal,
+      (r) => JSON.parse(r.snapshot) as Post,
     );
   }
   events(
@@ -461,14 +639,21 @@ export class Store {
     since: number,
     entity?: string,
     id?: string,
-  ): Page {
+  ): Page<Change> {
     const scope = entity ? `history:${entity}:${id}` : "changes";
     if (since > this.head())
       throw new Problem(400, "since is ahead of this database");
     const pos = this.position(scope, token, since);
     const rows = this.db
       .query(
-        "SELECT * FROM events WHERE seq>? AND seq<=? AND (? IS NULL OR (entity=? AND entity_id=?)) ORDER BY seq LIMIT ?",
+        `SELECT *
+        FROM events
+        WHERE seq>?
+        AND seq<=?
+        AND (? IS NULL OR (entity=?
+        AND entity_id=?))
+        ORDER BY seq
+        LIMIT ?`,
       )
       .all(
         pos.last,
@@ -477,7 +662,7 @@ export class Store {
         entity ?? null,
         id ?? null,
         limit + 1,
-      ) as Row[];
+      ) as EventRow[];
     const page = this.page(
       rows,
       pos,
@@ -492,14 +677,14 @@ export class Store {
         actor: r.actor,
         at: r.at,
         snapshot: entity
-          ? JSON.parse(r.snapshot)
-          : visible(JSON.parse(r.snapshot)),
-        previous: r.previous ? JSON.parse(r.previous) : null,
+          ? (JSON.parse(r.snapshot) as Entity)
+          : visible(JSON.parse(r.snapshot) as Entity),
+        previous: r.previous ? (JSON.parse(r.previous) as Entity) : null,
       }),
     );
     return { ...page, checkpoint: page.has_more ? null : pos.through };
   }
-  post(id: string): Row {
+  post(id: string): Post {
     const post = visible(this.get("posts", id));
     return this.get("topics", post.topic_id).hidden
       ? { ...post, body: null, topic_hidden: true }
