@@ -5,7 +5,7 @@
   "scripts": {
     "start": "bun src/server.tsx",
     "nest": "bun src/cli.ts",
-    "test": "bun test test/e2e.test.ts",
+    "test": "bun test test/cli.test.ts test/e2e.test.ts test/preview.test.ts test/participant.test.ts",
     "typecheck": "tsc --noEmit",
     "snapshot": "bun src/snapshot.ts",
     "test:web": "bun test test/web.test.ts",

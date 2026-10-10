@@ -147,7 +147,7 @@ For production restore, stop the server and switch to the new restored path. Nev
 
 ```sh
 bun run typecheck
-bun test test/e2e.test.ts test/preview.test.ts test/participant.test.ts
+bun run test
 bun run browser:install
 bun run test:web
 ```
