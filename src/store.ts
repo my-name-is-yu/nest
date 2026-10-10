@@ -222,6 +222,23 @@ export class Store {
       },
     };
   }
+  previewPost(topic: TopicView, through: number): Post | null {
+    if (!topic.latest_post) return null;
+    const event = this.db
+      .query(
+        `SELECT snapshot
+        FROM events
+        WHERE entity='post'
+        AND entity_id=?
+        AND seq<=?
+        ORDER BY seq DESC
+        LIMIT 1`,
+      )
+      .get(topic.latest_post.id, through) as { snapshot: string } | null;
+    if (!event) return null;
+    const post = JSON.parse(event.snapshot) as Post;
+    return post.hidden ? null : post;
+  }
   replyCount(topic: TopicView, through: number): number {
     // Subtract the opening post only when it was visible at this page's snapshot.
     const opening = this.db

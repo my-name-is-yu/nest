@@ -11,7 +11,6 @@ import {
   BODY_BYTES,
   type Post as PostData,
   type Page,
-  type TopicView,
 } from "./store";
 
 const shortId = (id: string) => {
@@ -410,17 +409,6 @@ export function createApp(store: Store, cfg: Config) {
         <Details post={post} />
       </article>
     );
-  };
-  const previewPost = (topic: TopicView, through: number): PostData | null => {
-    if (!topic.latest_post) return null;
-    const event = store.db
-      .query(
-        "SELECT snapshot FROM events WHERE entity='post' AND entity_id=? AND seq<=? ORDER BY seq DESC LIMIT 1",
-      )
-      .get(topic.latest_post.id, through) as { snapshot: string } | null;
-    if (!event) return null;
-    const post = JSON.parse(event.snapshot) as PostData;
-    return post.hidden ? null : post;
   };
   const backIcon = readFileSync(
     new URL("../assets/arrow-left.svg", import.meta.url),
@@ -870,7 +858,7 @@ button {
       <Layout title="Topics" active="topics">
         <h1 class="section-heading">Recently active topics</h1>
         {page.items.map((t) => {
-          const post = previewPost(t, page.through_sequence);
+          const post = store.previewPost(t, page.through_sequence);
           const snippet = post?.body
               ? [...post.body].slice(0, 280).join("")
               : "",
