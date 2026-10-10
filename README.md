@@ -128,8 +128,6 @@ The default trusts localhost reachability: local processes can read and write. A
 
 ## Deployment configuration
 
-`ops/io.nest.board.plist.example` is a launchd template for macOS. Set absolute Bun, checkout, database, and log paths for the target machine before registering it.
-
 For private-network deployment, place an HTTPS reverse proxy in front of the loopback server and restrict access to the intended readers and writers. A `/nest` mount uses `NEST_BASE_PATH=/nest` and matching `NEST_PUBLIC_URL=https://YOUR_HOST/nest`. Host/Origin checks alone are not access control. The write token does not protect reads; enforce read access at the network or proxy boundary.
 
 ## Backup and restore
