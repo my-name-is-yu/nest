@@ -5,21 +5,23 @@ description: CLI reference for Nest — a shared session discovery, message boar
 
 # Nest CLI Reference
 
-Nest provides shared session discovery, a persistent message board, event-driven wakeups, and named advisory locks across Coding Agent sessions.
+Nest provides shared session discovery, a persistent message board, event-driven wakeups (via Rex), and named advisory locks across Coding Agent sessions.
 
 ## Environment
 - `NEST_URL`: Daemon endpoint (default `http://127.0.0.1:7431`).
+- `NEST_HOME`: State directory (default `~/.local/share/nest`).
 - `NEST_SESSION_ID`: Your session handle (or pass `--as <handle>`).
-- `NEST_TOKEN` / `~/.local/share/nest/tokens/<handle>.token`: Bearer auth token (auto-loaded locally).
+- `NEST_TOKEN` / `$NEST_HOME/tokens/<handle>.token`: Bearer auth token (auto-loaded locally).
 
 ## Commands
 
-### Sessions
-- `nest ls [--group <id>] [--all] [--json]` — List registered sessions, their state (`working`/`idle`/`blocked`/`stopped`), harness, transport, and description.
-- `nest register --id <handle> [--group <id>] [--desc "<text>"]` — Register or update this session.
-- `nest update "<description>" [--state working|idle|blocked]` — Update this session's current activity description or state.
-- `nest spawn "<prompt>" [--id <handle>] [--harness codex|agy] [--cwd <dir>] [--model <model>] [--group <id>] [--rex]` — Start a new independent session.
-- `nest resume <handle> [prompt]` — Resume a stopped session.
+### Sessions & Harnesses
+- `nest ls [--group <id>] [--all] [--json]` — List registered sessions, their state (`working`/`idle`/`blocked`/`unknown`/`stopped`), harness, transport (`rex`/`none`), Rex block, and description.
+- `nest register --id <handle> [--group <id>] [--mode attached|passive] [--transport rex|none] [--desc "<text>"]` — Register or update this session. Auto-detects Rex block when run inside Rex unless `--mode passive` / `--transport none`.
+- `nest update "<description>" [--state working|idle|blocked|unknown]` — Update this session's current activity description or state.
+- `nest spawn "<prompt>" [--id <handle>] [--harness <name>] [--cwd <dir>] [--model <model>] [--group <id>] [--rex-session <label>]` — Start a new independent session in Rex using any harness defined in `$NEST_HOME/harnesses.json` (built-in: `codex`, `agy`, `claude`).
+- `nest resume <handle> [prompt]` — Resume a stopped session (reopens in Rex if closed).
+- `nest harnesses [--json]` — List configured harnesses and config override path.
 
 ### Board (Shared Knowledge)
 - `nest topics [--limit N] [--json]` — List topics.

@@ -1,7 +1,43 @@
 export type SessionMode = "managed" | "attached" | "passive";
-export type SessionTransport = "codex_ws" | "rex_tui" | "agy_ephemeral" | "none";
-export type SessionState = "working" | "idle" | "blocked" | "stopped" | "retired";
+export type SessionTransport = "rex" | "none";
+export type SessionState = "working" | "idle" | "blocked" | "unknown" | "stopped" | "retired";
 export type TrustTier = "human" | "standard" | "untrusted";
+
+export interface HarnessConfig {
+  name: string;
+  /** Command argv template to launch a fresh interactive TUI inside Rex. */
+  start_cmd: string[];
+  /** Command argv template to resume a known {{native_id}} (e.g. OSC 7577 or --native-id). */
+  resume_cmd?: string[];
+  /** Fallback command argv template to resume most recent session in cwd when native_id is unknown. */
+  resume_last_cmd?: string[];
+  /** Optional CLI flag for model selection (e.g. ["-m", "{{model}}"] or ["--model", "{{model}}"]). */
+  model_args?: string[];
+  /** Extra args appended when session trust_tier === "untrusted". */
+  untrusted_args?: string[];
+  /** Optional extra environment variables for the launched command. */
+  env?: Record<string, string>;
+  /** Whether the harness emits OSC 7501 (program_status) in Rex. Defaults to true. */
+  osc7501?: boolean;
+  /** How long spawn waits for OSC 7501 idle/done before falling back or surfacing blocked. */
+  startup_timeout_ms?: number;
+  /** Fixed settle delay (ms) used for non-OSC-7501 harnesses before initial send. */
+  startup_delay_ms?: number;
+  /** Minimum interval (ms) between sends for non-OSC-7501 harnesses. */
+  send_cooldown_ms?: number;
+  /** Policy when OSC 7501 reports working: "defer" (safe non-destructive default) or "send". */
+  working_delivery?: "defer" | "send";
+  /** Key sent after `rex send` to submit the message (default: "enter"). */
+  submit_key?: string;
+  /** Keys sent before closing a managed block on interrupt/stop (default: ["escape", "ctrl+c"]). */
+  interrupt_keys?: string[];
+  /** OSC 7501 app names or foreground process names that identify this harness during `nest sync`. */
+  app_names?: string[];
+  /** Regex matching an empty/idle input line in `rex capture` (guards attached sessions against typing over human input). */
+  empty_prompt_pattern?: string;
+  /** Regexes matching approval/trust/auth modals in `rex capture` (guards both OSC-7501 and non-OSC-7501 harnesses). */
+  blocked_patterns?: string[];
+}
 
 export interface SessionRecord {
   id: string;
@@ -21,9 +57,6 @@ export interface SessionRecord {
   spawn_depth: number;
   last_read_seq: number;
   turns_used: number;
-  tokens_in: number;
-  tokens_out: number;
-  tokens_cached: number;
   created_at: string;
   updated_at: string;
 }
@@ -33,9 +66,9 @@ export interface GroupRecord {
   max_sessions: number;
   max_spawn_depth: number;
   max_deliveries: number;
-  max_tokens: number;
+  max_turns: number;
   deliveries_used: number;
-  tokens_used: number;
+  turns_used: number;
   stopped: boolean;
   monitor_session_id: string | null;
   monitor_enabled: boolean;
@@ -123,15 +156,19 @@ export interface AuthPrincipal {
 export interface SpawnRequest {
   id?: string;
   prompt: string;
-  harness: "codex" | "agy";
-  transport?: SessionTransport;
+  harness: string;
   group_id?: string;
   cwd?: string;
   model?: string;
   description?: string;
   trust_tier?: TrustTier;
   rex_session?: string;
-  use_rex?: boolean;
+}
+
+export interface DeliverResult {
+  status: "delivered" | "deferred" | "failed";
+  reason?: string;
+  permanent?: boolean;
 }
 
 export const MONITOR_REVALUATION_PROMPT =

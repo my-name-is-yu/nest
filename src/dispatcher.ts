@@ -1,34 +1,43 @@
 import { randomBytes } from "node:crypto";
 import { canActAs, shouldHoldDelivery } from "./auth.ts";
+import { HarnessRegistry } from "./harnesses.ts";
 import { saveSessionToken, type NestPaths } from "./paths.ts";
+import { RexRuntime, type RexRunner } from "./rex.ts";
 import { HttpError, NestStore } from "./store.ts";
 import {
   MONITOR_REVALUATION_PROMPT,
   type AuthPrincipal,
   type DeliveryRecord,
+  type DeliverResult,
+  type HarnessConfig,
   type SessionRecord,
-  type SessionTransport,
   type SpawnRequest,
 } from "./types.ts";
-import type { AdapterCallbacks, DeliverResult } from "./adapters/types.ts";
-import { CodexAdapter } from "./adapters/codex.ts";
-import { RexAdapter } from "./adapters/rex.ts";
-import { AgyEphemeralAdapter } from "./adapters/agy.ts";
 
 export interface CustomTransportHandler {
-  spawn?: (session: SessionRecord, initialPrompt: string) => Promise<{ native_id?: string | null; state: "working" | "idle" }>;
+  spawn?: (
+    session: SessionRecord,
+    initialPrompt: string,
+  ) => Promise<{
+    native_id?: string | null;
+    rex_session_id?: string | null;
+    rex_block_id?: string | null;
+    state: "working" | "idle" | "blocked" | "unknown";
+    blocked_reason?: string;
+  }>;
   deliver: (session: SessionRecord, message: string, deliveries: DeliveryRecord[]) => Promise<DeliverResult>;
   stop?: (session: SessionRecord) => Promise<void> | void;
 }
 
 export class Dispatcher {
-  public codex: CodexAdapter;
-  public rex: RexAdapter;
-  public agy: AgyEphemeralAdapter;
+  public harnesses: HarnessRegistry;
+  public rex: RexRuntime;
 
   private draining = false;
   private drainScheduled = false;
   private drainAgain = false;
+  private activeDrain: Promise<void> | null = null;
+  private stopped = false;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private customHandler: CustomTransportHandler | null = null;
   private unsubStore: (() => void) | null = null;
@@ -39,90 +48,77 @@ export class Dispatcher {
     public nestUrl: string,
     public nestBin: string,
     private opts?: {
-      enableCodex?: boolean;
       enableRex?: boolean;
-      codexSocketPath?: string;
+      rexRunner?: RexRunner;
+      extraHarnesses?: Record<string, Partial<HarnessConfig>>;
       customHandler?: CustomTransportHandler;
     },
   ) {
     this.customHandler = opts?.customHandler ?? null;
-    const callbacks: AdapterCallbacks = {
-      onStateChange: (sessionId, state, source) => {
-        try {
-          const cur = this.store.getSession(sessionId);
-          if (cur && cur.state !== "retired" && cur.state !== state) {
-            this.store.updateSession(sessionId, { state }, source);
-          }
-        } catch {}
-      },
-      onUsage: (sessionId, delta) => {
-        const res = this.store.recordSessionUsage(sessionId, delta);
-        if (res?.groupBudgetExceeded) {
-          void this.interruptGroupSessions(res.group.id);
-        }
-      },
-      onNativeId: (sessionId, nativeId) => {
-        try {
-          this.store.updateSession(sessionId, { native_id: nativeId }, "adapter");
-        } catch {}
-      },
-      onExternalEvent: (eventType, filterKey, payload) => {
-        this.store.emitTargetedEvent({
-          type: eventType,
-          source: "system",
-          source_trust_tier: "human",
-          filter_key: filterKey,
-          payload,
-        });
-        this.scheduleDrain();
-      },
-      onDeliverySettled: (sessionId, deliveryIds, outcome) => {
-        const s = this.store.getSession(sessionId);
-        if (!s || deliveryIds.length === 0) return;
-        if (outcome.status === "delivered") {
-          this.store.completeDeliveries(deliveryIds, s.group_id);
-        } else if (outcome.status === "cancelled") {
-          this.store.cancelDeliveries(deliveryIds, outcome.reason || "cancelled");
-        } else {
-          this.store.requeueOrFailDeliveries(
-            deliveryIds,
-            outcome.reason || "async delivery failed",
-            Boolean(outcome.permanent),
-          );
-          if (!outcome.permanent) this.scheduleRetry();
-        }
-      },
-      onSessionError: (sessionId, source, error, details) => {
-        const s = this.store.getSession(sessionId);
-        this.store.emitRawEvent("session.error", source, s?.group_id ?? null, {
-          session_id: sessionId,
-          error,
-          ...(details ?? {}),
-        });
-      },
-      onActivityReady: () => {
-        this.scheduleDrain();
-      },
-    };
+    this.harnesses = new HarnessRegistry(paths.harnessesPath, opts?.extraHarnesses);
 
-    this.codex = new CodexAdapter(store, callbacks, opts?.codexSocketPath);
-    this.rex = new RexAdapter(store, callbacks, nestUrl, nestBin, paths.home, opts?.enableRex !== false);
-    this.agy = new AgyEphemeralAdapter(callbacks, nestUrl, nestBin);
+    this.rex = new RexRuntime(
+      store,
+      this.harnesses,
+      {
+        onStateChange: (sessionId, state, source) => {
+          try {
+            const cur = this.store.getSession(sessionId);
+            if (cur && cur.state !== "retired" && cur.state !== state) {
+              this.store.updateSession(sessionId, { state }, source);
+            }
+          } catch {}
+        },
+        onTurnComplete: (sessionId) => {
+          const res = this.store.recordSessionTurn(sessionId);
+          if (res?.groupBudgetExceeded) {
+            void this.interruptGroupSessions(res.group.id);
+          }
+        },
+        onNativeId: (sessionId, nativeId) => {
+          try {
+            this.store.updateSession(sessionId, { native_id: nativeId }, "rex");
+          } catch {}
+        },
+        onSessionBlocked: (sessionId, reason) => {
+          const s = this.store.getSession(sessionId);
+          this.store.emitRawEvent("session.blocked", "rex", s?.group_id ?? null, {
+            session_id: sessionId,
+            reason,
+          });
+        },
+        onExternalEvent: (eventType, filterKey, payload) => {
+          this.store.emitTargetedEvent({
+            type: eventType,
+            source: "system",
+            source_trust_tier: "human",
+            filter_key: filterKey,
+            payload,
+          });
+          this.scheduleDrain();
+        },
+        onActivityReady: () => {
+          this.scheduleDrain();
+        },
+      },
+      nestUrl,
+      nestBin,
+      paths.home,
+      opts?.enableRex !== false,
+      opts?.rexRunner,
+    );
   }
 
-  async start(): Promise<{ codex: boolean; rex: boolean }> {
+  async start(): Promise<{ rex: boolean }> {
+    this.stopped = false;
     this.store.recoverInflightDeliveries();
-
-    let codexOk = false;
-    if (this.opts?.enableCodex !== false) {
-      codexOk = await this.codex.start();
-    }
     const rexOk = this.rex.start();
 
     this.unsubStore = this.store.onEvent((ev) => {
       if (
         ev.type === "mention" ||
         ev.type === "topic.updated" ||
+        ev.type === "session.init" ||
         ev.type === "session.resume" ||
         ev.type === "group.all_idle" ||
         ev.type === "group.resumed" ||
@@ -137,11 +133,11 @@ export class Dispatcher {
     });
 
     this.scheduleDrain();
-
-    return { codex: codexOk, rex: rexOk };
+    return { rex: rexOk };
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
@@ -150,12 +146,11 @@ export class Dispatcher {
       this.unsubStore();
       this.unsubStore = null;
     }
-    this.codex.stop();
     this.rex.stop();
   }
 
   private scheduleRetry(delayMs = 2000): void {
-    if (this.retryTimer) return;
+    if (this.stopped || this.retryTimer) return;
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
       this.scheduleDrain();
@@ -167,94 +162,106 @@ export class Dispatcher {
   }
 
   scheduleDrain(): void {
-    if (this.drainScheduled) return;
+    if (this.stopped || this.drainScheduled) return;
     this.drainScheduled = true;
     queueMicrotask(() => {
       this.drainScheduled = false;
-      void this.drainOnce();
+      if (!this.stopped) void this.drainOnce();
     });
   }
 
   async drainOnce(): Promise<void> {
-    if (this.draining) {
+    if (this.stopped) return;
+    if (this.activeDrain) {
       this.drainAgain = true;
+      await this.activeDrain;
       return;
     }
-    this.draining = true;
-    let needsRetry = false;
-    try {
-      // 1. Drain pending deliveries per target session
-      const targets = this.store.pendingTargetSessions();
-      for (const targetId of targets) {
-        const session = this.store.getSession(targetId);
-        if (!session || session.state === "retired" || session.transport === "none") continue;
 
-        const batch = this.store.claimPendingBatch(targetId, 10);
-        if (batch.length === 0) continue;
-
-        const ids = batch.map((d) => d.id);
-        const text = this.formatDeliveryPayload(session, batch);
-
-        let result: DeliverResult;
-        try {
-          if (this.customHandler) {
-            result = await this.customHandler.deliver(session, text, batch);
-          } else if (session.transport === "codex_ws") {
-            result = await this.codex.deliver(session, text);
-          } else if (session.transport === "rex_tui") {
-            result = await this.rex.deliver(session, text);
-          } else if (session.transport === "agy_ephemeral") {
-            result = await this.agy.deliver(session, text, ids);
-          } else {
-            result = { status: "failed", reason: `Unsupported transport: ${session.transport}`, permanent: true };
+    const run = async () => {
+      this.draining = true;
+      let passes = 0;
+      try {
+        do {
+          this.drainAgain = false;
+          passes++;
+          const needsRetry = await this.runSingleDrainPass();
+          if (needsRetry && !this.stopped) {
+            this.scheduleRetry();
           }
-        } catch (err) {
-          result = { status: "failed", reason: String(err) };
-        }
-
-        if (result.status === "delivered") {
-          this.store.completeDeliveries(ids, session.group_id);
-        } else if (result.status === "accepted") {
-          // Delivery stays 'delivering' until adapter invokes onDeliverySettled upon turn completion
-        } else if (result.status === "deferred") {
-          needsRetry = true;
-          // Put back to pending without burning retry count
-          const tx = this.store.db.transaction(() => {
-            for (const id of ids) {
-              this.store.db
-                .query(
-                  `UPDATE deliveries SET status = 'pending', attempts = MAX(0, attempts - 1), last_error = ? WHERE id = ?`,
-                )
-                .run((result.reason || "deferred").slice(0, 400), id);
-            }
-          });
-          tx();
-        } else {
-          this.store.requeueOrFailDeliveries(
-            ids,
-            result.reason || "delivery error",
-            Boolean(result.permanent),
-          );
-          if (!result.permanent) needsRetry = true;
-        }
-      }
-
-      // 2. Evaluate all-idle Monitor triggers
-      const monTriggers = this.store.evaluateMonitorCandidates();
-      if (monTriggers.length > 0) {
-        // Immediately drain the newly queued Monitor delivery
+        } while (!this.stopped && this.drainAgain && passes < 5);
+      } finally {
         this.draining = false;
-        await this.drainOnce();
-        return;
+        this.activeDrain = null;
       }
-    } finally {
-      this.draining = false;
-      if (needsRetry) this.scheduleRetry();
-      if (this.drainAgain) {
-        this.drainAgain = false;
-        this.scheduleDrain();
+    };
+
+    this.activeDrain = run();
+    await this.activeDrain;
+  }
+
+  private async runSingleDrainPass(): Promise<boolean> {
+    let needsRetry = false;
+    const targets = this.store.pendingTargetSessions();
+    for (const targetId of targets) {
+      if (this.stopped) return false;
+      const session = this.store.getSession(targetId);
+      if (!session || session.state === "retired" || session.transport === "none") continue;
+
+      const batch = this.store.claimPendingBatch(targetId, 10);
+      if (batch.length === 0) continue;
+
+      const ids = batch.map((d) => d.id);
+      const text = this.formatDeliveryPayload(session, batch);
+
+      let result: DeliverResult;
+      try {
+        if (this.customHandler) {
+          result = await this.customHandler.deliver(session, text, batch);
+        } else if (session.transport === "rex") {
+          result = await this.rex.deliver(session, text);
+        } else {
+          result = {
+            status: "failed",
+            reason: `Unsupported transport: ${session.transport}`,
+            permanent: true,
+          };
+        }
+      } catch (err) {
+        result = { status: "failed", reason: String(err) };
+      }
+      if (this.stopped) return false;
+
+      if (result.status === "delivered") {
+        this.store.completeDeliveries(ids, session.group_id);
+      } else if (result.status === "deferred") {
+        needsRetry = true;
+        const tx = this.store.db.transaction(() => {
+          for (const id of ids) {
+            this.store.db
+              .query(
+                `UPDATE deliveries SET status = 'pending', attempts = MAX(0, attempts - 1), last_error = ? WHERE id = ?`,
+              )
+              .run((result.reason || "deferred").slice(0, 400), id);
+          }
+        });
+        tx();
+      } else {
+        this.store.requeueOrFailDeliveries(
+          ids,
+          result.reason || "delivery error",
+          Boolean(result.permanent),
+        );
+        if (!result.permanent) needsRetry = true;
       }
     }
+
+    if (this.stopped) return false;
+    const monTriggers = this.store.evaluateMonitorCandidates();
+    if (monTriggers.length > 0) {
+      this.drainAgain = true;
+    }
+    return needsRetry;
   }
 
   /**
@@ -271,6 +278,11 @@ export class Dispatcher {
       return `[nest monitor] group=${p.group_id} epoch=${p.epoch_seq} (as=${session.id}, cli=${this.nestBin}, url=${this.nestUrl}${homePart}): ${MONITOR_REVALUATION_PROMPT}`;
     }
 
+    // Deferred initial spawn prompt after a blocked startup modal (e.g. Trust this folder?) is resolved
+    if (nonMon.length === 1 && nonMon[0].event?.type === "session.init" && !mon) {
+      return String(nonMon[0].event.payload.prompt ?? "");
+    }
+
     const parts = nonMon.map((d) => {
       const ev = d.event!;
       const p = ev.payload;
@@ -280,6 +292,9 @@ export class Dispatcher {
       if (ev.type === "topic.updated") {
         return `topic.updated post=#${p.post_id} topic=#${p.topic_id} from=${p.from}: "${String(p.preview ?? "").replace(/\s+/g, " ")}"`;
       }
+      if (ev.type === "session.init") {
+        return `initial_prompt: ${String(p.prompt ?? "")}`;
+      }
       return `${ev.type} from=${ev.source} payload=${JSON.stringify(p)}`;
     });
 
@@ -287,7 +302,7 @@ export class Dispatcher {
     const base = `[nest event] ${summary} (session=${session.id}, url=${this.nestUrl}, cli=${this.nestBin}${homePart})`;
     if (mon) {
       const p = mon.event!.payload;
-      return `${base}\n[nest monitor] group=${p.group_id} epoch=${p.epoch_seq} (as=${session.id}, cli=${this.nestBin}, url=${this.nestUrl}${homePart}): ${MONITOR_REVALUATION_PROMPT}`;
+      return `${base} | [nest monitor] group=${p.group_id} epoch=${p.epoch_seq}: ${MONITOR_REVALUATION_PROMPT}`;
     }
     return base;
   }
@@ -295,7 +310,16 @@ export class Dispatcher {
   async spawnSession(
     req: SpawnRequest,
     principal: AuthPrincipal,
-  ): Promise<{ session: SessionRecord; token: string }> {
+  ): Promise<{ session: SessionRecord; token: string; blocked_reason?: string }> {
+    const harnessCfg = this.harnesses.get(req.harness);
+    if (!harnessCfg) {
+      const available = this.harnesses.list().map((h) => h.name).join(", ");
+      throw new HttpError(
+        400,
+        `Unknown harness "${req.harness}". Configured harnesses: ${available} (edit ${this.paths.harnessesPath} to add new harnesses).`,
+      );
+    }
+
     const creator = principal.sessionId || "human";
     const parent = principal.sessionId ? this.store.getSession(principal.sessionId) : null;
     const groupId = req.group_id || parent?.group_id || "default";
@@ -306,21 +330,9 @@ export class Dispatcher {
       throw new HttpError(429, gate.reason || "Spawn blocked by group budget/state");
     }
 
-    const id = req.id || `${req.harness}-${randomBytes(3).toString("hex")}`;
-    let transport: SessionTransport | undefined = req.transport;
-    if (!transport) {
-      if (req.harness === "codex") {
-        transport = this.codex.isAvailable()
-          ? "codex_ws"
-          : this.rex.isAvailable()
-            ? "rex_tui"
-            : "codex_ws";
-      } else {
-        transport = req.use_rex && this.rex.isAvailable() ? "rex_tui" : "agy_ephemeral";
-      }
-    }
+    const id = req.id || `${harnessCfg.name}-${randomBytes(3).toString("hex")}`;
 
-    // Enforce trust boundary: a lower-trust session cannot spawn a higher-trust session
+    // Enforce trust boundary: lower-trust sessions cannot spawn higher-trust sessions
     const requestedTier = req.trust_tier || (principal.trustTier === "untrusted" ? "untrusted" : "standard");
     const effectiveTier =
       principal.trustTier === "untrusted"
@@ -332,9 +344,9 @@ export class Dispatcher {
     const { session, token } = this.store.registerSession({
       id,
       group_id: groupId,
-      harness: req.harness,
+      harness: harnessCfg.name,
       mode: "managed",
-      transport,
+      transport: "rex",
       cwd: req.cwd || parent?.cwd || process.cwd(),
       model: req.model ?? null,
       description: req.description || req.prompt.replace(/\s+/g, " ").slice(0, 120),
@@ -350,39 +362,44 @@ export class Dispatcher {
     // Purely factual identity header (NO workflow/coordination instructions!)
     const homeFlag = process.env.NEST_HOME ? ` home=${this.paths.home}` : "";
     const factualHeader = `[nest session] id=${session.id} group=${session.group_id} url=${this.nestUrl} cli=${this.nestBin}${homeFlag}`;
-    const fullPrompt = `${factualHeader}\n\n${req.prompt}`;
+    const fullPrompt = `${factualHeader} ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
 
     try {
-      let spawnRes;
-      if (this.customHandler?.spawn) {
-        spawnRes = await this.customHandler.spawn(session, fullPrompt);
-      } else if (transport === "codex_ws") {
-        spawnRes = await this.codex.spawn(session, fullPrompt);
-      } else if (transport === "rex_tui") {
-        spawnRes = await this.rex.spawn(session, fullPrompt, {
-          rexSessionLabel: req.rex_session,
-        });
-      } else if (transport === "agy_ephemeral") {
-        spawnRes = await this.agy.spawn(session, fullPrompt);
-      } else {
-        throw new HttpError(400, `Cannot spawn with transport "${transport}"`);
-      }
+      const spawnRes = this.customHandler?.spawn
+        ? await this.customHandler.spawn(session, fullPrompt)
+        : await this.rex.spawn(session, harnessCfg, fullPrompt, {
+            rexSessionLabel: req.rex_session,
+            mode: "start",
+          });
 
       const updated = this.store.updateSession(
         session.id,
         {
           ...(spawnRes.native_id ? { native_id: spawnRes.native_id } : {}),
-          ...("rex_session_id" in spawnRes && spawnRes.rex_session_id
-            ? { rex_session_id: spawnRes.rex_session_id }
-            : {}),
-          ...("rex_block_id" in spawnRes && spawnRes.rex_block_id
-            ? { rex_block_id: spawnRes.rex_block_id }
-            : {}),
+          ...(spawnRes.rex_session_id ? { rex_session_id: spawnRes.rex_session_id } : {}),
+          ...(spawnRes.rex_block_id ? { rex_block_id: spawnRes.rex_block_id } : {}),
           state: spawnRes.state,
         },
         creator,
       );
-      return { session: updated, token: token! };
+
+      // If startup hit a human approval/trust modal, safely queue initialPrompt so it auto-fires once approved in Rex
+      if (spawnRes.state === "blocked") {
+        this.store.emitTargetedEvent({
+          type: "session.init",
+          source: creator,
+          source_trust_tier: principal.trustTier,
+          target_session: session.id,
+          payload: { prompt: fullPrompt, reason: spawnRes.blocked_reason ?? "blocked on startup" },
+        });
+        this.scheduleRetry(2000);
+      }
+
+      return {
+        session: updated,
+        token: token!,
+        ...(spawnRes.blocked_reason ? { blocked_reason: spawnRes.blocked_reason } : {}),
+      };
     } catch (err) {
       this.store.updateSession(session.id, { state: "stopped" }, "system");
       throw err instanceof HttpError ? err : new HttpError(502, `Spawn failed: ${String(err)}`);
@@ -398,7 +415,6 @@ export class Dispatcher {
     if (!s) throw new HttpError(404, `Session "${sessionId}" not found`);
     if (s.state === "retired") throw new HttpError(400, `Session "${sessionId}" is retired`);
 
-    // Enforce the same trust-tier boundary as message delivery (prevent confused-deputy escalation via resume)
     if (shouldHoldDelivery(principal.trustTier, s.trust_tier)) {
       throw new HttpError(
         403,
@@ -411,8 +427,8 @@ export class Dispatcher {
     if (g.max_deliveries > 0 && g.deliveries_used >= g.max_deliveries) {
       throw new HttpError(429, `Group "${s.group_id}" reached max_deliveries (${g.max_deliveries})`);
     }
-    if (g.max_tokens > 0 && g.tokens_used >= g.max_tokens) {
-      throw new HttpError(429, `Group "${s.group_id}" reached max_tokens (${g.max_tokens})`);
+    if (g.max_turns > 0 && g.turns_used >= g.max_turns) {
+      throw new HttpError(429, `Group "${s.group_id}" reached max_turns (${g.max_turns})`);
     }
 
     if (s.transport === "none") {
@@ -422,8 +438,6 @@ export class Dispatcher {
       return { session: this.store.updateSession(s.id, { state: "idle" }, principal.sessionId || "human") };
     }
 
-    // Non-admin peer resumes route through the unified event/delivery pipeline so attribution,
-    // audit trail, budget accounting, and retry semantics stay 100% consistent.
     if (principal.kind === "session") {
       this.store.emitTargetedEvent({
         type: "session.resume",
@@ -441,16 +455,10 @@ export class Dispatcher {
       prompt ||
       `[nest event] resumed session=${s.id} url=${this.nestUrl} cli=${this.nestBin}${homePart}`;
 
-    let res: DeliverResult;
-    if (this.customHandler) {
-      res = await this.customHandler.deliver(s, msg, []);
-    } else if (s.transport === "codex_ws") {
-      res = await this.codex.deliver(s, msg);
-    } else if (s.transport === "rex_tui") {
-      res = await this.rex.deliver(s, msg);
-    } else {
-      res = await this.agy.deliver(s, msg);
-    }
+    const res = this.customHandler
+      ? await this.customHandler.deliver(s, msg, [])
+      : await this.rex.deliver(s, msg);
+
     if (res.status === "failed") {
       throw new HttpError(502, `Resume failed: ${res.reason}`);
     }
@@ -466,15 +474,11 @@ export class Dispatcher {
     for (const s of sessions) {
       if (this.customHandler?.stop) {
         await this.customHandler.stop(s);
-      } else if (s.transport === "codex_ws") {
-        await this.codex.interrupt(s);
-      } else if (s.transport === "agy_ephemeral") {
-        this.agy.stopSession(s.id);
-      } else if (s.transport === "rex_tui") {
-        this.rex.closeBlock(s);
+      } else if (s.transport === "rex") {
+        await this.rex.stopSession(s);
       }
       const cur = this.store.getSession(s.id);
-      if (cur && (cur.state === "working" || cur.state === "blocked" || s.state === "working" || s.state === "blocked")) {
+      if (cur && s.mode === "managed" && cur.state !== "retired" && cur.state !== "stopped") {
         this.store.updateSession(s.id, { state: "stopped" }, "system");
       }
     }
@@ -496,15 +500,12 @@ export class Dispatcher {
     return { stopped_groups: stopped };
   }
 
-  async syncAll(opts?: { importCodexRecent?: number; importRex?: boolean; groupId?: string }) {
-    const codex = await this.codex.syncThreads({
-      importRecent: opts?.importCodexRecent,
-      groupId: opts?.groupId,
-    });
-    const rex = this.rex.syncLiveBlocks({
-      importNew: opts?.importRex,
-      groupId: opts?.groupId,
-    });
-    return { codex, rex };
+  syncAll(opts?: { importRex?: boolean; groupId?: string }) {
+    return {
+      rex: this.rex.syncLiveBlocks({
+        importNew: opts?.importRex !== false,
+        groupId: opts?.groupId,
+      }),
+    };
   }
 }

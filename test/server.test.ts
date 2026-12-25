@@ -50,7 +50,6 @@ async function setupEnv(): Promise<TestEnv> {
   };
 
   const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:0", "/usr/local/bin/nest", {
-    enableCodex: false,
     enableRex: false,
     customHandler: handler,
   });

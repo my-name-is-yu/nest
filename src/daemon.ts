@@ -9,14 +9,12 @@ function parseArgs(argv: string[]) {
   const opts = {
     host: process.env.NEST_HOST || "127.0.0.1",
     port: Number(process.env.NEST_PORT || "7431"),
-    enableCodex: process.env.NEST_NO_CODEX !== "1",
     enableRex: process.env.NEST_NO_REX !== "1",
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--host" && argv[i + 1]) opts.host = argv[++i];
     else if (a === "--port" && argv[i + 1]) opts.port = Number(argv[++i]);
-    else if (a === "--no-codex") opts.enableCodex = false;
     else if (a === "--no-rex") opts.enableRex = false;
   }
   return opts;
@@ -33,11 +31,10 @@ async function main() {
   const nestBin = resolve(import.meta.dir, "../bin/nest");
 
   const dispatcher = new Dispatcher(store, paths, nestUrl, nestBin, {
-    enableCodex: opts.enableCodex,
     enableRex: opts.enableRex,
   });
 
-  const adapterStatus = await dispatcher.start();
+  const runtimeStatus = await dispatcher.start();
   const server = createNestServer({
     host: opts.host,
     port: opts.port,
@@ -54,8 +51,8 @@ async function main() {
       pid: process.pid,
       url: `http://${opts.host}:${server.port}`,
       db: paths.dbPath,
-      codex_ws: adapterStatus.codex,
-      rex: adapterStatus.rex,
+      harnesses_config: paths.harnessesPath,
+      rex: runtimeStatus.rex,
     }),
   );
 

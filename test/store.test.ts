@@ -21,7 +21,7 @@ describe("NestStore — 5 Primitives & Monitor", () => {
       group_id: "research",
       harness: "codex",
       mode: "managed",
-      transport: "codex_ws",
+      transport: "rex",
       description: "initial task",
       state: "working",
     });
@@ -52,8 +52,8 @@ describe("NestStore — 5 Primitives & Monitor", () => {
 
   test("Board Pull vs Push: mentions, warnings, FTS5 search, byte-capped pinned unread cursor", () => {
     const store = new NestStore(":memory:");
-    store.registerSession({ id: "alpha", harness: "codex", mode: "managed", transport: "codex_ws" });
-    store.registerSession({ id: "beta", harness: "agy", mode: "managed", transport: "agy_ephemeral" });
+    store.registerSession({ id: "alpha", harness: "codex", mode: "managed", transport: "rex" });
+    store.registerSession({ id: "beta", harness: "agy", mode: "managed", transport: "rex" });
     store.registerSession({ id: "gui", harness: "external", mode: "passive", transport: "none" });
 
     const p1 = store.createPost({
@@ -102,9 +102,9 @@ describe("NestStore — 5 Primitives & Monitor", () => {
 
   test("Subscriptions: topic.updated without duplicate mention delivery & external events", () => {
     const store = new NestStore(":memory:");
-    store.registerSession({ id: "a", harness: "codex", mode: "managed", transport: "codex_ws" });
-    store.registerSession({ id: "b", harness: "codex", mode: "managed", transport: "codex_ws" });
-    store.registerSession({ id: "c", harness: "agy", mode: "managed", transport: "agy_ephemeral" });
+    store.registerSession({ id: "a", harness: "codex", mode: "managed", transport: "rex" });
+    store.registerSession({ id: "b", harness: "codex", mode: "managed", transport: "rex" });
+    store.registerSession({ id: "c", harness: "agy", mode: "managed", transport: "rex" });
 
     const p1 = store.createPost({ author: "a", author_trust_tier: "standard", body: "topic start" });
     store.addSubscription("b", "topic.updated", String(p1.topic.id));
@@ -180,7 +180,7 @@ describe("NestStore — 5 Primitives & Monitor", () => {
       id: "worker",
       harness: "codex",
       mode: "managed",
-      transport: "codex_ws",
+      transport: "rex",
       trust_tier: "standard",
     });
 
@@ -208,20 +208,20 @@ describe("NestStore — 5 Primitives & Monitor", () => {
     store.close();
   });
 
-  test("Group budgets (max_sessions, max_spawn_depth, max_deliveries, max_tokens) and stopGroup", () => {
+  test("Group budgets (max_sessions, max_spawn_depth, max_deliveries, max_turns) and stopGroup", () => {
     const store = new NestStore(":memory:");
     store.updateGroup("g1", {
       max_sessions: 2,
       max_spawn_depth: 1,
       max_deliveries: 2,
-      max_tokens: 1000,
+      max_turns: 2,
     });
 
-    store.registerSession({ id: "s1", group_id: "g1", harness: "codex", mode: "managed", transport: "codex_ws", spawn_depth: 0 });
+    store.registerSession({ id: "s1", group_id: "g1", harness: "codex", mode: "managed", transport: "rex", spawn_depth: 0 });
     expect(store.checkCanSpawn("g1", 0).allowed).toBe(true);
     expect(store.checkCanSpawn("g1", 1).allowed).toBe(false); // depth 2 > 1
 
-    store.registerSession({ id: "s2", group_id: "g1", harness: "codex", mode: "managed", transport: "codex_ws", spawn_depth: 1 });
+    store.registerSession({ id: "s2", group_id: "g1", harness: "codex", mode: "managed", transport: "rex", spawn_depth: 1 });
     expect(store.checkCanSpawn("g1", 0).allowed).toBe(false); // 2 >= max_sessions(2)
 
     // Delivery cap triggers auto-stop
@@ -235,12 +235,14 @@ describe("NestStore — 5 Primitives & Monitor", () => {
     store.completeDeliveries(b2.map((d) => d.id), "g1");
     expect(store.getGroup("g1")!.stopped).toBe(true);
 
-    // Resume + reset counters, then test max_tokens auto-stop
+    // Resume + reset counters, then test max_turns auto-stop
     store.resumeGroup("g1", true);
     expect(store.getGroup("g1")!.stopped).toBe(false);
     expect(store.getGroup("g1")!.deliveries_used).toBe(0);
+    expect(store.getGroup("g1")!.turns_used).toBe(0);
 
-    const u = store.recordSessionUsage("s1", { turns: 1, tokens_in: 600, tokens_out: 450 });
+    expect(store.recordSessionTurn("s1", 1)?.groupBudgetExceeded).toBe(false);
+    const u = store.recordSessionTurn("s1", 1);
     expect(u?.groupBudgetExceeded).toBe(true);
     expect(store.getGroup("g1")!.stopped).toBe(true);
     store.close();
@@ -248,8 +250,8 @@ describe("NestStore — 5 Primitives & Monitor", () => {
 
   test("Monitor all-idle epoch: fires once, no self-retrigger, respects external wait & manual stop", () => {
     const store = new NestStore(":memory:");
-    store.registerSession({ id: "worker", group_id: "lab", harness: "codex", mode: "managed", transport: "codex_ws", state: "working" });
-    store.registerSession({ id: "mon", group_id: "lab", harness: "agy", mode: "managed", transport: "agy_ephemeral", state: "idle" });
+    store.registerSession({ id: "worker", group_id: "lab", harness: "codex", mode: "managed", transport: "rex", state: "working" });
+    store.registerSession({ id: "mon", group_id: "lab", harness: "agy", mode: "managed", transport: "rex", state: "idle" });
     store.updateGroup("lab", { monitor_session_id: "mon", monitor_enabled: true });
 
     // Worker still working -> no trigger
@@ -296,8 +298,8 @@ describe("NestStore — 5 Primitives & Monitor", () => {
 
   test("Regression P1: external process.exited event consumes one-shot wait so Monitor fires automatically afterward", () => {
     const store = new NestStore(":memory:");
-    store.registerSession({ id: "worker", group_id: "exp", harness: "codex", mode: "managed", transport: "codex_ws", state: "idle" });
-    store.registerSession({ id: "mon", group_id: "exp", harness: "agy", mode: "managed", transport: "agy_ephemeral", state: "idle" });
+    store.registerSession({ id: "worker", group_id: "exp", harness: "codex", mode: "managed", transport: "rex", state: "idle" });
+    store.registerSession({ id: "mon", group_id: "exp", harness: "agy", mode: "managed", transport: "rex", state: "idle" });
     store.updateGroup("exp", { monitor_session_id: "mon", monitor_enabled: true });
 
     // Subscribe to external experiment completion; Monitor stays dormant while experiment runs
@@ -333,8 +335,8 @@ describe("NestStore — 5 Primitives & Monitor", () => {
 
   test("Regression P1: group.all_idle never shares a batch with or swallows normal mention deliveries", () => {
     const store = new NestStore(":memory:");
-    store.registerSession({ id: "worker", group_id: "lab", harness: "codex", mode: "managed", transport: "codex_ws", state: "idle" });
-    store.registerSession({ id: "mon", group_id: "lab", harness: "agy", mode: "managed", transport: "agy_ephemeral", state: "idle" });
+    store.registerSession({ id: "worker", group_id: "lab", harness: "codex", mode: "managed", transport: "rex", state: "idle" });
+    store.registerSession({ id: "mon", group_id: "lab", harness: "agy", mode: "managed", transport: "rex", state: "idle" });
     store.updateGroup("lab", { monitor_session_id: "mon", monitor_enabled: true });
 
     // Monitor fires and queues group.all_idle delivery to `mon`

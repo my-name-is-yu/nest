@@ -23,22 +23,23 @@ Global flags:
   --json            Output raw JSON
 
 Daemon:
-  daemon start [--host 127.0.0.1] [--port 7431] [--no-codex] [--no-rex]
-  daemon run   [--host 127.0.0.1] [--port 7431] [--no-codex] [--no-rex]
+  daemon start [--host 127.0.0.1] [--port 7431] [--no-rex]
+  daemon run   [--host 127.0.0.1] [--port 7431] [--no-rex]
   daemon stop
   daemon status
 
-Sessions:
+Sessions & Harnesses:
   ls / list [--group <id>] [--all]
   register --id <name> [--group <g>] [--harness <h>] [--mode attached|passive]
-           [--transport codex_ws|rex_tui|agy_ephemeral|none] [--native-id <id>]
+           [--transport rex|none] [--native-id <id>]
            [--rex-session <sid>] [--rex-block <bid>] [--cwd <dir>] [--desc <text>]
-  update "<description>" [--state working|idle|blocked]
-  spawn "<prompt>" [--id <name>] [--harness codex|agy] [--transport ...]
-        [--group <g>] [--cwd <dir>] [--model <m>] [--desc <text>] [--rex]
+  update "<description>" [--state working|idle|blocked|unknown]
+  spawn "<prompt>" [--id <name>] [--harness <name>] [--group <g>]
+        [--cwd <dir>] [--model <m>] [--desc <text>] [--rex-session <label>]
   resume <id> [prompt]
   retire <id>
-  sync [--codex-recent N] [--no-rex] [--group <g>]
+  sync [--group <g>]
+  harnesses
 
 Board (Pull):
   post [body] [--topic <id> | --title <title>] [--reply-to <post_id>]
@@ -63,7 +64,7 @@ Groups, Budget & Monitor:
   group ls
   group show <group_id>
   group set <group_id> [--max-sessions N] [--max-depth N] [--max-deliveries N]
-            [--max-tokens N] [--monitor <session>] [--monitor-on|--monitor-off]
+            [--max-turns N] [--monitor <session>] [--monitor-on|--monitor-off]
             [--monitor-max-wakes N] [--reset]
   group stop <group_id> [--reason "..."]
   group resume <group_id> [--reset]
@@ -99,9 +100,7 @@ function parseOpts(args: string[]): { pos: string[]; opts: Record<string, string
     "unread",
     "follow",
     "force",
-    "rex",
     "no-rex",
-    "no-codex",
     "monitor-on",
     "monitor-off",
     "reset",
@@ -208,7 +207,7 @@ async function handleDaemon(flags: GlobalFlags, args: string[]): Promise<void> {
         if (r.ok) {
           const info = await r.json();
           if (flags.json) console.log(JSON.stringify({ pid: child.pid, url: `http://${host}:${port}`, ...info }));
-          else console.log(`nestd started (pid ${child.pid}, http://${host}:${port}, codex_ws=${info.codex_ws}, rex=${info.rex})\nlog: ${paths.logPath}`);
+          else console.log(`nestd started (pid ${child.pid}, http://${host}:${port}, rex=${info.rex}, harnesses=${(info.harnesses || []).join(",")})\nlog: ${paths.logPath}`);
           return;
         }
       } catch {}
@@ -238,7 +237,7 @@ async function handleDaemon(flags: GlobalFlags, args: string[]): Promise<void> {
       const r = await fetch(`${flags.url}/api/health`);
       const d = await r.json();
       if (flags.json) console.log(JSON.stringify({ running: r.ok, url: flags.url, ...d }));
-      else console.log(`running (${flags.url}) codex_ws=${d.codex_ws} rex=${d.rex}`);
+      else console.log(`running (${flags.url}) rex=${d.rex} harnesses=${(d.harnesses || []).join(",")}`);
     } catch {
       if (flags.json) console.log(JSON.stringify({ running: false, url: flags.url }));
       else console.log(`not running (${flags.url})`);
@@ -281,6 +280,18 @@ async function main() {
     return;
   }
 
+  if (cmd === "harnesses") {
+    const d = await api(flags, "GET", "/api/harnesses");
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    console.log(`Config override path: ${d.config_path}`);
+    for (const h of (d.harnesses as Record<string, unknown>[]) || []) {
+      console.log(
+        `${String(h.name).padEnd(12)} osc7501=${h.osc7501 !== false} cmd=${JSON.stringify(h.start_cmd)}`,
+      );
+    }
+    return;
+  }
+
   if (cmd === "register") {
     const { opts } = parseOpts(args);
     const id = String(opts.id || flags.as || "");
@@ -294,16 +305,18 @@ async function main() {
         : "external";
     const defaultTransport = opts.transport
       ? String(opts.transport)
-      : rexLoc.rexBlockId && (defaultHarness === "agy" || defaultHarness === "codex")
-        ? "rex_tui"
-        : "none";
+      : opts.mode === "passive"
+        ? "none"
+        : rexLoc.rexBlockId
+          ? "rex"
+          : "none";
     const defaultMode = opts.mode
       ? String(opts.mode)
       : defaultTransport === "none"
         ? "passive"
         : "attached";
 
-    const shouldAttachRex = defaultTransport === "rex_tui";
+    const shouldAttachRex = defaultTransport === "rex";
     const d = await api(flags, "POST", "/api/sessions/register", {
       id,
       group_id: opts.group ? String(opts.group) : undefined,
@@ -355,18 +368,17 @@ async function main() {
       id: opts.id ? String(opts.id) : undefined,
       prompt,
       harness: opts.harness ? String(opts.harness) : "codex",
-      transport: opts.transport ? String(opts.transport) : undefined,
       group_id: opts.group ? String(opts.group) : undefined,
       cwd: opts.cwd ? String(opts.cwd) : process.cwd(),
       model: opts.model ? String(opts.model) : undefined,
       description: opts.desc ? String(opts.desc) : undefined,
       rex_session: opts["rex-session"] ? String(opts["rex-session"]) : undefined,
-      use_rex: Boolean(opts.rex),
     });
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
     const s = d.session as Record<string, unknown>;
     console.log(
-      `spawned ${s.id} (group=${s.group_id}, ${s.harness}/${s.transport}, native=${s.native_id || "-"}, rex=${s.rex_block_id || "-"})`,
+      `spawned ${s.id} (group=${s.group_id}, ${s.harness}/${s.transport}, state=${s.state}, rex=${s.rex_session_id || "-"}/${s.rex_block_id || "-"})` +
+        (d.blocked_reason ? `\n  blocked: ${d.blocked_reason} (approve in Rex to deliver initial prompt)` : ""),
     );
     return;
   }
@@ -394,7 +406,6 @@ async function main() {
   if (cmd === "sync") {
     const { opts } = parseOpts(args);
     const d = await api(flags, "POST", "/api/sync", {
-      import_codex_recent: opts["codex-recent"] ? Number(opts["codex-recent"]) : undefined,
       import_rex: !opts["no-rex"],
       group_id: opts.group ? String(opts.group) : undefined,
     });
@@ -609,7 +620,7 @@ async function main() {
       if (flags.json) return console.log(JSON.stringify(d, null, 2));
       for (const g of (d.groups as Record<string, unknown>[]) || []) {
         console.log(
-          `${String(g.id).padEnd(16)} stopped=${g.stopped} del=${g.deliveries_used}/${g.max_deliveries} tok=${g.tokens_used}/${g.max_tokens || "∞"} max_sess=${g.max_sessions} mon=${g.monitor_enabled ? g.monitor_session_id : "off"}`,
+          `${String(g.id).padEnd(16)} stopped=${g.stopped} del=${g.deliveries_used}/${g.max_deliveries} turns=${g.turns_used}/${g.max_turns || "∞"} max_sess=${g.max_sessions} mon=${g.monitor_enabled ? g.monitor_session_id : "off"}`,
         );
       }
       return;
@@ -626,7 +637,7 @@ async function main() {
       if (opts["max-sessions"]) patch.max_sessions = Number(opts["max-sessions"]);
       if (opts["max-depth"]) patch.max_spawn_depth = Number(opts["max-depth"]);
       if (opts["max-deliveries"]) patch.max_deliveries = Number(opts["max-deliveries"]);
-      if (opts["max-tokens"]) patch.max_tokens = Number(opts["max-tokens"]);
+      if (opts["max-turns"]) patch.max_turns = Number(opts["max-turns"]);
       if (opts.monitor) patch.monitor_session_id = String(opts.monitor);
       if (opts["monitor-on"]) patch.monitor_enabled = true;
       if (opts["monitor-off"]) patch.monitor_enabled = false;

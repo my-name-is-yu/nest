@@ -6,6 +6,7 @@ import { randomBytes } from "node:crypto";
 export interface NestPaths {
   home: string;
   dbPath: string;
+  harnessesPath: string;
   adminTokenPath: string;
   tokensDir: string;
   pidPath: string;
@@ -24,6 +25,7 @@ export function getNestPaths(customHome?: string): NestPaths {
   return {
     home,
     dbPath: process.env.NEST_DB || join(home, "nest.sqlite"),
+    harnessesPath: process.env.NEST_HARNESSES || join(home, "harnesses.json"),
     adminTokenPath: join(home, "admin.token"),
     tokensDir,
     pidPath: join(home, "nestd.pid"),

@@ -104,9 +104,9 @@ export class NestStore {
         max_sessions INTEGER NOT NULL DEFAULT 8,
         max_spawn_depth INTEGER NOT NULL DEFAULT 3,
         max_deliveries INTEGER NOT NULL DEFAULT 200,
-        max_tokens INTEGER NOT NULL DEFAULT 0,
+        max_turns INTEGER NOT NULL DEFAULT 0,
         deliveries_used INTEGER NOT NULL DEFAULT 0,
-        tokens_used INTEGER NOT NULL DEFAULT 0,
+        turns_used INTEGER NOT NULL DEFAULT 0,
         stopped INTEGER NOT NULL DEFAULT 0,
         monitor_session_id TEXT,
         monitor_enabled INTEGER NOT NULL DEFAULT 0,
@@ -136,9 +136,6 @@ export class NestStore {
         last_read_seq INTEGER NOT NULL DEFAULT 0,
         auth_token_hash TEXT,
         turns_used INTEGER NOT NULL DEFAULT 0,
-        tokens_in INTEGER NOT NULL DEFAULT 0,
-        tokens_out INTEGER NOT NULL DEFAULT 0,
-        tokens_cached INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -269,7 +266,7 @@ export class NestStore {
       max_sessions: number;
       max_spawn_depth: number;
       max_deliveries: number;
-      max_tokens: number;
+      max_turns: number;
       stopped: boolean;
       monitor_session_id: string | null;
       monitor_enabled: boolean;
@@ -283,7 +280,7 @@ export class NestStore {
     const maxSessions = patch.max_sessions ?? cur.max_sessions;
     const maxDepth = patch.max_spawn_depth ?? cur.max_spawn_depth;
     const maxDeliveries = patch.max_deliveries ?? cur.max_deliveries;
-    const maxTokens = patch.max_tokens ?? cur.max_tokens;
+    const maxTurns = patch.max_turns ?? cur.max_turns;
     const stopped = patch.stopped !== undefined ? (patch.stopped ? 1 : 0) : cur.stopped ? 1 : 0;
     const monSession =
       patch.monitor_session_id !== undefined ? patch.monitor_session_id : cur.monitor_session_id;
@@ -297,14 +294,14 @@ export class NestStore {
           : 0;
     const monMaxWakes = patch.monitor_max_wakes ?? cur.monitor_max_wakes;
     const delUsed = patch.reset_counters ? 0 : cur.deliveries_used;
-    const tokUsed = patch.reset_counters ? 0 : cur.tokens_used;
+    const turnsUsed = patch.reset_counters ? 0 : cur.turns_used;
     const wakesWithoutWork = patch.reset_counters || patch.stopped === false ? 0 : cur.monitor_wakes_without_work;
 
     this.db
       .query(
         `UPDATE groups SET
-          max_sessions = ?, max_spawn_depth = ?, max_deliveries = ?, max_tokens = ?,
-          deliveries_used = ?, tokens_used = ?, stopped = ?,
+          max_sessions = ?, max_spawn_depth = ?, max_deliveries = ?, max_turns = ?,
+          deliveries_used = ?, turns_used = ?, stopped = ?,
           monitor_session_id = ?, monitor_enabled = ?, monitor_max_wakes = ?,
           monitor_wakes_without_work = ?, updated_at = ?
          WHERE id = ?`,
@@ -313,9 +310,9 @@ export class NestStore {
         maxSessions,
         maxDepth,
         maxDeliveries,
-        maxTokens,
+        maxTurns,
         delUsed,
-        tokUsed,
+        turnsUsed,
         stopped,
         monSession,
         monEnabled,
@@ -364,9 +361,9 @@ export class NestStore {
       max_sessions: Number(r.max_sessions),
       max_spawn_depth: Number(r.max_spawn_depth),
       max_deliveries: Number(r.max_deliveries),
-      max_tokens: Number(r.max_tokens),
+      max_turns: Number(r.max_turns),
       deliveries_used: Number(r.deliveries_used),
-      tokens_used: Number(r.tokens_used),
+      turns_used: Number(r.turns_used),
       stopped: Boolean(r.stopped),
       monitor_session_id: r.monitor_session_id ? String(r.monitor_session_id) : null,
       monitor_enabled: Boolean(r.monitor_enabled),
@@ -608,52 +605,40 @@ export class NestStore {
     return this.getSession(id)!;
   }
 
-  recordSessionUsage(
+  recordSessionTurn(
     id: string,
-    delta: { turns?: number; tokens_in?: number; tokens_out?: number; tokens_cached?: number },
+    deltaTurns = 1,
   ): { groupBudgetExceeded: boolean; group: GroupRecord } | null {
     const s = this.getSession(id);
     if (!s) return null;
     const now = nowIso();
-    const turns = delta.turns ?? 0;
-    const tIn = Math.max(0, delta.tokens_in ?? 0);
-    const tOut = Math.max(0, delta.tokens_out ?? 0);
-    const tCached = Math.max(0, delta.tokens_cached ?? 0);
-    const billableDelta = tIn + tOut;
+    const turns = Math.max(1, deltaTurns);
     let exceeded = false;
     let budgetEv: EventRecord | null = null;
 
     const tx = this.db.transaction(() => {
       this.db
-        .query(
-          `UPDATE sessions SET
-            turns_used = turns_used + ?,
-            tokens_in = tokens_in + ?,
-            tokens_out = tokens_out + ?,
-            tokens_cached = tokens_cached + ?,
-            updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(turns, tIn, tOut, tCached, now, id);
+        .query(`UPDATE sessions SET turns_used = turns_used + ?, updated_at = ? WHERE id = ?`)
+        .run(turns, now, id);
       this.db
-        .query(`UPDATE groups SET tokens_used = tokens_used + ?, updated_at = ? WHERE id = ?`)
-        .run(billableDelta, now, s.group_id);
+        .query(`UPDATE groups SET turns_used = turns_used + ?, updated_at = ? WHERE id = ?`)
+        .run(turns, now, s.group_id);
       const g = this.getGroup(s.group_id)!;
-      if (g.max_tokens > 0 && g.tokens_used >= g.max_tokens && !g.stopped) {
+      if (g.max_turns > 0 && g.turns_used >= g.max_turns && !g.stopped) {
         exceeded = true;
         this.db.query(`UPDATE groups SET stopped = 1, updated_at = ? WHERE id = ?`).run(now, s.group_id);
         this.db
           .query(
-            `UPDATE deliveries SET status = 'cancelled', last_error = 'budget exceeded: max_tokens'
+            `UPDATE deliveries SET status = 'cancelled', last_error = 'budget exceeded: max_turns'
              WHERE status IN ('pending', 'held')
                AND target_session IN (SELECT id FROM sessions WHERE group_id = ?)`,
           )
           .run(s.group_id);
         budgetEv = this.insertEventTx("budget.exceeded", "system", s.group_id, {
           group_id: s.group_id,
-          metric: "max_tokens",
-          used: g.tokens_used,
-          limit: g.max_tokens,
+          metric: "max_turns",
+          used: g.turns_used,
+          limit: g.max_turns,
         });
       }
     });
@@ -681,10 +666,10 @@ export class NestStore {
         reason: `Active sessions (${countRow.c}) reached group "${groupId}" max_sessions (${g.max_sessions})`,
       };
     }
-    if (g.max_tokens > 0 && g.tokens_used >= g.max_tokens) {
+    if (g.max_turns > 0 && g.turns_used >= g.max_turns) {
       return {
         allowed: false,
-        reason: `Group "${groupId}" tokens_used (${g.tokens_used}) reached max_tokens (${g.max_tokens})`,
+        reason: `Group "${groupId}" turns_used (${g.turns_used}) reached max_turns (${g.max_turns})`,
       };
     }
     if (g.max_deliveries > 0 && g.deliveries_used >= g.max_deliveries) {
@@ -715,9 +700,6 @@ export class NestStore {
       spawn_depth: Number(r.spawn_depth ?? 0),
       last_read_seq: Number(r.last_read_seq ?? 0),
       turns_used: Number(r.turns_used ?? 0),
-      tokens_in: Number(r.tokens_in ?? 0),
-      tokens_out: Number(r.tokens_out ?? 0),
-      tokens_cached: Number(r.tokens_cached ?? 0),
       created_at: String(r.created_at),
       updated_at: String(r.updated_at),
     };
@@ -1309,6 +1291,24 @@ export class NestStore {
         return;
       }
 
+      if (g.max_turns > 0 && g.turns_used >= g.max_turns) {
+        this.db.query(`UPDATE groups SET stopped = 1, updated_at = ? WHERE id = ?`).run(nowIso(), g.id);
+        this.db
+          .query(
+            `UPDATE deliveries SET status = 'cancelled', last_error = 'budget exceeded: max_turns'
+             WHERE status IN ('pending', 'held')
+               AND target_session IN (SELECT id FROM sessions WHERE group_id = ?)`,
+          )
+          .run(g.id);
+        budgetEv = this.insertEventTx("budget.exceeded", "system", g.id, {
+          group_id: g.id,
+          metric: "max_turns",
+          used: g.turns_used,
+          limit: g.max_turns,
+        });
+        return;
+      }
+
       const pending = this.listDeliveries({
         status: "pending",
         target_session: targetSession,
@@ -1532,7 +1532,7 @@ export class NestStore {
 
         // Budget check before monitor wake
         if (g.max_deliveries > 0 && g.deliveries_used >= g.max_deliveries) continue;
-        if (g.max_tokens > 0 && g.tokens_used >= g.max_tokens) continue;
+        if (g.max_turns > 0 && g.turns_used >= g.max_turns) continue;
 
         // Ensure ALL non-retired sessions in group are idle or stopped (none working or blocked)
         const activeCount = (

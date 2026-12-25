@@ -2,7 +2,7 @@ import { canActAs, constantTimeHexEqual, hashToken } from "./auth.ts";
 import type { Dispatcher } from "./dispatcher.ts";
 import { saveSessionToken, type NestPaths } from "./paths.ts";
 import { HttpError, type NestStore } from "./store.ts";
-import type { AuthPrincipal, DeliveryStatus, EventRecord, TrustTier } from "./types.ts";
+import type { AuthPrincipal, DeliveryStatus, EventRecord, SessionMode, SessionState, SessionTransport, TrustTier } from "./types.ts";
 
 export interface ServerConfig {
   host: string;
@@ -94,7 +94,7 @@ body{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;max-width:1040px;ma
 h1,h2{margin:18px 0 8px} table{width:100%;border-collapse:collapse;margin-bottom:14px;background:#fff}
 th,td{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top} th{background:#f2f2f2}
 .badge{display:inline-block;padding:1px 6px;border-radius:3px;font-size:11px;background:#eee}
-.working{background:#d4edda;color:#155724}.idle{background:#e2e8f0;color:#1e293b}.blocked{background:#fff3cd;color:#856404}.stopped{background:#f8d7da;color:#721c24}
+.working{background:#d4edda;color:#155724}.idle{background:#e2e8f0;color:#1e293b}.blocked{background:#fff3cd;color:#856404}.unknown{background:#e0e7ff;color:#3730a3}.stopped{background:#f8d7da;color:#721c24}
 form{background:#fff;border:1px solid #ddd;padding:10px;margin:10px 0}
 input,textarea{font-family:inherit;font-size:13px;padding:5px;border:1px solid #ccc;width:100%;box-sizing:border-box;margin:4px 0}
 button{font-family:inherit;padding:5px 10px;cursor:pointer}
@@ -102,27 +102,27 @@ button{font-family:inherit;padding:5px 10px;cursor:pointer}
 </style></head><body>
 <h1>Nest — Shared Session Substrate</h1>
 <div class="row">
-  <span>Codex WS: <b>${cfg.dispatcher.codex.isAvailable() ? "connected" : "offline"}</b></span>
   <span>Rex: <b>${cfg.dispatcher.rex.isAvailable() ? "connected" : "offline"}</b></span>
+  <span>Harnesses: <b>${escHtml(cfg.dispatcher.harnesses.list().map((h) => h.name).join(", "))}</b></span>
   <a href="/${tokQ}">Refresh</a>
 </div>
 
 <h2>Sessions (${sessions.length})</h2>
-<table><tr><th>ID</th><th>Group</th><th>Harness / Mode / Transport</th><th>State</th><th>Native / Rex</th><th>Description</th></tr>
+<table><tr><th>ID</th><th>Group</th><th>Harness / Mode / Transport</th><th>State</th><th>Rex Session / Block</th><th>Description</th></tr>
 ${sessions
   .map(
     (s) =>
-      `<tr><td><b>${escHtml(s.id)}</b></td><td>${escHtml(s.group_id)}</td><td>${escHtml(s.harness)} / ${escHtml(s.mode)} / ${escHtml(s.transport)}</td><td><span class="badge ${escHtml(s.state)}">${escHtml(s.state)}</span></td><td>${escHtml(s.native_id || s.rex_block_id || "-")}</td><td>${escHtml(s.description)}</td></tr>`,
+      `<tr><td><b>${escHtml(s.id)}</b></td><td>${escHtml(s.group_id)}</td><td>${escHtml(s.harness)} / ${escHtml(s.mode)} / ${escHtml(s.transport)}</td><td><span class="badge ${escHtml(s.state)}">${escHtml(s.state)}</span></td><td>${escHtml(s.rex_block_id ? `${s.rex_session_id ?? ""} / ${s.rex_block_id}` : "-")}</td><td>${escHtml(s.description)}</td></tr>`,
   )
   .join("")}
 </table>
 
 <h2>Groups & Budgets</h2>
-<table><tr><th>Group</th><th>Sessions/Depth</th><th>Deliveries</th><th>Tokens</th><th>Monitor</th><th>Stopped</th><th>Action</th></tr>
+<table><tr><th>Group</th><th>Sessions/Depth</th><th>Deliveries</th><th>Turns</th><th>Monitor</th><th>Stopped</th><th>Action</th></tr>
 ${groups
   .map(
     (g) =>
-      `<tr><td><b>${escHtml(g.id)}</b></td><td>max ${g.max_sessions} / d${g.max_spawn_depth}</td><td>${g.deliveries_used}/${g.max_deliveries}</td><td>${g.tokens_used}${g.max_tokens ? "/" + g.max_tokens : ""}</td><td>${g.monitor_enabled ? escHtml(g.monitor_session_id || "-") : "off"}</td><td>${g.stopped ? "YES" : "no"}</td><td><form method="POST" action="/ui/group-toggle${tokQ}" style="border:0;padding:0;margin:0"><input type="hidden" name="group_id" value="${escHtml(g.id)}"><input type="hidden" name="action" value="${g.stopped ? "resume" : "stop"}"><button type="submit">${g.stopped ? "Resume" : "Stop"}</button></form></td></tr>`,
+      `<tr><td><b>${escHtml(g.id)}</b></td><td>max ${g.max_sessions} / d${g.max_spawn_depth}</td><td>${g.deliveries_used}/${g.max_deliveries}</td><td>${g.turns_used}${g.max_turns ? "/" + g.max_turns : ""}</td><td>${g.monitor_enabled ? escHtml(g.monitor_session_id || "-") : "off"}</td><td>${g.stopped ? "YES" : "no"}</td><td><form method="POST" action="/ui/group-toggle${tokQ}" style="border:0;padding:0;margin:0"><input type="hidden" name="group_id" value="${escHtml(g.id)}"><input type="hidden" name="action" value="${g.stopped ? "resume" : "stop"}"><button type="submit">${g.stopped ? "Resume" : "Stop"}</button></form></td></tr>`,
   )
   .join("")}
 </table>
@@ -182,12 +182,20 @@ ${locks
         if (method === "GET" && path === "/api/health") {
           return jsonResp({
             ok: true,
-            codex_ws: cfg.dispatcher.codex.isAvailable(),
             rex: cfg.dispatcher.rex.isAvailable(),
+            harnesses: cfg.dispatcher.harnesses.list().map((h) => h.name),
           });
         }
 
         const principal = authenticate(req, url);
+
+        // ---- Harnesses ----
+        if (method === "GET" && path === "/api/harnesses") {
+          return jsonResp({
+            config_path: cfg.paths.harnessesPath,
+            harnesses: cfg.dispatcher.harnesses.list(),
+          });
+        }
 
         // Minimal HTML UI (admin only)
         if (method === "GET" && path === "/") {
@@ -254,15 +262,15 @@ ${locks
             id,
             group_id: body.group_id ? String(body.group_id) : undefined,
             harness: String(body.harness || "external"),
-            mode: (body.mode as "managed" | "attached" | "passive") || "passive",
-            transport: (body.transport as "codex_ws" | "rex_tui" | "agy_ephemeral" | "none") || "none",
+            mode: (body.mode as SessionMode) || "passive",
+            transport: (body.transport as SessionTransport) || "none",
             native_id: body.native_id !== undefined ? (body.native_id ? String(body.native_id) : null) : undefined,
             rex_session_id: body.rex_session_id !== undefined ? (body.rex_session_id ? String(body.rex_session_id) : null) : undefined,
             rex_block_id: body.rex_block_id !== undefined ? (body.rex_block_id ? String(body.rex_block_id) : null) : undefined,
             cwd: body.cwd ? String(body.cwd) : undefined,
             model: body.model ? String(body.model) : undefined,
             description: body.description ? String(body.description) : undefined,
-            state: body.state as "working" | "idle" | "blocked" | "stopped" | "retired" | undefined,
+            state: body.state as SessionState | undefined,
             trust_tier:
               principal.kind === "admin"
                 ? ((body.trust_tier as TrustTier | undefined) ?? "standard")
@@ -271,6 +279,7 @@ ${locks
             issue_token: principal.kind === "admin" && body.issue_token !== false,
           });
           if (reg.token) saveSessionToken(cfg.paths, reg.session.id, reg.token);
+          if (reg.session.rex_session_id) cfg.dispatcher.rex.watchSession(reg.session.rex_session_id);
           return jsonResp(reg, reg.created ? 201 : 200);
         }
 
@@ -279,22 +288,17 @@ ${locks
           const prompt = String(body.prompt || "").trim();
           if (!prompt) throw new HttpError(400, "prompt is required");
           const harness = String(body.harness || "codex");
-          if (harness !== "codex" && harness !== "agy") {
-            throw new HttpError(400, `harness must be "codex" or "agy"`);
-          }
           const res = await cfg.dispatcher.spawnSession(
             {
               id: body.id ? String(body.id) : undefined,
               prompt,
               harness,
-              transport: body.transport as "codex_ws" | "rex_tui" | "agy_ephemeral" | undefined,
               group_id: body.group_id ? String(body.group_id) : undefined,
               cwd: body.cwd ? String(body.cwd) : undefined,
               model: body.model ? String(body.model) : undefined,
               description: body.description ? String(body.description) : undefined,
               trust_tier: body.trust_tier as TrustTier | undefined,
               rex_session: body.rex_session ? String(body.rex_session) : undefined,
-              use_rex: Boolean(body.use_rex),
             },
             principal,
           );
@@ -318,7 +322,7 @@ ${locks
               id,
               {
                 description: body.description !== undefined ? String(body.description) : undefined,
-                state: body.state as "working" | "idle" | "blocked" | "stopped" | "retired" | undefined,
+                state: body.state as SessionState | undefined,
                 native_id: body.native_id !== undefined ? (body.native_id ? String(body.native_id) : null) : undefined,
                 rex_session_id: body.rex_session_id !== undefined ? (body.rex_session_id ? String(body.rex_session_id) : null) : undefined,
                 rex_block_id: body.rex_block_id !== undefined ? (body.rex_block_id ? String(body.rex_block_id) : null) : undefined,
@@ -327,6 +331,7 @@ ${locks
               },
               principal.sessionId || "human",
             );
+            if (updated.rex_session_id) cfg.dispatcher.rex.watchSession(updated.rex_session_id);
             return jsonResp({ session: updated });
           }
         }
@@ -346,8 +351,7 @@ ${locks
         if (method === "POST" && path === "/api/sync") {
           requireAdmin(principal);
           const body = await readJsonBody(req);
-          const res = await cfg.dispatcher.syncAll({
-            importCodexRecent: body.import_codex_recent ? Number(body.import_codex_recent) : undefined,
+          const res = cfg.dispatcher.syncAll({
             importRex: body.import_rex !== false,
             groupId: body.group_id ? String(body.group_id) : undefined,
           });
@@ -557,7 +561,7 @@ ${locks
               max_sessions: body.max_sessions !== undefined ? Number(body.max_sessions) : undefined,
               max_spawn_depth: body.max_spawn_depth !== undefined ? Number(body.max_spawn_depth) : undefined,
               max_deliveries: body.max_deliveries !== undefined ? Number(body.max_deliveries) : undefined,
-              max_tokens: body.max_tokens !== undefined ? Number(body.max_tokens) : undefined,
+              max_turns: body.max_turns !== undefined ? Number(body.max_turns) : undefined,
               monitor_session_id:
                 body.monitor_session_id !== undefined
                   ? body.monitor_session_id
