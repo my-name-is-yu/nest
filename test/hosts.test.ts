@@ -269,4 +269,78 @@ describe("Multi-Host Rex (Phase 2): Discovery, Remote Spawn, Sleep/Offline Separ
     dispatcher.stop();
     store.close();
   });
+
+  test("Regression P1 #4: Vanished remote host NEVER falls back to local on hostArgs, deliver, resume, or stop", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nest-host-vanish-"));
+    tempDirs.push(dir);
+    const paths = getNestPaths(dir);
+    const store = new NestStore(paths.dbPath);
+
+    let localExecCalls = 0;
+    const runner: RexRunner = {
+      execSync(rawArgs): RexExecResult {
+        if (rawArgs[0] !== "-S") {
+          if (rawArgs[0] === "whoami") {
+            return { status: 0, stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
+          }
+          if (rawArgs[0] === "hosts" && rawArgs[1] === "list") {
+            // Simulate MacBook missing from rex hosts list after daemon restart
+            return { status: 0, stdout: JSON.stringify({ hosts: [] }), stderr: "" };
+          }
+          localExecCalls++;
+        }
+        return { status: 0, stdout: "{}", stderr: "" };
+      },
+      spawnEvents() {
+        return makeFakeProc();
+      },
+    };
+
+    // Pre-existing session in DB that belonged to "macbook" before daemon restart
+    store.registerSession({
+      id: "mb-research",
+      group_id: "g-vanish",
+      host: "macbook",
+      harness: "codex",
+      mode: "managed",
+      transport: "rex",
+      rex_session_id: "session:mb-old",
+      rex_block_id: "block:mb-old",
+      cwd: "/Users/yu/research",
+      state: "stopped",
+    });
+
+    const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:7431", "/local/bin/nest", {
+      rexRunner: runner,
+    });
+    await dispatcher.start();
+
+    try {
+      // 1. hostArgs returns null for unregistered remote host (never strips -S to local)
+      expect(dispatcher.rex.hostArgs("macbook", ["session", "ls"])).toBeNull();
+      expect(dispatcher.rex.hostArgs("local", ["session", "ls"])).toEqual(["session", "ls"]);
+
+      const beforeLocal = localExecCalls;
+
+      // 2. Delivering / resuming the macbook session must NOT touch local Rex!
+      const del = await dispatcher.rex.deliver(store.getSession("mb-research")!, "hello");
+      expect(del.status).toBe("deferred");
+      expect(del.reason).toContain("not registered");
+      expect(localExecCalls).toBe(beforeLocal);
+
+      // 3. Stopping the macbook session must fail cleanly instead of closing anything on local!
+      const stop = await dispatcher.rex.stopSession(store.getSession("mb-research")!);
+      expect(stop.ok).toBe(false);
+      expect(stop.error).toContain("not registered");
+      expect(localExecCalls).toBe(beforeLocal);
+
+      // 4. Syncing unregistered host marks it offline without calling local Rex
+      const sync = dispatcher.rex.syncLiveBlocks({ host: "macbook" });
+      expect(sync.offline_hosts).toEqual(["macbook"]);
+      expect(localExecCalls).toBe(beforeLocal);
+    } finally {
+      dispatcher.stop();
+      store.close();
+    }
+  });
 });

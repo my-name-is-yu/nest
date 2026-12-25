@@ -11,6 +11,7 @@ import type {
   HarnessConfig,
   HostConfig,
   HostReport,
+  HostResources,
   SessionRecord,
   SessionState,
 } from "./types.ts";
@@ -124,13 +125,24 @@ export class RexRuntime {
     return this.available;
   }
 
-  private getHostOrDefault(hostName?: string | null): HostConfig {
-    return this.hosts.get(hostName || "local") ?? { name: "local", endpoint: null };
+  /**
+   * Strict host resolution: ONLY explicit "local" resolves to the local Rex server.
+   * Any unregistered remote host name returns null and NEVER falls back to local.
+   */
+  resolveHostStrict(hostName?: string | null): HostConfig | null {
+    const key = (hostName || "local").trim().toLowerCase() || "local";
+    if (key === "local") {
+      return this.hosts.get("local") ?? { name: "local", endpoint: null };
+    }
+    const cfg = this.hosts.get(key);
+    if (!cfg || !cfg.endpoint) return null;
+    return cfg;
   }
 
-  private hostArgs(hostName: string, args: string[]): string[] {
-    const cfg = this.hosts.get(hostName);
-    if (cfg?.endpoint) {
+  hostArgs(hostName: string, args: string[]): string[] | null {
+    const cfg = this.resolveHostStrict(hostName);
+    if (!cfg) return null;
+    if (cfg.endpoint) {
       return ["-S", cfg.endpoint, ...args];
     }
     return args;
@@ -141,7 +153,16 @@ export class RexRuntime {
     args: string[],
     opts?: { timeout?: number; input?: string },
   ): RexExecResult {
-    return this.runner.execSync(this.hostArgs(hostName, args), opts);
+    const resolved = this.hostArgs(hostName, args);
+    if (!resolved) {
+      return {
+        status: 1,
+        stdout: "",
+        stderr: `Host "${hostName}" is not registered (refusing fallback to local)`,
+        error: "unregistered_host",
+      };
+    }
+    return this.runner.execSync(resolved, opts);
   }
 
   private watcherKey(hostName: string, rexSessionId: string): string {
@@ -233,6 +254,11 @@ export class RexRuntime {
 
   probeHost(hostName: string): { online: boolean; rexVersion: string | null; error?: string } {
     const key = hostName.trim().toLowerCase() || "local";
+    if (!this.resolveHostStrict(key)) {
+      const err = `Host "${key}" is not registered (refusing fallback to local)`;
+      this.store.setHostState(key, false, err);
+      return { online: false, rexVersion: null, error: err };
+    }
     const r = this.execHost(key, ["whoami", "--json"], { timeout: 4000 });
     if (r.status === 0 && r.stdout.trim()) {
       let ver: string | null = null;
@@ -286,7 +312,9 @@ export class RexRuntime {
     const key = hostName.trim().toLowerCase() || "local";
     if (this.stopped || !this.available) return;
     if (this.globalEventsProcs.has(key)) return;
-    const proc = this.runner.spawnEvents(this.hostArgs(key, ["events", "--json"]));
+    const evArgs = this.hostArgs(key, ["events", "--json"]);
+    if (!evArgs) return;
+    const proc = this.runner.spawnEvents(evArgs);
     this.globalEventsProcs.set(key, proc);
     let lineBuf = "";
     proc.stdout?.on("data", (chunk: Buffer) => {
@@ -328,7 +356,9 @@ export class RexRuntime {
     if (this.stopped || !this.available || !rexSessionId) return;
     const wk = this.watcherKey(key, rexSessionId);
     if (this.sessionWatchers.has(wk)) return;
-    const proc = this.runner.spawnEvents(this.hostArgs(key, ["events", "-s", rexSessionId, "--json"]));
+    const evArgs = this.hostArgs(key, ["events", "-s", rexSessionId, "--json"]);
+    if (!evArgs) return;
+    const proc = this.runner.spawnEvents(evArgs);
     this.sessionWatchers.set(wk, proc);
     let lineBuf = "";
     proc.stdout?.on("data", (chunk: Buffer) => {
@@ -959,7 +989,10 @@ export class RexRuntime {
   ): Promise<RexSpawnOutcome> {
     if (!this.available) throw new Error("Rex server is not available");
     const hostName = session.host || "local";
-    const hostCfg = this.getHostOrDefault(hostName);
+    const hostCfg = this.resolveHostStrict(hostName);
+    if (!hostCfg) {
+      throw new Error(`Host "${hostName}" is not registered (refusing fallback to local)`);
+    }
     const isRemote = hostCfg.endpoint !== null;
     if (isRemote && !this.store.getHostState(hostName).online) {
       const probe = this.probeHost(hostName);
@@ -1138,6 +1171,11 @@ export class RexRuntime {
       return { status: "deferred", reason: "Rex server unavailable" };
     }
     const hostName = session.host || "local";
+    if (!this.resolveHostStrict(hostName)) {
+      const msg = `Host "${hostName}" is not registered (refusing fallback to local)`;
+      this.store.setHostState(hostName, false, msg);
+      return { status: "deferred", reason: msg };
+    }
     const cfg = this.harnesses.get(session.harness);
 
     // If session's host is currently offline (e.g. MacBook asleep), probe once; if still offline, defer without reopening!
@@ -1353,6 +1391,12 @@ export class RexRuntime {
       return { ok: false, error: "Rex server is not available" };
     }
     const hostName = session.host || "local";
+    if (!this.resolveHostStrict(hostName)) {
+      return {
+        ok: false,
+        error: `Host "${hostName}" is not registered (refusing fallback to local)`,
+      };
+    }
 
     const resumeCmd = this.getBlockResumeCommand(session.rex_session_id, session.rex_block_id, hostName);
     if (resumeCmd) {
@@ -1414,6 +1458,171 @@ export class RexRuntime {
     };
   }
 
+  /**
+   * Run a short-lived, zero-window detached command on a Rex host via `session.create` + `session.new_block`
+   * and destroy the temporary session afterward (zero visible tabs, zero SSH required).
+   */
+  async runEphemeralProbe(
+    hostName: string,
+    script: string,
+    timeoutMs = 15000,
+  ): Promise<{ ok: boolean; output: string; error?: string }> {
+    const key = hostName.trim().toLowerCase() || "local";
+    const hostCfg = this.resolveHostStrict(key);
+    if (!hostCfg) {
+      return {
+        ok: false,
+        output: "",
+        error: `Host "${key}" is not registered (refusing fallback to local)`,
+      };
+    }
+    if (!this.available) {
+      return { ok: false, output: "", error: "Rex server is not available" };
+    }
+
+    const label = `nest-probe-${Math.random().toString(36).slice(2, 8)}`;
+    const created = this.execHost(key, ["api", "call", "session.create", "-"], {
+      timeout: Math.min(timeoutMs, 8000),
+      input: JSON.stringify({ label }),
+    });
+    if (created.status !== 0 || !created.stdout.trim()) {
+      return {
+        ok: false,
+        output: "",
+        error: created.stderr.trim() || created.error || `rex session.create failed (${created.status})`,
+      };
+    }
+
+    let sid = "";
+    try {
+      sid = String((JSON.parse(created.stdout) as Record<string, unknown>).session_id ?? "");
+    } catch {}
+    if (!sid) {
+      return { ok: false, output: "", error: "rex session.create returned no session_id" };
+    }
+
+    try {
+      const blk = this.execHost(key, ["api", "call", "-s", sid, "session.new_block", "-"], {
+        timeout: Math.min(timeoutMs, 8000),
+        input: JSON.stringify({
+          session_id: sid,
+          flavor: "com.superlogical.terminal.shell",
+          label: "probe",
+          options: {
+            interactive: hostCfg.endpoint !== null,
+            command: ["sh", "-c", script],
+            exit: { on_completion: false },
+            size: { columns: 240, rows: 80 },
+          },
+        }),
+      });
+      if (blk.status !== 0 || !blk.stdout.trim()) {
+        return {
+          ok: false,
+          output: "",
+          error: blk.stderr.trim() || blk.error || `rex session.new_block failed (${blk.status})`,
+        };
+      }
+      const bid = String((JSON.parse(blk.stdout) as Record<string, unknown>).block_id ?? "");
+      if (!bid) {
+        return { ok: false, output: "", error: "rex session.new_block returned no block_id" };
+      }
+
+      const deadline = Date.now() + timeoutMs;
+      let exited = false;
+      while (Date.now() < deadline) {
+        const proc = this.execHost(key, ["block", "call", "-s", sid, "-b", bid, "process"], {
+          timeout: 4000,
+        });
+        if (proc.status === 0 && proc.stdout.trim()) {
+          try {
+            const p = JSON.parse(proc.stdout) as Record<string, unknown>;
+            if (p.last_exit != null) {
+              exited = true;
+              break;
+            }
+          } catch {}
+        }
+        await Bun.sleep(250);
+      }
+
+      const cap = this.execHost(key, ["capture", "-s", sid, "-b", bid, "--unwrap", "--trim"], {
+        timeout: 5000,
+      });
+      if (!exited) {
+        return { ok: false, output: cap.stdout || "", error: `probe timed out after ${timeoutMs}ms` };
+      }
+      return {
+        ok: cap.status === 0,
+        output: cap.stdout || "",
+        ...(cap.status !== 0 ? { error: cap.stderr.trim() } : {}),
+      };
+    } finally {
+      this.execHost(key, ["api", "call", "-s", sid, "session.destroy", "-"], {
+        timeout: 5000,
+        input: JSON.stringify({ session_id: sid }),
+      });
+    }
+  }
+
+  /** Pull-only remote host resource snapshot via zero-window Rex probe. */
+  async collectRemoteResources(hostName: string, timeoutMs = 8000): Promise<HostResources | null> {
+    const script = `node -e '
+const os = require("os");
+const { execSync } = require("child_process");
+let freeBytes = os.freemem();
+if (process.platform === "darwin") {
+  try {
+    const vm = execSync("vm_stat", { encoding: "utf8", timeout: 2000 });
+    const pm = vm.match(/page size of (\\d+) bytes/i);
+    const ps = pm ? Number(pm[1]) : 16384;
+    const rd = (k) => { const m = vm.match(new RegExp(k + ":\\\\s+(\\\\d+)", "i")); return m ? Number(m[1]) : 0; };
+    const avail = rd("Pages free") + rd("Pages inactive") + rd("Pages speculative");
+    if (avail > 0) freeBytes = avail * ps;
+  } catch {}
+}
+let power = null;
+if (process.platform === "darwin") {
+  try {
+    const pm = execSync("pmset -g batt", { encoding: "utf8", timeout: 2000 });
+    const first = pm.split("\\n")[0] || "";
+    const pct = pm.match(/(\\d+)%/);
+    if (first.includes("AC Power")) power = pct ? "AC (" + pct[1] + "%)" : "AC";
+    else if (first.includes("Battery Power")) power = pct ? "Battery " + pct[1] + "%" : "Battery";
+  } catch {}
+}
+console.log("__NEST_RES__" + JSON.stringify({
+  cpu_load_1m: Math.round((os.loadavg()[0] || 0) * 100) / 100,
+  cpu_cores: os.cpus().length || 1,
+  mem_total_gb: Math.round((os.totalmem() / 1024 ** 3) * 10) / 10,
+  mem_free_gb: Math.round((freeBytes / 1024 ** 3) * 10) / 10,
+  power
+}) + "__END__");
+'`;
+    const res = await this.runEphemeralProbe(hostName, script, timeoutMs);
+    if (!res.ok) return null;
+    const m = res.output.match(/__NEST_RES__(\{[^\n]+\})__END__/);
+    if (!m) return null;
+    try {
+      return JSON.parse(m[1]) as HostResources;
+    } catch {
+      return null;
+    }
+  }
+
+  async checkHostsAsync(opts?: { verbose?: boolean }): Promise<HostReport[]> {
+    const reports = this.checkHosts(opts);
+    if (!opts?.verbose) return reports;
+    await Promise.all(
+      reports.map(async (r) => {
+        if (r.endpoint !== null && r.status === "online" && !r.resources) {
+          r.resources = await this.collectRemoteResources(r.name, 8000);
+        }
+      }),
+    );
+    return reports;
+  }
+
   checkHosts(opts?: { verbose?: boolean }): HostReport[] {
     if (this.available) this.discoverRexHosts();
     const allHarnesses = this.harnesses.list().map((h) => h.name);
@@ -1451,9 +1660,17 @@ export class RexRuntime {
   } {
     if (!this.available) return { synced: 0, imported: [], offline_hosts: [] };
     if (!opts?.host) this.discoverRexHosts();
-    const targetHosts = opts?.host
-      ? [this.getHostOrDefault(opts.host)]
-      : this.hosts.list();
+    let targetHosts: HostConfig[];
+    if (opts?.host) {
+      const h = this.resolveHostStrict(opts.host);
+      if (!h) {
+        this.store.setHostState(opts.host.trim().toLowerCase(), false, "Host is not registered");
+        return { synced: 0, imported: [], offline_hosts: [opts.host.trim().toLowerCase()] };
+      }
+      targetHosts = [h];
+    } else {
+      targetHosts = this.hosts.list();
+    }
 
     let synced = 0;
     const imported: string[] = [];

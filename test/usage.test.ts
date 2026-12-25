@@ -201,34 +201,130 @@ describe("Pull-only Provider Usage (OpenAI, Google, Harness/Provider Independenc
     expect(ant.providers[0].harnesses).toEqual(["claude"]);
   });
 
-  test("Multi-host & Cloud account-aware usage reports hosts/environments and deduplicates shared accounts without double-counting", async () => {
+  test("Multi-host per-host probing: merges verified same accounts, separates distinct accounts, marks offline hosts unknown, and never claims unverified environments", async () => {
     const harnesses = new HarnessRegistry();
     const hosts = new HostRegistry(undefined, {
       macbook: {
         endpoint: "https://macbook.example.ts.net",
         harnesses: ["codex", "agy"],
       },
+      studio: {
+        endpoint: "https://studio.example.ts.net",
+        harnesses: ["codex"],
+      },
     });
-    const runner: UsageProbeRunner = {
+
+    const probedCalls: string[] = [];
+
+    // Case 1: Different OpenAI accounts (local=0% Account A vs macbook=95% Account B),
+    // same Google account (hashed email), and studio offline -> unknown!
+    const runnerDistinct: UsageProbeRunner = {
+      async queryOpenAI(_timeoutMs, host) {
+        const hn = host?.name ?? "local";
+        probedCalls.push(`openai:${hn}`);
+        if (hn === "local") {
+          return {
+            ordinaryUsageAllowed: false,
+            accountId: "acct-mini-A",
+            rateLimits: {
+              limitId: "codex",
+              primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 1798591819 },
+              rateLimitReachedType: "primary",
+            },
+          };
+        }
+        return {
+          ordinaryUsageAllowed: true,
+          accountId: "acct-macbook-B",
+          rateLimits: {
+            limitId: "codex",
+            primary: { usedPercent: 5, windowDurationMins: 300, resetsAt: 1798591819 },
+          },
+        };
+      },
+      async queryGoogle(_timeoutMs, host) {
+        const hn = host?.name ?? "local";
+        probedCalls.push(`google:${hn}`);
+        return {
+          accountEmail: "shared-user@example.com",
+          usage: {
+            command: {
+              data: {
+                groups: [
+                  {
+                    name: "Gemini Models",
+                    buckets: [{ id: "g-5h", name: "5h", window: "5h", remaining_fraction: 0.9 }],
+                  },
+                ],
+              },
+            },
+          },
+        };
+      },
+    };
+
+    const svc = new UsageService(harnesses, runnerDistinct, 10000, hosts, {
+      isHostOnline: (h) => h !== "studio",
+    });
+    const res = await svc.query();
+
+    // Actually probed BOTH local and macbook (NOT local-only!)
+    expect(probedCalls).toContain("openai:local");
+    expect(probedCalls).toContain("openai:macbook");
+    expect(probedCalls).not.toContain("openai:studio");
+
+    const oaiReports = res.providers.filter((p) => p.provider === "openai");
+    expect(oaiReports.length).toBe(3); // local (A, 0%), macbook (B, 95%), studio (unknown)
+    const oaiLocal = oaiReports.find((r) => r.hosts?.includes("local"))!;
+    const oaiMb = oaiReports.find((r) => r.hosts?.includes("macbook"))!;
+    const oaiStudio = oaiReports.find((r) => r.hosts?.includes("studio"))!;
+
+    expect(oaiLocal.status).toBe("ok");
+    expect(oaiLocal.hosts).toEqual(["local"]);
+    expect(oaiLocal.pools[0].limit_reached).toBe(true);
+    expect(oaiLocal.pools[0].windows[0].remaining_percent).toBe(0);
+    // Unverified environments (like "cloud") must NOT be fabricated
+    expect(oaiLocal.environments).toBeUndefined();
+
+    expect(oaiMb.status).toBe("ok");
+    expect(oaiMb.hosts).toEqual(["macbook"]);
+    expect(oaiMb.account_key).not.toBe(oaiLocal.account_key);
+    expect(oaiMb.pools[0].limit_reached).toBe(false);
+    expect(oaiMb.pools[0].windows[0].remaining_percent).toBe(95);
+
+    expect(oaiStudio.status).toBe("unknown");
+    expect(oaiStudio.hosts).toEqual(["studio"]);
+
+    // Google had matching hashed email on both local and macbook -> cleanly merged into ONE report!
+    const gglReports = res.providers.filter((p) => p.provider === "google");
+    expect(gglReports.length).toBe(1);
+    expect(gglReports[0].hosts).toEqual(["local", "macbook"]);
+    expect(gglReports[0].account_key).toMatch(/^[0-9a-f]{8}$/);
+    expect(JSON.stringify(res)).not.toContain("shared-user@example.com");
+    expect(JSON.stringify(res)).not.toContain("acct-mini-A");
+    expect(JSON.stringify(res)).not.toContain("acct-macbook-B");
+
+    // Case 2: Same OpenAI account across both local and macbook -> merged into ONE report!
+    const runnerSame: UsageProbeRunner = {
       async queryOpenAI() {
         return {
           ordinaryUsageAllowed: true,
-          accountId: "acct-shared-openai-1",
+          accountId: "acct-identical-99",
           rateLimits: {
             limitId: "codex",
-            primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 1798591819 },
-            secondary: null,
+            primary: { usedPercent: 30, windowDurationMins: 300, resetsAt: 1798591819 },
           },
         };
       },
       async queryGoogle() {
+        // Without accountEmail (null account_key), two hosts MUST NOT be merged!
         return {
           command: {
             data: {
               groups: [
                 {
                   name: "Gemini Models",
-                  buckets: [{ id: "g-5h", name: "5h", window: "5h", remaining_fraction: 0.9 }],
+                  buckets: [{ id: "g-5h", name: "5h", window: "5h", remaining_fraction: 0.8 }],
                 },
               ],
             },
@@ -236,69 +332,17 @@ describe("Pull-only Provider Usage (OpenAI, Google, Harness/Provider Independenc
         };
       },
     };
+    const twoHosts = new HostRegistry(undefined, {
+      macbook: { endpoint: "https://macbook.example.ts.net", harnesses: ["codex", "agy"] },
+    });
+    const svc2 = new UsageService(harnesses, runnerSame, 10000, twoHosts);
+    const res2 = await svc2.query();
+    const oai2 = res2.providers.filter((p) => p.provider === "openai");
+    expect(oai2.length).toBe(1);
+    expect(oai2[0].hosts).toEqual(["local", "macbook"]);
 
-    const svc = new UsageService(harnesses, runner, 10000, hosts);
-    const res = await svc.query();
-    const oai = res.providers.find((p) => p.provider === "openai")!;
-    const ggl = res.providers.find((p) => p.provider === "google")!;
-
-    expect(oai.account_key).toMatch(/^[0-9a-f]{8}$/);
-    expect(oai.hosts).toEqual(["local", "macbook"]);
-    expect(oai.environments).toEqual(["local", "cloud"]);
-    expect(ggl.hosts).toEqual(["local", "macbook"]);
-    expect(ggl.environments).toEqual(["local", "remote"]);
-
-    // Deduplicate same account across hosts while preserving distinct accounts separately
-    const merged = deduplicateUsageReports([
-      {
-        provider: "openai",
-        account_key: "aaaa1111",
-        harnesses: ["codex"],
-        hosts: ["local"],
-        environments: ["local"],
-        status: "ok",
-        fetched_at: "2026-12-25T00:00:00Z",
-        pools: [],
-      },
-      {
-        provider: "openai",
-        account_key: "aaaa1111",
-        harnesses: ["codex"],
-        hosts: ["macbook"],
-        environments: ["local", "cloud"],
-        status: "ok",
-        fetched_at: "2026-12-25T00:00:00Z",
-        pools: [],
-      },
-      {
-        provider: "google",
-        account_key: "bbbb2222",
-        harnesses: ["agy"],
-        hosts: ["local"],
-        environments: ["local"],
-        status: "ok",
-        fetched_at: "2026-12-25T00:00:00Z",
-        pools: [],
-      },
-      {
-        provider: "google",
-        account_key: "cccc3333",
-        harnesses: ["agy"],
-        hosts: ["macbook"],
-        environments: ["local"],
-        status: "ok",
-        fetched_at: "2026-12-25T00:00:00Z",
-        pools: [],
-      },
-    ]);
-
-    expect(merged.length).toBe(3);
-    const oaiMerged = merged.find((p) => p.provider === "openai")!;
-    expect(oaiMerged.hosts).toEqual(["local", "macbook"]);
-    expect(oaiMerged.environments).toEqual(["local", "cloud"]);
-    expect(merged.filter((p) => p.provider === "google").map((p) => p.account_key)).toEqual([
-      "bbbb2222",
-      "cccc3333",
-    ]);
+    const ggl2 = res2.providers.filter((p) => p.provider === "google");
+    expect(ggl2.length).toBe(2); // account_key is null -> NEVER falsely merged!
+    expect(ggl2.map((r) => r.hosts)).toEqual([["local"], ["macbook"]]);
   });
 });

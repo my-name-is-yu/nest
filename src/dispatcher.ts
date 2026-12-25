@@ -76,7 +76,6 @@ export class Dispatcher {
     this.harnesses = new HarnessRegistry(paths.harnessesPath, opts?.extraHarnesses);
     this.hosts = new HostRegistry(paths.hostsPath, opts?.extraHosts);
     this.environments = new EnvironmentRegistry(paths.environmentsPath, opts?.extraEnvironments);
-    this.usage = new UsageService(this.harnesses, opts?.usageRunner, 10000, this.hosts);
 
     const readSavedToken = (sessionId: string): string | null => {
       try {
@@ -152,6 +151,12 @@ export class Dispatcher {
       this.publicNestUrl,
       readSavedToken,
     );
+
+    this.usage = new UsageService(this.harnesses, opts?.usageRunner, 12000, this.hosts, {
+      remoteProbe: (hostName, script, timeoutMs) =>
+        this.rex.runEphemeralProbe(hostName, script, timeoutMs),
+      isHostOnline: (hostName) => this.rex.probeHost(hostName).online,
+    });
   }
 
   async start(): Promise<{ rex: boolean }> {

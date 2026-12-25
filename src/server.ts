@@ -246,7 +246,7 @@ ${locks
           const verbose = url.searchParams.get("verbose") === "1";
           return jsonResp({
             config_path: cfg.paths.hostsPath,
-            hosts: cfg.dispatcher.rex.checkHosts({ verbose }),
+            hosts: await cfg.dispatcher.rex.checkHostsAsync({ verbose }),
           });
         }
 

@@ -191,9 +191,11 @@ export interface ProviderUsageReport {
   provider: string;
   account_key?: string | null;
   harnesses: string[];
+  /** Hosts where this account/report was actually observed by probing (never inferred from config alone). */
   hosts?: string[];
+  /** Environments confirmed to share this quota pool (omitted when unverified). */
   environments?: string[];
-  status: "ok" | "unavailable" | "error";
+  status: "ok" | "unknown" | "unavailable" | "error";
   fetched_at: string;
   source?: string;
   description?: string;
