@@ -1,11 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { EnvironmentConfig, EnvironmentKind, PublicEnvironmentView } from "./types.ts";
 
-/**
- * Strict public allowlist projection for EnvironmentConfig.
- * Explicitly picks ONLY safe non-secret fields so `env_secret` and any future secret/credential keys
- * added to `environments.json` can NEVER leak into API, CLI, Web UI, events, or logs.
- */
 export function toPublicEnvironment(cfg: EnvironmentConfig): PublicEnvironmentView {
   return {
     name: cfg.name,
@@ -43,11 +38,6 @@ export const BUILTIN_ENVIRONMENTS: Record<string, EnvironmentConfig> = {
   },
 };
 
-/**
- * Declarative Execution Environment registry.
- * Keeps Host (where Rex runs), Harness (coding agent software), and Environment
- * (where code/experiments actually execute: local, cloud, cloud:<env_id>, remote:<project>) orthogonal.
- */
 export class EnvironmentRegistry {
   private configs = new Map<string, EnvironmentConfig>();
 
@@ -96,20 +86,10 @@ export class EnvironmentRegistry {
     }
   }
 
-  /** Internal full config list (server-internal ONLY; never serialize directly to external APIs). */
-  list(): EnvironmentConfig[] {
-    return [...this.configs.values()];
-  }
-
-  /** Safe allowlisted public projection suitable for HTTP APIs, CLI, and UI. */
   listPublic(): PublicEnvironmentView[] {
     return [...this.configs.values()].map(toPublicEnvironment);
   }
 
-  /**
-   * Resolve either a configured environment name (e.g. "local", "cloud", "cloud:research")
-   * or an ad-hoc parameterized environment (`cloud:<env_id>`, `remote:<project>`).
-   */
   resolve(rawName?: string | null): EnvironmentConfig | null {
     const clean = (rawName || "local").trim();
     if (!clean) return this.configs.get("local")!;

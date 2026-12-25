@@ -152,6 +152,19 @@ function boardQuery(opts: Record<string, string | boolean>, session?: string): U
   return qs;
 }
 
+async function fetchNest(url: string, baseUrl: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (err) {
+    const e = err as { code?: string; cause?: { code?: string }; message?: string } | null;
+    const code = e?.code || e?.cause?.code;
+    if (code === "ConnectionRefused" || code === "ECONNREFUSED" || /ECONNREFUSED|Unable to connect/i.test(e?.message || "")) {
+      throw new Error(`Cannot connect to nestd at ${baseUrl}. Start it with: nest daemon start`);
+    }
+    throw err;
+  }
+}
+
 async function api(
   flags: GlobalFlags,
   method: string,
@@ -162,7 +175,7 @@ async function api(
   if (flags.token) headers["Authorization"] = `Bearer ${flags.token}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
 
-  const res = await fetch(`${flags.url}${path}`, {
+  const res = await fetchNest(`${flags.url}${path}`, flags.url, {
     method,
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -439,7 +452,7 @@ async function main() {
       (opts["env-secret"] ? String(opts["env-secret"]) : process.env.NEST_ENV_SECRET) || undefined;
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (envSecret) headers["X-Nest-Env-Secret"] = envSecret;
-    const res = await fetch(`${flags.url}/api/auth/claim`, {
+    const res = await fetchNest(`${flags.url}/api/auth/claim`, flags.url, {
       method: "POST",
       headers,
       body: JSON.stringify({ code }),
@@ -776,7 +789,7 @@ async function main() {
     if (opts.follow) {
       const headers: Record<string, string> = {};
       if (flags.token) headers["Authorization"] = `Bearer ${flags.token}`;
-      const res = await fetch(`${flags.url}/api/events/stream?since=${opts.since || 0}`, { headers });
+      const res = await fetchNest(`${flags.url}/api/events/stream?since=${opts.since || 0}`, flags.url, { headers });
       if (!res.ok || !res.body) throw new Error(`Stream failed: HTTP ${res.status}`);
       for await (const chunk of res.body) {
         process.stdout.write(Buffer.from(chunk));

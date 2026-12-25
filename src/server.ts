@@ -39,13 +39,7 @@ function jsonResp(data: unknown, status = 200): Response {
   });
 }
 
-function escHtml(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
+const escHtml = Bun.escapeHTML;
 
 async function readJsonBody(req: Request): Promise<Record<string, unknown>> {
   const text = await req.text();
@@ -150,7 +144,7 @@ button{font-family:inherit;padding:5px 10px;cursor:pointer}
 <h1>Nest — Shared Session Substrate</h1>
 <div class="row">
   <span>Rex: <b>${cfg.dispatcher.rex.isAvailable() ? "connected" : "offline"}</b></span>
-  <span>Harnesses: <b>${escHtml(cfg.dispatcher.harnesses.list().map((h) => h.name).join(", "))}</b></span>
+  <span>Harnesses: <b>${escHtml(cfg.dispatcher.harnesses.listPublic().map((h) => h.name).join(", "))}</b></span>
   <a href="/${tokQ}">Refresh</a>
 </div>
 
@@ -228,16 +222,14 @@ ${locks
         if (path === "/board") {
           return boardResponse(cfg.store, req, url.searchParams, listener.hostname, listener.requestIP(req)?.address);
         }
-        // Health endpoint (minimal, unauthenticated)
         if (method === "GET" && path === "/api/health") {
           return jsonResp({
             ok: true,
             rex: cfg.dispatcher.rex.isAvailable(),
-            harnesses: cfg.dispatcher.harnesses.list().map((h) => h.name),
+            harnesses: cfg.dispatcher.harnesses.listPublic().map((h) => h.name),
           });
         }
 
-        // ---- One-time Per-Session Claim Exchange (for Cloud/remote containers; no query-string secrets!) ----
         if (method === "POST" && path === "/api/auth/claim") {
           const body = await readJsonBody(req);
           const code = String(body.code || "").trim();
@@ -254,7 +246,6 @@ ${locks
           });
         }
 
-        // ---- Portable Node/Bun CLI Bundle (accepts valid Bearer token OR unused one-time claim code) ----
         if (method === "GET" && path === "/cli/nest.mjs") {
           const authHeader = req.headers.get("authorization") || "";
           const rawBearer = authHeader.toLowerCase().startsWith("bearer ")
@@ -283,7 +274,6 @@ ${locks
           });
         }
 
-        // ---- Harnesses, Hosts & Provider Usage (Pull-only; strict public allowlist redacts secrets) ----
         if (method === "GET" && path === "/api/harnesses") {
           return jsonResp({
             config_path: cfg.paths.harnessesPath,
@@ -311,7 +301,6 @@ ${locks
           return jsonResp(report);
         }
 
-        // Minimal HTML UI (admin only)
         if (method === "GET" && path === "/") {
           requireAdmin(principal);
           return renderHtml(url.searchParams.get("token") || "");
@@ -354,7 +343,6 @@ ${locks
           return Response.redirect(tok ? `/?token=${encodeURIComponent(tok)}` : "/", 303);
         }
 
-        // ---- Sessions ----
         if (method === "GET" && path === "/api/sessions") {
           const groupId = url.searchParams.get("group") || undefined;
           const host = url.searchParams.get("host") || undefined;
@@ -518,7 +506,6 @@ ${locks
           return jsonResp(res);
         }
 
-        // ---- Board (Topics & Posts) ----
         if (method === "GET" && path === "/api/topics") {
           const limit = Number(url.searchParams.get("limit") || "30");
           return jsonResp({ topics: cfg.store.listTopics(limit, boardGroup(principal, url.searchParams)) });
@@ -577,7 +564,6 @@ ${locks
           return jsonResp(res, 201);
         }
 
-        // ---- Events, SSE, Subscriptions & Deliveries ----
         if (method === "GET" && path === "/api/events") {
           const since = Number(url.searchParams.get("since") || "0");
           const limit = Number(url.searchParams.get("limit") || "100");
@@ -675,7 +661,6 @@ ${locks
           return jsonResp({ rejected: id });
         }
 
-        // ---- Locks ----
         if (method === "GET" && path === "/api/locks") {
           return jsonResp({ locks: cfg.store.listLocks() });
         }

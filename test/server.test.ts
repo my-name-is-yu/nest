@@ -643,3 +643,54 @@ test("Serve identity grants read-only board access exclusively over loopback", a
     store.boardThread(post.topic_id, store.boardPosition(reply.post), 1)[0].id,
   ).toBe(reply.post.id);
 });
+
+test("spawn without Rex fails cleanly without leaving a dead session, and CLI reports unreachable daemon", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nest-norex-"));
+  const paths = getNestPaths(dir);
+  const adminToken = ensureAdminToken(paths);
+  const store = new NestStore(paths.dbPath);
+  const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:0", "/usr/local/bin/nest", {
+    enableRex: false,
+  });
+  await dispatcher.start();
+  const server = createNestServer({
+    host: "127.0.0.1",
+    port: 0,
+    adminToken,
+    store,
+    dispatcher,
+    paths,
+  });
+  try {
+    const baseUrl = `http://127.0.0.1:${server.port}`;
+    const spawnRes = await fetch(`${baseUrl}/api/sessions/spawn`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ id: "alpha", prompt: "hello", harness: "codex" }),
+    });
+    expect(spawnRes.status).toBe(503);
+    const spawnBody = (await spawnRes.json()) as { error: string };
+    expect(spawnBody.error).toContain("Rex is not available");
+    expect(spawnBody.error).toContain("nest register");
+    expect(store.listSessions({ include_retired: true })).toHaveLength(0);
+
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
+    const unusedUrl = `http://127.0.0.1:${probe.port}`;
+    await probe.stop(true);
+    const cli = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), "--url", unusedUrl, "ls"], {
+      env: { PATH: process.env.PATH, NEST_HOME: dir },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(await cli.exited).toBe(1);
+    expect(await new Response(cli.stderr).text()).toContain("Start it with: nest daemon start");
+  } finally {
+    dispatcher.stop();
+    await server.stop(true);
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

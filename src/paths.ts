@@ -23,11 +23,9 @@ export function resolveNestHome(): string {
   return process.env.NEST_HOME || join(homedir(), ".local", "share", "nest");
 }
 
-export function getNestPaths(customHome?: string): NestPaths {
+export function computeNestPaths(customHome?: string): NestPaths {
   const home = customHome || resolveNestHome();
   const tokensDir = join(home, "tokens");
-  mkdirSync(home, { recursive: true, mode: 0o700 });
-  mkdirSync(tokensDir, { recursive: true, mode: 0o700 });
   return {
     home,
     dbPath: process.env.NEST_DB || join(home, "nest.sqlite"),
@@ -43,6 +41,13 @@ export function getNestPaths(customHome?: string): NestPaths {
     mcpPidPath: join(home, "nest-mcp.pid"),
     mcpLogPath: join(home, "nest-mcp.log"),
   };
+}
+
+export function getNestPaths(customHome?: string): NestPaths {
+  const paths = computeNestPaths(customHome);
+  mkdirSync(paths.home, { recursive: true, mode: 0o700 });
+  mkdirSync(paths.tokensDir, { recursive: true, mode: 0o700 });
+  return paths;
 }
 
 export function ensureAdminToken(paths: NestPaths): string {
@@ -83,8 +88,7 @@ export function loadLocalToken(sessionId?: string): string | null {
     if (!existsSync(process.env.NEST_TOKEN_FILE)) return null;
     return readFileSync(process.env.NEST_TOKEN_FILE, "utf8").trim();
   }
-  // A remote Rex client with an injected token needs no local state directory.
-  const paths = getNestPaths();
+  const paths = computeNestPaths();
   if (sessionId) {
     if (basename(sessionId) !== sessionId) throw new Error("Invalid session ID");
     const fp = join(paths.tokensDir, `${sessionId}.token`);

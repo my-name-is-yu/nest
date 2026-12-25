@@ -2,11 +2,6 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import type { EnvironmentConfig, HarnessConfig, HarnessEnvMode, PublicHarnessView, SessionRecord } from "./types.ts";
 
-/**
- * Strict public allowlist projection for HarnessConfig.
- * Never exposes raw `env` secret values or unrecognized future credential fields;
- * reports only `env_keys` (variable names) alongside non-secret harness specs.
- */
 export function toPublicHarness(cfg: HarnessConfig): PublicHarnessView {
   const envKeys = cfg.env ? Object.keys(cfg.env).sort() : undefined;
   let publicEnvModes: Record<string, HarnessEnvMode> | undefined;
@@ -52,11 +47,6 @@ export class ResumeUnavailableError extends Error {
   }
 }
 
-/**
- * Built-in declarative harness specs.
- * Users can override any field or register entirely new Coding Agents by editing
- * `~/.local/share/nest/harnesses.json` (or `$NEST_HARNESSES`) without modifying Nest code.
- */
 export const BUILTIN_HARNESSES: Record<string, HarnessConfig> = {
   codex: {
     name: "codex",
@@ -225,12 +215,6 @@ export class HarnessRegistry {
     return this.configs.get(name.trim().toLowerCase()) ?? null;
   }
 
-  /** Internal full config list (server-internal ONLY; never serialize directly to external APIs). */
-  list(): HarnessConfig[] {
-    return [...this.configs.values()];
-  }
-
-  /** Safe allowlisted public projection suitable for HTTP APIs, CLI, and UI. */
   listPublic(): PublicHarnessView[] {
     return [...this.configs.values()].map(toPublicHarness);
   }
@@ -247,7 +231,6 @@ export class HarnessRegistry {
     return null;
   }
 
-  /** Describe only the inline agy rule we can verify. Never expose settings or assume host-wide grants. */
   hasAgyPostRule(session: SessionRecord): boolean {
     if (session.harness !== "agy" || session.trust_tier === "untrusted") return false;
     const args = this.get("agy")?.permission_args ?? [];
@@ -294,12 +277,8 @@ export class HarnessRegistry {
     if (mode === "resume") {
       if (session.resume_command && session.resume_command.length > 0 && this.isSafeResumeCommand(cfg, session.resume_command)) {
         const recorded = session.resume_command;
-        // Reuse identity, not stale privilege flags, when rebuilding a managed command.
         if (!isNonLocalEnv && (cfg.name === "codex" || cfg.name === "agy")) {
-          const markers = cfg.name === "codex" ? ["resume"] : ["-r", "--resume", "--conversation"];
-          const index = recorded.findIndex((arg, i) => i > 0 && markers.includes(arg));
-          const id = index > 0 ? recorded[index + 1] : undefined;
-          if (id && !id.startsWith("-")) nativeId = id;
+          nativeId = this.extractLocalResumeId(cfg.name, recorded) ?? nativeId;
           if (!nativeId || nativeId.startsWith("-") || !activeResume?.includes("{{native_id}}")) {
             throw new ResumeUnavailableError("resume_unavailable: missing exact local resume identity");
           }
@@ -311,8 +290,6 @@ export class HarnessRegistry {
       } else if (session.native_id && activeResume && activeResume.length > 0) {
         template = [...activeResume];
       } else if (isNonLocalEnv) {
-        // Cloud/remote sessions MUST NEVER guess via --last or open a brand-new unrelated thread on resume
-        // unless exact identity (OSC 7577 resume_command or persistent native_id) is recorded.
         throw new ResumeUnavailableError(
           `resume_unavailable: Cannot safely resume ${cfg.name} session "${session.id}" in environment "${envCfg!.name}" without a recorded persistent native_id or OSC 7577 resume_command`,
         );
@@ -342,7 +319,6 @@ export class HarnessRegistry {
     if (!isNonLocalEnv) {
       const args = session.trust_tier === "untrusted" ? cfg.untrusted_args : cfg.permission_args;
       if (args?.some(arg => arg.includes("{{nest_bin}}"))) {
-        // Permission rules must target a fixed executable, never a PATH lookup or wildcard.
         if (!opts?.nestBin || !/^\/[A-Za-z0-9_./+-]+$/.test(opts.nestBin)) {
           throw new Error("{{nest_bin}} requires an absolute Nest CLI path without spaces or special characters");
         }
@@ -351,7 +327,6 @@ export class HarnessRegistry {
     }
 
     if (session.trust_tier === "untrusted") {
-      // Never pass skip-permissions flags for untrusted sessions
       template = template.filter(
         (a) => a !== "--dangerously-skip-permissions" && a !== "--dangerously-bypass-approvals-and-sandbox",
       );
@@ -377,7 +352,13 @@ export class HarnessRegistry {
     );
   }
 
-  /** Ensure an OSC 7577 resume_command invokes the expected harness executable before running it. */
+  private extractLocalResumeId(harnessName: string, recorded: string[]): string | undefined {
+    const markers = harnessName === "codex" ? ["resume"] : ["-r", "--resume", "--conversation"];
+    const index = recorded.findIndex((arg, i) => i > 0 && markers.includes(arg));
+    const id = index > 0 ? recorded[index + 1] : undefined;
+    return id && !id.startsWith("-") ? id : undefined;
+  }
+
   isSafeResumeCommand(cfg: HarnessConfig, argv: string[]): boolean {
     if (!Array.isArray(argv) || argv.length === 0 || !argv[0]) return false;
     const bin = basename(argv[0]).toLowerCase();

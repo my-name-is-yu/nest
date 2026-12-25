@@ -12,12 +12,6 @@ export function isLoopbackUrl(rawUrl: string): boolean {
   }
 }
 
-/**
- * Declarative Host registry combining:
- * 1) Built-in "local" host (local Rex server)
- * 2) Auto-discovered Rex hosts (`rex hosts list --json`)
- * 3) User overrides/additions from `$NEST_HOME/hosts.json` (or `$NEST_HOSTS`)
- */
 export class HostRegistry {
   private configs = new Map<string, HostConfig>();
   private cachedTailscaleIp: string | null | undefined = undefined;
@@ -45,7 +39,6 @@ export class HostRegistry {
     if (extra) this.merge(extra);
   }
 
-  /** Merge hosts discovered from `rex hosts list --json` without overwriting explicit hosts.json entries. */
   mergeRexHosts(entries: { label: string; endpoint?: string | null }[]): void {
     for (const e of entries) {
       const name = e.label.trim().toLowerCase();
@@ -88,12 +81,6 @@ export class HostRegistry {
     return [...this.configs.values()];
   }
 
-  /**
-   * Resolve callback URL and reachability across both Host and Environment axes.
-   * For non-local environments (e.g. Codex Cloud running from a local Rex host),
-   * prefers env.nest_url -> publicUrl -> non-loopback host.nest_url / localUrl,
-   * and explicitly reports callbackReachable=false instead of falsely claiming 127.0.0.1 works in Cloud.
-   */
   resolveEffectiveNestUrl(
     host: HostConfig,
     envConfig: EnvironmentConfig | null | undefined,

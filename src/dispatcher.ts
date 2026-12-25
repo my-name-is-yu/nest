@@ -397,16 +397,15 @@ export class Dispatcher {
     };
     const envCfg = this.environments.resolve(session.environment);
     const isRemoteHost = hostCfg.endpoint !== null;
-    const isNonLocalEnv = Boolean(envCfg && envCfg.kind !== "local");
+    const inheritsHostEnv = !envCfg || envCfg.kind === "local";
     const urlInfo = this.hosts.resolveEffectiveNestUrl(hostCfg, envCfg, this.nestUrl, this.publicNestUrl);
-    const effectiveCli = isNonLocalEnv
+    const effectiveCli = !inheritsHostEnv
       ? (envCfg?.nest_bin || "nest")
       : isRemoteHost
         ? (hostCfg.nest_bin || "nest")
         : this.nestBin;
-    // Local processes on either Rex host inherit NEST_URL and NEST_HOME when set.
-    const url = isNonLocalEnv && urlInfo.url ? ` url=${urlInfo.url}` : "";
-    const post = !isNonLocalEnv && this.harnesses.hasAgyPostRule(session)
+    const url = !inheritsHostEnv && urlInfo.url ? ` url=${urlInfo.url}` : "";
+    const post = inheritsHostEnv && this.harnesses.hasAgyPostRule(session)
       ? " post=unsandboxed (allowed)" : "";
     return {
       context: `cli=${effectiveCli} --as ${session.id}${url}${post}`,
@@ -453,7 +452,7 @@ export class Dispatcher {
   }> {
     const harnessCfg = this.harnesses.get(req.harness);
     if (!harnessCfg) {
-      const available = this.harnesses.list().map((h) => h.name).join(", ");
+      const available = this.harnesses.listPublic().map((h) => h.name).join(", ");
       throw new HttpError(
         400,
         `Unknown harness "${req.harness}". Configured harnesses: ${available} (edit ${this.paths.harnessesPath} to add new harnesses).`,
@@ -472,7 +471,7 @@ export class Dispatcher {
     const isRemote = hostCfg.endpoint !== null;
     const envCfg = this.environments.resolve(req.environment);
     if (!envCfg) {
-      const availableEnvs = this.environments.list().map((e) => e.name).join(", ");
+      const availableEnvs = this.environments.listPublic().map((e) => e.name).join(", ");
       throw new HttpError(
         400,
         `Unknown environment "${req.environment}". Configured environments: ${availableEnvs} (or cloud:<env_id> / remote:<project>; edit ${this.paths.environmentsPath} to add aliases).`,
@@ -500,7 +499,6 @@ export class Dispatcher {
       throw new HttpError(429, `Group "${groupId}" is stopped`);
     }
 
-    // Enforce trust boundary: lower-trust sessions cannot spawn higher-trust sessions
     const requestedTier = req.trust_tier || (principal.trustTier === "untrusted" ? "untrusted" : "standard");
     const effectiveTier =
       principal.trustTier === "untrusted"
@@ -512,6 +510,13 @@ export class Dispatcher {
     const defaultCwd = isRemote
       ? (req.cwd || hostCfg.default_cwd || "")
       : (req.cwd || (parent && parent.host === "local" ? parent.cwd : "") || process.cwd());
+
+    if (!this.customHandler?.spawn && !this.rex.isAvailable()) {
+      throw new HttpError(
+        503,
+        'Rex is not available. Start Rex to spawn managed agents, or use "nest register" for passive sessions.',
+      );
+    }
 
     const { session, token } = this.store.registerSession({
       id,
@@ -534,7 +539,6 @@ export class Dispatcher {
 
     if (token) saveSessionToken(this.paths, session.id, token);
 
-    // Purely factual identity header (NO workflow/coordination instructions!)
     const cliCtx = this.resolveSessionCliContext(session);
     const hostFlag = hostCfg.name !== "local" ? ` host=${hostCfg.name}` : "";
     const envFlag = environment !== "local" ? ` env=${environment}` : "";
@@ -571,7 +575,6 @@ export class Dispatcher {
         creator,
       );
 
-      // Only a pre-submit block has an initial prompt left to deliver.
       if (spawnRes.state === "blocked" && spawnRes.submitted === false) {
         this.store.emitTargetedEvent({
           type: "session.init",
@@ -592,15 +595,15 @@ export class Dispatcher {
       };
     } catch (err) {
       signal.throwIfAborted();
-      // Once a block exists, a failed launch RPC does not prove that the process exited.
       const current = this.store.getSession(session.id);
       if (current && current.state !== "retired" && current.state !== "stopped") {
         this.store.updateSession(session.id, {
-          state: current.rex_block_id || err instanceof UncertainSubmitError ? "unknown" : "stopped",
+          state: this.stateAfterFailedLaunch(current, err),
           state_reason: err instanceof UncertainSubmitError ? err.message : "Spawn failed",
         }, "system");
       }
-      throw err instanceof HttpError ? err : new HttpError(502, `Spawn failed: ${String(err)}`);
+      const detail = err instanceof Error ? err.message : String(err);
+      throw err instanceof HttpError ? err : new HttpError(502, `Spawn failed: ${detail}`);
     } finally {
       this.busySessions.delete(session.id);
       this.scheduleDrain();
@@ -695,14 +698,21 @@ export class Dispatcher {
     return { session: this.store.getSession(s.id)! };
   }
 
-  async stopGroup(groupId: string, reason = "manual", opts?: { detachOnly?: boolean }) {
-    const groupStop = this.store.stopGroup(groupId, reason);
-    const sessions = this.store.listSessions({ group_id: groupId });
-    // Invalidate the whole group before awaiting the first stop, even if it resumes immediately.
+  private stateAfterFailedLaunch(session: SessionRecord, err: unknown): "unknown" | "stopped" {
+    return session.rex_block_id || err instanceof UncertainSubmitError ? "unknown" : "stopped";
+  }
+
+  private abortGroupOperations(sessions: SessionRecord[]): void {
     for (const s of sessions) {
       this.quotaRetries.delete(s.id);
       this.busySessions.get(s.id)?.abort(new HttpError(409, "Group stopped during operation"));
     }
+  }
+
+  async stopGroup(groupId: string, reason = "manual", opts?: { detachOnly?: boolean }) {
+    const groupStop = this.store.stopGroup(groupId, reason);
+    const sessions = this.store.listSessions({ group_id: groupId });
+    this.abortGroupOperations(sessions);
     const stopResults: SessionStopResult[] = [];
 
     for (const s of sessions) {

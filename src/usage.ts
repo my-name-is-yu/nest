@@ -503,7 +503,7 @@ export class UsageService {
   private harnessesForProvider(provider: string, host?: HostConfig): string[] {
     const p = provider.trim().toLowerCase();
     const all = this.harnesses
-      .list()
+      .listPublic()
       .filter((h) => (h.provider ?? "").toLowerCase() === p)
       .map((h) => h.name);
     if (!host || !host.harnesses || host.harnesses.length === 0) return all;

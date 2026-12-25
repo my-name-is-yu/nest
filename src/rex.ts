@@ -2096,7 +2096,7 @@ export class RexRuntime {
 
   checkHosts(): HostReport[] {
     if (this.available) this.discoverRexHosts();
-    const allHarnesses = this.harnesses.list().map((h) => h.name);
+    const allHarnesses = this.harnesses.listPublic().map((h) => h.name);
     const reports: HostReport[] = [];
 
     for (const h of this.hosts.list()) {

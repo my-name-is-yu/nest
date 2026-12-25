@@ -22,12 +22,6 @@ const TRUST_RANK: Record<TrustTier, number> = {
   human: 2,
 };
 
-/**
- * Permission boundary rule:
- * Receiving a message NEVER grants the sender's permissions.
- * Crossing upward in trust_tier (e.g. untrusted -> standard/human) holds
- * delivery for explicit human approval to prevent confused-deputy escalation.
- */
 export function shouldHoldDelivery(
   senderTier: TrustTier,
   targetTier: TrustTier,
