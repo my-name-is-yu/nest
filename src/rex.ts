@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { EnvironmentRegistry } from "./environments.ts";
 import { ResumeUnavailableError, type HarnessRegistry } from "./harnesses.ts";
-import { collectLocalResources, type HostRegistry } from "./hosts.ts";
+import type { HostRegistry } from "./hosts.ts";
 import type { NestStore } from "./store.ts";
 import type {
   BlockedKind,
@@ -13,7 +13,6 @@ import type {
   HarnessConfig,
   HostConfig,
   HostReport,
-  HostResources,
   SessionRecord,
   SessionState,
   StopOutcomeKind,
@@ -1478,24 +1477,23 @@ export class RexRuntime {
     return st;
   }
 
-  // Undefined means no input was attempted. Once handed to Rex, never try another target.
-  tryWake(s: SessionRecord, prompt: string, epoch: number): DeliverResult | undefined {
+  tryWake(s: SessionRecord, prompt: string, epoch: number): DeliverResult | { status: "unsent" } {
     const status = this.inspectWakeTarget(s);
-    if (!status) return;
+    if (!status) return { status: "unsent" };
     const sid = s.rex_session_id!, bid = s.rex_block_id!;
     const key = this.harnesses.get(s.harness)?.submit_key ?? "enter";
     const submit = key === "enter" || key === "ctrl+m" ? "\r" : key === "ctrl+j" ? "\n" : null;
-    if (!submit) return;
+    if (!submit) return { status: "unsent" };
     const modes = this.execHost(s.host, ["block", "call", "-s", sid, "-b", bid, "modes", "{}"], { timeout: 5000 });
-    if (modes.status !== 0) return;
+    if (modes.status !== 0) return { status: "unsent" };
     let bracketed: boolean;
     try {
       const mode = JSON.parse(modes.stdout).modes.find((m: { number: number }) => m.number === 2004);
-      if (typeof mode?.set !== "boolean") return;
+      if (typeof mode?.set !== "boolean") return { status: "unsent" };
       bracketed = mode.set;
-    } catch { return; }
+    } catch { return { status: "unsent" }; }
     this.watchSession(sid, s.host);
-    if (!this.store.wakeIsCurrent(s, epoch)) return;
+    if (!this.store.wakeIsCurrent(s, epoch)) return { status: "unsent" };
     // Paste and submit in a single terminal write. Never clear or edit the user's input.
     const input = (bracketed ? "\x1b[200~" + prompt + "\x1b[201~" : prompt) + submit;
     const sent = this.execHost(s.host, ["send", "-s", sid, "-b", bid], { input, timeout: 5000 });
@@ -2096,65 +2094,7 @@ export class RexRuntime {
     }
   }
 
-  /** Pull-only remote host resource snapshot via zero-window Rex probe. */
-  async collectRemoteResources(hostName: string, timeoutMs = 8000): Promise<HostResources | null> {
-    const script = `node -e '
-const os = require("os");
-const { execSync } = require("child_process");
-let freeBytes = os.freemem();
-if (process.platform === "darwin") {
-  try {
-    const vm = execSync("vm_stat", { encoding: "utf8", timeout: 2000 });
-    const pm = vm.match(/page size of (\\d+) bytes/i);
-    const ps = pm ? Number(pm[1]) : 16384;
-    const rd = (k) => { const m = vm.match(new RegExp(k + ":\\\\s+(\\\\d+)", "i")); return m ? Number(m[1]) : 0; };
-    const avail = rd("Pages free") + rd("Pages inactive") + rd("Pages speculative");
-    if (avail > 0) freeBytes = avail * ps;
-  } catch {}
-}
-let power = null;
-if (process.platform === "darwin") {
-  try {
-    const pm = execSync("pmset -g batt", { encoding: "utf8", timeout: 2000 });
-    const first = pm.split("\\n")[0] || "";
-    const pct = pm.match(/(\\d+)%/);
-    if (first.includes("AC Power")) power = pct ? "AC (" + pct[1] + "%)" : "AC";
-    else if (first.includes("Battery Power")) power = pct ? "Battery " + pct[1] + "%" : "Battery";
-  } catch {}
-}
-console.log("__NEST_RES__" + JSON.stringify({
-  cpu_load_1m: Math.round((os.loadavg()[0] || 0) * 100) / 100,
-  cpu_cores: os.cpus().length || 1,
-  mem_total_gb: Math.round((os.totalmem() / 1024 ** 3) * 10) / 10,
-  mem_free_gb: Math.round((freeBytes / 1024 ** 3) * 10) / 10,
-  power
-}) + "__END__");
-'`;
-    const res = await this.runEphemeralProbe(hostName, script, timeoutMs);
-    if (!res.ok) return null;
-    const m = res.output.match(/__NEST_RES__(\{[^\n]+\})__END__/);
-    if (!m) return null;
-    try {
-      return JSON.parse(m[1]) as HostResources;
-    } catch {
-      return null;
-    }
-  }
-
-  async checkHostsAsync(opts?: { verbose?: boolean }): Promise<HostReport[]> {
-    const reports = this.checkHosts(opts);
-    if (!opts?.verbose) return reports;
-    await Promise.all(
-      reports.map(async (r) => {
-        if (r.endpoint !== null && r.status === "online" && !r.resources) {
-          r.resources = await this.collectRemoteResources(r.name, 8000);
-        }
-      }),
-    );
-    return reports;
-  }
-
-  checkHosts(opts?: { verbose?: boolean }): HostReport[] {
+  checkHosts(): HostReport[] {
     if (this.available) this.discoverRexHosts();
     const allHarnesses = this.harnesses.list().map((h) => h.name);
     const reports: HostReport[] = [];
@@ -2176,9 +2116,6 @@ console.log("__NEST_RES__" + JSON.stringify({
         session_counts: counts,
         last_seen_at: hs.last_seen_at,
         ...(probe.error && !probe.online ? { error: probe.error } : {}),
-        ...(opts?.verbose
-          ? { resources: h.endpoint === null && probe.online ? collectLocalResources() : null }
-          : {}),
       });
     }
     return reports;

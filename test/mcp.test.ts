@@ -483,7 +483,6 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     expect(search.isError).toBe(false);
     expect((search.structured?.posts as unknown[]).length).toBe(1);
 
-    // Conv A spawns a new Coding Agent session -> created_by=convAId, spawn_depth=1, trust_tier=standard
     const spawned = await callTool(
       env,
       "nest_spawn_session",
@@ -494,7 +493,6 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     const spawnedSess = spawned.structured?.session as Record<string, unknown>;
     expect(spawnedSess.id).toBe("worker-ablation");
     expect(spawnedSess.created_by).toBe(convAId);
-    expect(spawnedSess.spawn_depth).toBe(1);
     expect(spawnedSess.trust_tier).toBe("standard");
 
     // Simulate MCP server restart + local session token file loss -> Conv A continues seamlessly as same participant
@@ -520,7 +518,7 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     expect(releaseA.structured?.released).toBe(true);
 
     // Group stop safety limit still blocks ChatGPT from spawning (not an admin!)
-    await env.dispatcher.stopGroup("default", "budget pause");
+    await env.dispatcher.stopGroup("default", "manual pause");
     const blockedSpawn = await callTool(
       env,
       "nest_spawn_session",
@@ -613,7 +611,7 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     const env = await setupMcpEnv();
     const meta = { "openai/session": "chatgpt-discovery" };
 
-    expect((await callTool(env, "nest_list_hosts", { verbose: true }, meta)).isError).toBe(false);
+    expect((await callTool(env, "nest_list_hosts", {}, meta)).isError).toBe(false);
     expect((await callTool(env, "nest_list_harnesses", {}, meta)).isError).toBe(false);
     expect((await callTool(env, "nest_list_environments", {}, meta)).isError).toBe(false);
     expect((await callTool(env, "nest_get_usage", {}, meta)).isError).toBe(false);
@@ -683,6 +681,15 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     const tid = Number((post1.structured?.topic as Record<string, unknown>).id);
     const topicsRes = await callTool(env, "nest_list_topics", { limit: 10 }, meta);
     expect((topicsRes.structured?.topics as unknown[]).length).toBe(1);
+    const external = await callTool(env, "nest_post", { group_id: "design", body: "wireframe" }, meta);
+    expect(external.isError).toBe(false);
+    expect((await callTool(env, "nest_list_topics", {}, meta)).structured?.topics).toHaveLength(1);
+    expect((await callTool(env, "nest_list_topics", { all: true }, meta)).structured?.topics).toHaveLength(2);
+    expect((await callTool(env, "nest_read_posts", { group_id: "design" }, meta)).structured?.posts)
+      .toMatchObject([{ group_id: "design", body: "wireframe", author: "chat-extra" }]);
+    expect((await callTool(env, "nest_search_posts", { query: "wireframe" }, meta)).structured?.posts).toEqual([]);
+    expect((await callTool(env, "nest_search_posts", { all: true, query: "wireframe" }, meta)).structured?.posts).toHaveLength(1);
+    expect((await callTool(env, "nest_read_posts", { all: true, group_id: "design" }, meta)).isError).toBe(true);
     const grpOne = await callTool(env, "nest_list_groups", { group_id: "default" }, meta);
     expect((grpOne.structured?.group as Record<string, unknown>).id).toBe("default");
     expect((await callTool(env, "nest_subscribe", { topic_id: tid }, meta)).isError).toBe(false);

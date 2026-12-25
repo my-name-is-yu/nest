@@ -51,7 +51,6 @@ function makeDummySession(overrides: Partial<SessionRecord>): SessionRecord {
     stop_outcome: null,
     trust_tier: "standard",
     created_by: "human",
-    spawn_depth: 0,
     last_read_seq: 0,
     last_activity_at: now,
     created_at: now,
@@ -227,7 +226,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
         "cloud:research": {
           kind: "cloud",
           env_id: "env_res_42",
-          nest_url: "https://mac-mini.tail.ts.net:8445",
+          nest_url: "https://nest.example.test:8445",
           nest_bin: "/tmp/nest",
           interrupt_wait_ms: 1500,
           description: "Saved Codex Cloud research container",
@@ -243,7 +242,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
     const alias = reg.resolve("cloud:research")!;
     expect(alias.kind).toBe("cloud");
     expect(alias.env_id).toBe("env_res_42");
-    expect(alias.nest_url).toBe("https://mac-mini.tail.ts.net:8445");
+    expect(alias.nest_url).toBe("https://nest.example.test:8445");
     expect(alias.interrupt_wait_ms).toBe(1500);
 
     const adhocCloud = reg.resolve("cloud:env_adhoc_99")!;
@@ -362,7 +361,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
         "cloud:research": {
           kind: "cloud",
           env_id: "env_research_7",
-          nest_url: "https://mac-mini.tail940ec4.ts.net:8445",
+          nest_url: "https://nest.example.ts.net:8445",
           nest_bin: "/tmp/nest",
           interrupt_wait_ms: 1500,
         },
@@ -425,11 +424,11 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       expect(spData.session.host).toBe("local");
 
       const launchedBlock = [...runner.blocks.values()][0];
-      expect(launchedBlock.cmd).toContain("NEST_URL=https://mac-mini.tail940ec4.ts.net:8445");
+      expect(launchedBlock.cmd).toContain("NEST_URL=https://nest.example.ts.net:8445");
       expect(launchedBlock.cmd.slice(-4)).toEqual(["codex", "--cloud", "--env", "env_research_7"]);
       expect(launchedBlock.cmd).not.toContain("-a");
       expect(runner.sentInputs[0].text).toContain("env=cloud:research");
-      expect(runner.sentInputs[0].text).toContain("url=https://mac-mini.tail940ec4.ts.net:8445");
+      expect(runner.sentInputs[0].text).toContain("url=https://nest.example.ts.net:8445");
       expect(runner.sentInputs[0].text).toContain("cli=/tmp/nest");
 
       // 4. Stopping a cloud session BEFORE native_id is captured -> resume MUST return HTTP 409 resume_unavailable (NEVER --last!)
@@ -487,7 +486,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       const reopened = [...runner.blocks.values()][0];
       expect(reopened.cmd.slice(-4)).toEqual(["codex", "resume", "--cloud", exactUuid]);
       const resumeMsg = runner.sentInputs[runner.sentInputs.length - 1].text;
-      expect(resumeMsg).toContain("url=https://mac-mini.tail940ec4.ts.net:8445");
+      expect(resumeMsg).toContain("url=https://nest.example.ts.net:8445");
       expect(resumeMsg).toContain("cli=/tmp/nest");
     } finally {
       srv.stop(true);
@@ -528,7 +527,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
     const admin2 = ensureAdminToken(paths2);
     const disp2 = new Dispatcher(store2, paths2, "http://127.0.0.1:0", "/usr/local/bin/nest", {
       rexRunner: runner2,
-      publicNestUrl: "https://yumac-mini.tail940ec4.ts.net:8445",
+      publicNestUrl: "https://nest.example.ts.net:8445",
       extraEnvironments: {
         "cloud:shared-team": {
           kind: "cloud",
@@ -602,7 +601,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
 
       const prompt1 = runner2.sentInputs[0].text;
       const prompt2 = runner2.sentInputs[1].text;
-      expect(prompt1).toContain("url=https://yumac-mini.tail940ec4.ts.net:8445");
+      expect(prompt1).toContain("url=https://nest.example.ts.net:8445");
       expect(prompt1).not.toContain("127.0.0.1");
       const claim1 = prompt1.match(/claim=(nest_claim_[0-9a-f]+)/)?.[1]!;
       const claim2 = prompt2.match(/claim=(nest_claim_[0-9a-f]+)/)?.[1]!;
@@ -731,7 +730,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
     const makeDispatcher = (s: NestStore, r: CloudMockRexRunner) => {
       const d = new Dispatcher(s, paths, "http://127.0.0.1:0", "/usr/local/bin/nest", {
         rexRunner: r,
-        publicNestUrl: "https://yumac-mini.tail940ec4.ts.net:8445",
+        publicNestUrl: "https://nest.example.ts.net:8445",
         extraEnvironments: {
           "cloud:fast-timeout": {
             kind: "cloud",
@@ -759,7 +758,6 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
     const headers = { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" };
 
     try {
-      // Case 1①: Cloud ignores interrupt AND program_status times out -> MUST be status_unavailable, NEVER stopped!
       await fetch(`${base1}/api/sessions/spawn`, {
         method: "POST",
         headers,
@@ -791,7 +789,6 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       runner.timeoutProgramStatusOnInterrupt = false;
       runner.interruptStarted = false;
 
-      // Case 1③: Local CLI exits during interrupt BEFORE Cloud confirms idle/done -> MUST be stop_unconfirmed, NEVER stopped!
       await fetch(`${base1}/api/sessions/spawn`, {
         method: "POST",
         headers,
@@ -821,7 +818,6 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       runner.exitLocalCliOnInterrupt = false;
       runner.interruptStarted = false;
 
-      // Case 1④: rex_exit event on an active Cloud session MUST NOT mark state="stopped"!
       const spEv = await fetch(`${base1}/api/sessions/spawn`, {
         method: "POST",
         headers,
@@ -854,7 +850,6 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       expect(store.getSession("cloud-rex-exit-ev")?.state).toBe("unknown");
       expect(store.getSession("cloud-rex-exit-ev")?.stop_outcome).toBe("stop_unconfirmed");
 
-      // Case 1⑤: Stale pre-submit OSC "idle" while session.state === "working" MUST NOT be mistaken for confirmed stop!
       for (const id of ["cloud-stale-idle", "cloud-undated-idle"]) {
         const spStale = await fetch(`${base1}/api/sessions/spawn`, {
           method: "POST",
@@ -886,7 +881,6 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
         runner.interruptStarted = false;
       }
 
-      // Case 1②: stop_unconfirmed and detached MUST stay preserved across re-running group stop, stop-all, AND Daemon restart!
       await fetch(`${base1}/api/sessions/spawn`, {
         method: "POST",
         headers,
@@ -1018,7 +1012,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
         "cloud:vault": {
           kind: "cloud",
           env_id: "env_vault_1",
-          nest_url: "https://yumac-mini.tail940ec4.ts.net:8445",
+          nest_url: "https://nest.example.ts.net:8445",
           env_secret: "SUPER-SECRET-ENV-999",
           vpn_auth_key: "tskey-auth-FUTURE-SECRET-777",
           custom_api_token: "sk-FUTURE-SECRET-888",

@@ -64,6 +64,11 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+const SESSION_SELECT = `SELECT sessions.*, (
+  SELECT last_read_seq FROM board_cursors
+  WHERE session_id = sessions.id AND group_id = sessions.group_id
+) AS group_read_seq FROM sessions`;
+
 type EventListener = (ev: EventRecord) => void;
 
 export class NestStore {
@@ -106,8 +111,6 @@ export class NestStore {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS groups (
         id TEXT PRIMARY KEY,
-        max_sessions INTEGER NOT NULL DEFAULT 8,
-        max_spawn_depth INTEGER NOT NULL DEFAULT 3,
         stopped INTEGER NOT NULL DEFAULT 0,
         monitor_enabled INTEGER NOT NULL DEFAULT 0,
         last_activity_seq INTEGER NOT NULL DEFAULT 0,
@@ -137,7 +140,6 @@ export class NestStore {
         stop_outcome TEXT,
         trust_tier TEXT NOT NULL DEFAULT 'standard',
         created_by TEXT NOT NULL DEFAULT 'human',
-        spawn_depth INTEGER NOT NULL DEFAULT 0,
         last_read_seq INTEGER NOT NULL DEFAULT 0,
         auth_token_hash TEXT,
         wake_turn INTEGER NOT NULL DEFAULT 0,
@@ -166,6 +168,13 @@ export class NestStore {
       CREATE INDEX IF NOT EXISTS idx_sessions_group ON sessions(group_id);
       CREATE INDEX IF NOT EXISTS idx_sessions_native ON sessions(harness, native_id);
       CREATE INDEX IF NOT EXISTS idx_sessions_rex_block ON sessions(rex_block_id);
+
+      CREATE TABLE IF NOT EXISTS board_cursors (
+        session_id TEXT NOT NULL REFERENCES sessions(id),
+        group_id TEXT NOT NULL REFERENCES groups(id),
+        last_read_seq INTEGER NOT NULL,
+        PRIMARY KEY(session_id, group_id)
+      );
 
       CREATE TABLE IF NOT EXISTS topics (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -272,6 +281,27 @@ export class NestStore {
     }
 
     this.ensureGroup("default");
+    this.db.transaction(() => {
+      if (!this.db.query("SELECT 1 FROM pragma_table_info('topics') WHERE name='group_id'").get()) {
+        this.db.exec(`
+          ALTER TABLE topics ADD COLUMN group_id TEXT NOT NULL DEFAULT 'default';
+          WITH origins AS (
+            SELECT p.topic_id, g.id AS group_id
+            FROM events e
+            JOIN posts p ON p.id = json_extract(e.payload_json, '$.post_id')
+            JOIN groups g ON g.id = e.group_id
+            WHERE e.type = 'post.created' AND p.author = e.source
+              AND p.id = (SELECT MIN(id) FROM posts WHERE topic_id = p.topic_id)
+          )
+          UPDATE topics SET group_id = COALESCE(
+            (SELECT group_id FROM origins WHERE topic_id = topics.id),
+            (SELECT group_id FROM sessions WHERE id = topics.author),
+            'default'
+          );
+        `);
+      }
+      this.db.exec("CREATE INDEX IF NOT EXISTS idx_topics_group ON topics(group_id, updated_at, id)");
+    }).immediate();
   }
 
   // ---- Host Connectivity State ----
@@ -331,7 +361,6 @@ export class NestStore {
     return { online: Boolean(row.online), last_seen_at: row.last_seen_at, last_error: row.last_error };
   }
 
-  // ---- Groups & Budget ----
 
   ensureGroup(groupId: string): GroupRecord {
     const clean = groupId.trim() || "default";
@@ -363,30 +392,23 @@ export class NestStore {
   updateGroup(
     groupId: string,
     patch: Partial<{
-      max_sessions: number;
-      max_spawn_depth: number;
       stopped: boolean;
       monitor_enabled: boolean;
     }>,
   ): GroupRecord {
-    this.ensureGroup(groupId);
-    const cur = this.getGroup(groupId)!;
+    const cur = this.ensureGroup(groupId);
     const now = nowIso();
-    const maxSessions = patch.max_sessions ?? cur.max_sessions;
-    const maxDepth = patch.max_spawn_depth ?? cur.max_spawn_depth;
     const stopped = patch.stopped !== undefined ? (patch.stopped ? 1 : 0) : cur.stopped ? 1 : 0;
     const monEnabled = patch.monitor_enabled ?? cur.monitor_enabled;
 
     this.db
       .query(
         `UPDATE groups SET
-          max_sessions = ?, max_spawn_depth = ?, stopped = ?,
+          stopped = ?,
           monitor_enabled = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
-        maxSessions,
-        maxDepth,
         stopped,
         monEnabled ? 1 : 0,
         now,
@@ -429,8 +451,6 @@ export class NestStore {
   private mapGroup(r: Record<string, unknown>): GroupRecord {
     return {
       id: String(r.id),
-      max_sessions: Number(r.max_sessions),
-      max_spawn_depth: Number(r.max_spawn_depth),
       stopped: Boolean(r.stopped),
       monitor_enabled: Boolean(r.monitor_enabled),
       last_activity_seq: Number(r.last_activity_seq),
@@ -462,7 +482,6 @@ export class NestStore {
     state_reason?: string | null;
     trust_tier?: TrustTier;
     created_by?: string;
-    spawn_depth?: number;
     issue_token?: boolean;
     create_only?: boolean;
   }): { session: SessionRecord; token?: string; created: boolean } {
@@ -548,9 +567,9 @@ export class NestStore {
             `INSERT INTO sessions (
               id, group_id, host, environment, harness, provider, mode, transport, native_id, resume_command_json,
               rex_session_id, rex_block_id, cwd, model, description,
-              state, blocked_kind, state_reason, trust_tier, created_by, spawn_depth, auth_token_hash,
+              state, blocked_kind, state_reason, trust_tier, created_by, auth_token_hash,
               last_activity_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             id,
@@ -573,7 +592,6 @@ export class NestStore {
             input.state_reason ?? null,
             input.trust_tier ?? "standard",
             input.created_by ?? "human",
-            input.spawn_depth ?? 0,
             tokenHash,
             now,
             now,
@@ -599,7 +617,7 @@ export class NestStore {
 
   getSession(id: string): SessionRecord | null {
     const row = this.db
-      .query(`SELECT * FROM sessions WHERE id = ?`)
+      .query(`${SESSION_SELECT} WHERE id = ?`)
       .get(id) as Record<string, unknown> | null;
     return row ? this.mapSession(row) : null;
   }
@@ -607,7 +625,7 @@ export class NestStore {
   getSessionByToken(token: string): SessionRecord | null {
     const h = hashToken(token);
     const row = this.db
-      .query(`SELECT * FROM sessions WHERE auth_token_hash = ?`)
+      .query(`${SESSION_SELECT} WHERE auth_token_hash = ?`)
       .get(h) as Record<string, unknown> | null;
     return row ? this.mapSession(row) : null;
   }
@@ -713,7 +731,7 @@ export class NestStore {
 
   getSessionByNativeId(harness: string, nativeId: string): SessionRecord | null {
     const row = this.db
-      .query(`SELECT * FROM sessions WHERE harness = ? AND native_id = ?`)
+      .query(`${SESSION_SELECT} WHERE harness = ? AND native_id = ?`)
       .get(harness, nativeId) as Record<string, unknown> | null;
     return row ? this.mapSession(row) : null;
   }
@@ -722,9 +740,9 @@ export class NestStore {
     const row = (
       host
         ? this.db
-            .query(`SELECT * FROM sessions WHERE rex_block_id = ? AND host = ?`)
+            .query(`${SESSION_SELECT} WHERE rex_block_id = ? AND host = ?`)
             .get(rexBlockId, host.trim().toLowerCase())
-        : this.db.query(`SELECT * FROM sessions WHERE rex_block_id = ?`).get(rexBlockId)
+        : this.db.query(`${SESSION_SELECT} WHERE rex_block_id = ?`).get(rexBlockId)
     ) as Record<string, unknown> | null;
     return row ? this.mapSession(row) : null;
   }
@@ -745,7 +763,7 @@ export class NestStore {
     }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = this.db
-      .query(`SELECT * FROM sessions ${where} ORDER BY updated_at DESC, id ASC`)
+      .query(`${SESSION_SELECT} ${where} ORDER BY updated_at DESC, id ASC`)
       .all(...params) as Record<string, unknown>[];
     return rows.map((r) => this.mapSession(r));
   }
@@ -765,7 +783,7 @@ export class NestStore {
     if (!target) return [];
     const rows = this.db
       .query(
-        `SELECT * FROM sessions WHERE id != ? AND harness = ? AND host = ? AND state != 'retired'`,
+        `${SESSION_SELECT} WHERE id != ? AND harness = ? AND host = ? AND state != 'retired'`,
       )
       .all(sessionId, harness, host.trim().toLowerCase()) as Record<string, unknown>[];
     return rows
@@ -883,38 +901,6 @@ export class NestStore {
     return this.getSession(id)!;
   }
 
-  checkCanSpawn(groupId: string, parentDepth: number): { allowed: boolean; reason?: string } {
-    const g = this.ensureGroup(groupId);
-    if (g.stopped) return { allowed: false, reason: `Group "${groupId}" is stopped` };
-    const nextDepth = parentDepth + 1;
-    if (nextDepth > g.max_spawn_depth) {
-      return {
-        allowed: false,
-        reason: `Spawn depth ${nextDepth} exceeds group "${groupId}" max_spawn_depth (${g.max_spawn_depth})`,
-      };
-    }
-    return this.checkCapacity(groupId);
-  }
-
-  /** A live worker already owns its slot. Only a released slot needs readmission. */
-  checkCapacity(groupId: string, resuming?: SessionRecord): { allowed: boolean; reason?: string } {
-    if (resuming && (resuming.state !== "stopped" || resuming.transport === "none")) return { allowed: true };
-    const g = this.ensureGroup(groupId);
-    const countRow = this.db.query(
-      `SELECT COUNT(*) AS c FROM sessions
-       WHERE group_id = ? AND id != ? AND transport = 'rex' AND mode != 'passive'
-         AND state != 'retired'
-         AND (state != 'stopped' OR COALESCE(stop_outcome, 'stopped') != 'stopped')`,
-    ).get(groupId, resuming?.id ?? "") as { c: number };
-    if (countRow.c >= g.max_sessions) {
-      return {
-        allowed: false,
-        reason: `Active sessions (${countRow.c}) reached group "${groupId}" max_sessions (${g.max_sessions})`,
-      };
-    }
-    return { allowed: true };
-  }
-
   private mapSession(r: Record<string, unknown>): SessionRecord {
     const host = String(r.host || "local");
     const hostOnline = this.getHostState(host).online;
@@ -941,8 +927,7 @@ export class NestStore {
       stop_outcome: r.stop_outcome ? (String(r.stop_outcome) as StopOutcomeKind) : null,
       trust_tier: r.trust_tier as TrustTier,
       created_by: String(r.created_by ?? "human"),
-      spawn_depth: Number(r.spawn_depth ?? 0),
-      last_read_seq: Number(r.last_read_seq ?? 0),
+      last_read_seq: Number(r.group_read_seq ?? r.last_read_seq ?? 0),
       last_activity_at: String(r.last_activity_at || r.updated_at),
       created_at: String(r.created_at),
       updated_at: String(r.updated_at),
@@ -955,6 +940,7 @@ export class NestStore {
     author: string;
     author_trust_tier: TrustTier;
     body: string;
+    group_id?: string;
     topic_id?: number;
     title?: string;
     reply_to?: number | null;
@@ -981,25 +967,34 @@ export class NestStore {
     let postId = 0;
 
     const tx = this.db.transaction(() => {
-      if (topicId !== undefined) {
-        const t = this.db.query(`SELECT id FROM topics WHERE id = ?`).get(topicId);
-        if (!t) throw new HttpError(404, `Topic #${topicId} not found`);
-        this.db.query(`UPDATE topics SET updated_at = ? WHERE id = ?`).run(now, topicId);
-      } else {
-        const title = (input.title?.trim() || body.split("\n")[0].slice(0, 80)).trim();
-        const res = this.db
-          .query(`INSERT INTO topics (title, author, created_at, updated_at) VALUES (?, ?, ?, ?)`)
-          .run(title, input.author, now, now);
-        topicId = Number(res.lastInsertRowid);
+      const authorSession = this.getSession(input.author);
+      if (input.reply_to != null) {
+        const reply = this.getPost(input.reply_to);
+        if (!reply || (topicId !== undefined && reply.topic_id !== topicId)) {
+          throw new HttpError(400, `Invalid reply_to post #${input.reply_to} for this topic`);
+        }
+        topicId = reply.topic_id;
       }
 
-      if (input.reply_to) {
-        const rp = this.db
-          .query(`SELECT id, topic_id FROM posts WHERE id = ?`)
-          .get(input.reply_to) as { id: number; topic_id: number } | null;
-        if (!rp || rp.topic_id !== topicId) {
-          throw new HttpError(400, `reply_to post #${input.reply_to} not found in topic #${topicId}`);
+      const requestedGroup = input.group_id?.trim();
+      if (requestedGroup === "") throw new HttpError(400, "Empty board group");
+      let topicGroup: string;
+      if (topicId !== undefined) {
+        const t = this.db.query(`SELECT group_id FROM topics WHERE id = ?`).get(topicId) as { group_id: string } | null;
+        if (!t) throw new HttpError(404, `Topic #${topicId} not found`);
+        topicGroup = t.group_id;
+        if (requestedGroup && requestedGroup !== topicGroup) {
+          throw new HttpError(400, `Topic #${topicId} belongs to group "${topicGroup}"`);
         }
+        this.db.query(`UPDATE topics SET updated_at = ? WHERE id = ?`).run(now, topicId);
+      } else {
+        topicGroup = requestedGroup ?? authorSession?.group_id ?? "default";
+        this.ensureGroup(topicGroup);
+        const title = (input.title?.trim() || body.split("\n")[0].slice(0, 80)).trim();
+        const res = this.db
+          .query(`INSERT INTO topics (group_id, title, author, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`)
+          .run(topicGroup, title, input.author, now, now);
+        topicId = Number(res.lastInsertRowid);
       }
 
       const resolvedMentions: string[] = [];
@@ -1032,10 +1027,7 @@ export class NestStore {
         );
       postId = Number(pres.lastInsertRowid);
 
-      const authorSession = this.getSession(input.author);
-      const authorGroup = authorSession?.group_id ?? null;
-
-      const postEv = this.insertEventTx("post.created", input.author, authorGroup, {
+      const postEv = this.insertEventTx("post.created", input.author, topicGroup, {
         post_id: postId,
         topic_id: topicId,
         author: input.author,
@@ -1045,8 +1037,8 @@ export class NestStore {
       if (authorSession) {
         this.db.query(`UPDATE sessions SET last_activity_at = ?, updated_at = ? WHERE id = ?`).run(now, now, authorSession.id);
       }
-      if (authorGroup && !this.inWakeTurn(input.author)) {
-        this.bumpGroupActivityTx(authorGroup, postEv.seq);
+      if (!this.inWakeTurn(input.author)) {
+        this.bumpGroupActivityTx(topicGroup, postEv.seq);
       }
 
       // Queue targeted mention deliveries
@@ -1066,7 +1058,7 @@ export class NestStore {
         this.bumpGroupActivityTx(target.group_id, mEv.seq);
 
         if (target.transport === "none") {
-          warnings.push(`@${handle} is passive (no automatic wakeup; can read via nest read)`);
+          warnings.push(`@${handle} is passive (no automatic wakeup; can read via nest read --topic ${topicId})`);
           continue;
         }
         const status: DeliveryStatus = shouldHoldDelivery(
@@ -1131,30 +1123,31 @@ export class NestStore {
     return r ? this.mapTopic(r) : null;
   }
 
-  listTopics(limit = 30): TopicRecord[] {
+  listTopics(limit = 30, groupId: string | null = "default"): TopicRecord[] {
     const rows = this.db
       .query(
         `SELECT t.*,
           (SELECT COUNT(*) FROM posts p WHERE p.topic_id = t.id) AS post_count,
           (SELECT substr(p.body, 1, 140) FROM posts p WHERE p.topic_id = t.id ORDER BY p.id DESC LIMIT 1) AS latest_excerpt
-         FROM topics t
+         FROM topics t ${groupId === null ? "" : "WHERE t.group_id = ?"}
          ORDER BY t.updated_at DESC, t.id DESC
          LIMIT ?`,
       )
-      .all(limit) as Record<string, unknown>[];
+      .all(...(groupId === null ? [limit] : [groupId, limit])) as Record<string, unknown>[];
     return rows.map((r) => this.mapTopic(r));
   }
 
   getPost(id: number): PostRecord | null {
     const r = this.db
       .query(
-        `SELECT p.*, t.title AS topic_title FROM posts p JOIN topics t ON t.id = p.topic_id WHERE p.id = ?`,
+        `SELECT p.*, t.group_id, t.title AS topic_title FROM posts p JOIN topics t ON t.id = p.topic_id WHERE p.id = ?`,
       )
       .get(id) as Record<string, unknown> | null;
     return r ? this.mapPost(r) : null;
   }
 
   readPosts(opts: {
+    group_id?: string | null;
     topic_id?: number;
     since_id?: number;
     unread_for?: string;
@@ -1164,25 +1157,40 @@ export class NestStore {
     const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
     const maxBytes = Math.min(Math.max(opts.max_bytes ?? 16384, 512), 256 * 1024);
 
-    let sinceId = opts.since_id ?? 0;
-    let readerSession: SessionRecord | null = null;
-    if (opts.unread_for) {
-      readerSession = this.getSession(opts.unread_for);
-      if (readerSession && opts.since_id === undefined) {
-        sinceId = readerSession.last_read_seq;
-      }
+    const reader = opts.unread_for
+      ? this.db.query("SELECT id, group_id, last_read_seq FROM sessions WHERE id = ?").get(opts.unread_for) as Pick<SessionRecord, "id" | "group_id" | "last_read_seq"> | null
+      : null;
+    if (opts.unread_for && !reader) throw new HttpError(404, "Unknown board reader");
+    const group = opts.group_id === undefined
+      ? (opts.topic_id === undefined ? reader?.group_id ?? "default" : null)
+      : opts.group_id;
+    let sinceId = Math.max(opts.since_id ?? 0, reader?.last_read_seq ?? 0);
+    if (reader && group !== null) {
+      const cursor = this.db.query("SELECT last_read_seq FROM board_cursors WHERE session_id = ? AND group_id = ?")
+        .get(reader.id, group) as { last_read_seq: number } | null;
+      sinceId = Math.max(sinceId, cursor?.last_read_seq ?? 0);
     }
-
     const clauses = ["p.id > ?"];
-    const params: number[] = [sinceId];
+    const params: (number | string)[] = [sinceId];
+    if (group !== null) {
+      clauses.push("t.group_id = ?");
+      params.push(group);
+    }
     if (opts.topic_id !== undefined) {
       clauses.push("p.topic_id = ?");
       params.push(opts.topic_id);
     }
+    if (reader && group === null) {
+      clauses.push(`NOT EXISTS (
+        SELECT 1 FROM board_cursors
+        WHERE session_id = ? AND group_id = t.group_id AND last_read_seq >= p.id
+      )`);
+      params.push(reader.id);
+    }
 
     const rows = this.db
       .query(
-        `SELECT p.*, t.title AS topic_title
+        `SELECT p.*, t.group_id, t.title AS topic_title
          FROM posts p JOIN topics t ON t.id = p.topic_id
          WHERE ${clauses.join(" AND ")}
          ORDER BY p.id ASC
@@ -1208,11 +1216,15 @@ export class NestStore {
     }
 
     const lastId = selected.length > 0 ? selected[selected.length - 1].id : sinceId;
-    if (readerSession && lastId > readerSession.last_read_seq && opts.topic_id === undefined) {
-      // Advance read cursor ONLY up to last actually-delivered post (never skip unread!)
-      this.db
-        .query(`UPDATE sessions SET last_read_seq = ?, updated_at = ? WHERE id = ?`)
-        .run(lastId, nowIso(), readerSession.id);
+    if (reader && opts.topic_id === undefined && selected.length) {
+      const cursors = new Map(selected.map((post) => [post.group_id, post.id]));
+      const advance = this.db.query(`
+        INSERT INTO board_cursors (session_id, group_id, last_read_seq) VALUES (?, ?, ?)
+        ON CONFLICT(session_id, group_id) DO UPDATE SET last_read_seq = MAX(last_read_seq, excluded.last_read_seq)
+      `);
+      this.db.transaction(() => {
+        for (const [groupId, postId] of cursors) advance.run(reader.id, groupId, postId);
+      })();
     }
 
     return {
@@ -1223,7 +1235,7 @@ export class NestStore {
     };
   }
 
-  searchPosts(query: string, limit = 30): PostRecord[] {
+  searchPosts(query: string, limit = 30, groupId: string | null = "default"): PostRecord[] {
     const clean = query.trim();
     if (!clean) return [];
     // Try FTS5 match first; fall back to LIKE substring if query contains FTS syntax chars
@@ -1231,34 +1243,36 @@ export class NestStore {
       const escaped = `"${clean.replace(/"/g, '""')}"`;
       const rows = this.db
         .query(
-          `SELECT p.*, t.title AS topic_title
+          `SELECT p.*, t.group_id, t.title AS topic_title
            FROM posts_fts f
            JOIN posts p ON p.id = f.rowid
            JOIN topics t ON t.id = p.topic_id
-           WHERE posts_fts MATCH ?
+           WHERE posts_fts MATCH ? AND (? IS NULL OR t.group_id = ?)
            ORDER BY p.id DESC
            LIMIT ?`,
         )
-        .all(escaped, limit) as Record<string, unknown>[];
+        .all(escaped, groupId, groupId, limit) as Record<string, unknown>[];
       if (rows.length > 0) return rows.map((r) => this.mapPost(r));
     } catch {
       // fall through to LIKE
     }
     const rows = this.db
       .query(
-        `SELECT p.*, t.title AS topic_title
+        `SELECT p.*, t.group_id, t.title AS topic_title
          FROM posts p JOIN topics t ON t.id = p.topic_id
-         WHERE lower(p.body) LIKE lower(?) OR lower(t.title) LIKE lower(?)
+         WHERE (lower(p.body) LIKE lower(?) OR lower(t.title) LIKE lower(?))
+           AND (? IS NULL OR t.group_id = ?)
          ORDER BY p.id DESC
          LIMIT ?`,
       )
-      .all(`%${clean}%`, `%${clean}%`, limit) as Record<string, unknown>[];
+      .all(`%${clean}%`, `%${clean}%`, groupId, groupId, limit) as Record<string, unknown>[];
     return rows.map((r) => this.mapPost(r));
   }
 
   private mapTopic(r: Record<string, unknown>): TopicRecord {
     return {
       id: Number(r.id),
+      group_id: String(r.group_id),
       title: String(r.title),
       author: String(r.author),
       created_at: String(r.created_at),
@@ -1275,6 +1289,7 @@ export class NestStore {
     } catch {}
     return {
       id: Number(r.id),
+      group_id: String(r.group_id),
       topic_id: Number(r.topic_id),
       topic_title: r.topic_title ? String(r.topic_title) : undefined,
       author: String(r.author),
@@ -1548,8 +1563,6 @@ export class NestStore {
    * or passive/retired sessions cannot make progress right now and must NOT prevent Monitor from waking!
    */
   private countActionablePendingDeliveriesTx(groupId: string): number {
-    // A stopped target cannot make progress while all slots are occupied.
-    const capacityFilter = this.checkCapacity(groupId).allowed ? "" : "AND s.state != 'stopped'";
     return (
       this.db
         .query(
@@ -1559,7 +1572,6 @@ export class NestStore {
            LEFT JOIN host_states hs ON hs.name = s.host
            WHERE d.status IN ('pending', 'delivering')
              AND e.type != 'group.all_idle'
-             ${capacityFilter}
              AND s.group_id = ?
              AND s.state != 'retired'
              AND s.transport != 'none'

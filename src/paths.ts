@@ -1,6 +1,6 @@
 import { mkdirSync, existsSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { randomBytes } from "node:crypto";
 
 export interface NestPaths {
@@ -79,16 +79,19 @@ export function saveSessionToken(paths: NestPaths, sessionId: string, token: str
 export function loadLocalToken(sessionId?: string): string | null {
   if (process.env.NEST_TOKEN) return process.env.NEST_TOKEN.trim();
   if (process.env.NEST_SESSION_TOKEN) return process.env.NEST_SESSION_TOKEN.trim();
-  if (process.env.NEST_TOKEN_FILE && existsSync(process.env.NEST_TOKEN_FILE)) {
+  if (process.env.NEST_TOKEN_FILE) {
+    if (!existsSync(process.env.NEST_TOKEN_FILE)) return null;
     return readFileSync(process.env.NEST_TOKEN_FILE, "utf8").trim();
   }
   // A remote Rex client with an injected token needs no local state directory.
   const paths = getNestPaths();
   if (sessionId) {
+    if (basename(sessionId) !== sessionId) throw new Error("Invalid session ID");
     const fp = join(paths.tokensDir, `${sessionId}.token`);
     if (existsSync(fp)) return readFileSync(fp, "utf8").trim();
     const tmpTok = `/tmp/.nest-session-${sessionId}.token`;
     if (existsSync(tmpTok)) return readFileSync(tmpTok, "utf8").trim();
+    return null;
   }
   if (existsSync(paths.adminTokenPath)) {
     return readFileSync(paths.adminTokenPath, "utf8").trim();

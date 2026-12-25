@@ -105,6 +105,19 @@ export function createNestServer(cfg: ServerConfig) {
     };
   }
 
+  function boardGroup(principal: AuthPrincipal, query: URLSearchParams, topicId?: string | null) {
+    const group = query.get("group")?.trim();
+    const all = query.get("all") === "1";
+    const sessionId = query.get("session_id") || principal.sessionId || query.get("unread_for");
+    if (sessionId && !canActAs(principal, sessionId)) {
+      throw new HttpError(403, "Cannot assume another board identity");
+    }
+    if (group === "" || (all && group)) throw new HttpError(400, "Choose a group or all groups");
+    if (group) return group;
+    if (all || topicId) return null;
+    return sessionId ? cfg.store.getSession(sessionId)?.group_id ?? "default" : "default";
+  }
+
   function requireAdmin(p: AuthPrincipal): void {
     if (p.kind !== "admin") {
       throw new HttpError(403, "Admin token required for this operation");
@@ -114,7 +127,7 @@ export function createNestServer(cfg: ServerConfig) {
   function renderHtml(tokenParam: string): Response {
     const sessions = cfg.store.listSessions({ include_retired: false });
     const groups = cfg.store.listGroups();
-    const topics = cfg.store.listTopics(20);
+    const topics = cfg.store.listTopics(20, null);
     const held = cfg.store.listDeliveries({ status: "held", limit: 30 });
     const locks = cfg.store.listLocks();
     const tokQ = tokenParam ? `?token=${encodeURIComponent(tokenParam)}` : "";
@@ -150,12 +163,12 @@ ${sessions
   .join("")}
 </table>
 
-<h2>Groups & Safety Limits</h2>
-<table><tr><th>Group</th><th>Sessions / Depth</th><th>Monitor</th><th>Stopped</th><th>Action</th></tr>
+<h2>Groups</h2>
+<table><tr><th>Group</th><th>Monitor</th><th>Stopped</th><th>Action</th></tr>
 ${groups
   .map(
     (g) =>
-      `<tr><td><b>${escHtml(g.id)}</b></td><td>max ${g.max_sessions} / d${g.max_spawn_depth}</td><td>${g.monitor_enabled ? "on" : "off"}</td><td>${g.stopped ? "YES" : "no"}</td><td><form method="POST" action="/ui/group-toggle${tokQ}" style="border:0;padding:0;margin:0"><input type="hidden" name="group_id" value="${escHtml(g.id)}"><input type="hidden" name="action" value="${g.stopped ? "resume" : "stop"}"><button type="submit">${g.stopped ? "Resume" : "Stop"}</button></form></td></tr>`,
+      `<tr><td><b>${escHtml(g.id)}</b></td><td>${g.monitor_enabled ? "on" : "off"}</td><td>${g.stopped ? "YES" : "no"}</td><td><form method="POST" action="/ui/group-toggle${tokQ}" style="border:0;padding:0;margin:0"><input type="hidden" name="group_id" value="${escHtml(g.id)}"><input type="hidden" name="action" value="${g.stopped ? "resume" : "stop"}"><button type="submit">${g.stopped ? "Resume" : "Stop"}</button></form></td></tr>`,
   )
   .join("")}
 </table>
@@ -173,17 +186,17 @@ ${
 
 <h2>Post to Board (as human)</h2>
 <form method="POST" action="/ui/post${tokQ}">
-  <div class="row"><input name="topic_id" placeholder="Topic ID (leave blank for new topic)" style="max-width:240px"><input name="title" placeholder="Title (for new topic)"></div>
+  <div class="row"><input name="topic_id" placeholder="Topic ID (leave blank for new topic)" style="max-width:240px"><input name="title" placeholder="Title (for new topic)"><input name="group_id" placeholder="Group (new topic defaults to default)"></div>
   <textarea name="body" rows="3" placeholder="Message body (use @session to wake)"></textarea>
   <button type="submit">Post</button>
 </form>
 
 <h2>Topics (${topics.length})</h2>
-<table><tr><th>#</th><th>Title</th><th>Author</th><th>Posts</th><th>Latest</th></tr>
+<table><tr><th>#</th><th>Group</th><th>Title</th><th>Author</th><th>Posts</th><th>Latest</th></tr>
 ${topics
   .map(
     (t) =>
-      `<tr><td>#${t.id}</td><td><b>${escHtml(t.title)}</b></td><td>${escHtml(t.author)}</td><td>${t.post_count ?? 0}</td><td>${escHtml(t.latest_excerpt || "")}</td></tr>`,
+      `<tr><td>#${t.id}</td><td>${escHtml(t.group_id)}</td><td><b>${escHtml(t.title)}</b></td><td>${escHtml(t.author)}</td><td>${t.post_count ?? 0}</td><td>${escHtml(t.latest_excerpt || "")}</td></tr>`,
   )
   .join("")}
 </table>
@@ -275,10 +288,9 @@ ${locks
         }
 
         if (method === "GET" && path === "/api/hosts") {
-          const verbose = url.searchParams.get("verbose") === "1";
           return jsonResp({
             config_path: cfg.paths.hostsPath,
-            hosts: await cfg.dispatcher.rex.checkHostsAsync({ verbose }),
+            hosts: cfg.dispatcher.rex.checkHosts(),
           });
         }
 
@@ -310,6 +322,7 @@ ${locks
             author: "human",
             author_trust_tier: "human",
             body,
+            group_id: String(form.get("group_id") || "").trim() || undefined,
             topic_id: topicRaw ? Number(topicRaw) : undefined,
             title: title || undefined,
           });
@@ -357,8 +370,15 @@ ${locks
           const body = await readJsonBody(req);
           const id = String(body.id || "");
           if (!id) throw new HttpError(400, "id is required");
-          if (principal.kind === "session" && principal.sessionId !== id) {
-            throw new HttpError(403, "Session token cannot register/overwrite another session id");
+          if (principal.kind === "session") {
+            if (principal.sessionId !== id) throw new HttpError(403, "Cannot register another session");
+            const current = cfg.store.getSession(id);
+            if (body.group_id && body.group_id !== current?.group_id) {
+              throw new HttpError(403, "Only an administrator may move a session between groups");
+            }
+            if (current?.mode === "managed" || body.mode === "managed") {
+              throw new HttpError(403, "Use session update for managed sessions");
+            }
           }
           const harnessName = String(body.harness || "external");
           const inferredProvider =
@@ -435,6 +455,11 @@ ${locks
               throw new HttpError(403, `Cannot update session "${id}" as "${principal.sessionId}"`);
             }
             const body = await readJsonBody(req);
+            if (principal.kind === "session" && cfg.store.getSession(id)?.mode === "managed") {
+              if (body.rex_session_id !== undefined || body.rex_block_id !== undefined || body.state === "retired") {
+                throw new HttpError(403, "Only an administrator may reassign or retire a managed session");
+              }
+            }
             const updated = cfg.store.updateSession(
               id,
               {
@@ -492,7 +517,7 @@ ${locks
         // ---- Board (Topics & Posts) ----
         if (method === "GET" && path === "/api/topics") {
           const limit = Number(url.searchParams.get("limit") || "30");
-          return jsonResp({ topics: cfg.store.listTopics(limit) });
+          return jsonResp({ topics: cfg.store.listTopics(limit, boardGroup(principal, url.searchParams)) });
         }
 
         if (method === "GET" && path === "/api/posts") {
@@ -505,6 +530,7 @@ ${locks
             throw new HttpError(403, `Cannot advance unread cursor for "${unreadFor}"`);
           }
           const res = cfg.store.readPosts({
+            group_id: boardGroup(principal, url.searchParams, topicId),
             topic_id: topicId ? Number(topicId) : undefined,
             since_id: sinceId ? Number(sinceId) : undefined,
             unread_for: unreadFor,
@@ -517,11 +543,14 @@ ${locks
         if (method === "GET" && path === "/api/posts/search") {
           const q = url.searchParams.get("q") || "";
           const limit = Number(url.searchParams.get("limit") || "30");
-          return jsonResp({ posts: cfg.store.searchPosts(q, limit) });
+          return jsonResp({ posts: cfg.store.searchPosts(q, limit, boardGroup(principal, url.searchParams)) });
         }
 
         if (method === "POST" && path === "/api/posts") {
           const body = await readJsonBody(req);
+          if (body.all !== undefined || (body.group_id !== undefined && typeof body.group_id !== "string")) {
+            throw new HttpError(400, "Post to one group at a time");
+          }
           const requestedAuthor = body.author ? String(body.author) : principal.sessionId || "human";
           if (principal.kind === "session" && requestedAuthor !== principal.sessionId) {
             throw new HttpError(403, `Session "${principal.sessionId}" cannot post as "${requestedAuthor}"`);
@@ -534,11 +563,12 @@ ${locks
 
           const res = cfg.store.createPost({
             author: requestedAuthor,
+            group_id: body.group_id,
             author_trust_tier: authorTier,
             body: String(body.body || ""),
             topic_id: body.topic_id !== undefined ? Number(body.topic_id) : undefined,
             title: body.title ? String(body.title) : undefined,
-            reply_to: body.reply_to !== undefined ? Number(body.reply_to) : null,
+            reply_to: body.reply_to != null ? Number(body.reply_to) : null,
           });
           return jsonResp(res, 201);
         }
@@ -672,7 +702,6 @@ ${locks
           return jsonResp({ released });
         }
 
-        // ---- Groups, Budget & Monitor ----
         if (method === "GET" && path === "/api/groups") {
           return jsonResp({ groups: cfg.store.listGroups() });
         }
@@ -688,11 +717,10 @@ ${locks
           if (method === "PATCH") {
             requireAdmin(principal);
             const body = await readJsonBody(req);
-            const g = cfg.store.updateGroup(gid, {
-              max_sessions: body.max_sessions !== undefined ? Number(body.max_sessions) : undefined,
-              max_spawn_depth: body.max_spawn_depth !== undefined ? Number(body.max_spawn_depth) : undefined,
-              monitor_enabled: body.monitor_enabled !== undefined ? Boolean(body.monitor_enabled) : undefined,
-            });
+            if (typeof body.monitor_enabled !== "boolean" || Object.keys(body).length !== 1) {
+              throw new HttpError(400, "Expected only monitor_enabled (boolean)");
+            }
+            const g = cfg.store.updateGroup(gid, { monitor_enabled: body.monitor_enabled });
             cfg.dispatcher.scheduleDrain();
             return jsonResp({ group: g });
           }

@@ -12,5 +12,9 @@
     "cli": "bun src/cli.ts",
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit"
+  },
+  "devDependencies": {
+    "bun-types": "^1.5.0",
+    "typescript": "5"
   }
 }

@@ -86,7 +86,7 @@ function createMultiHostMockRex() {
         const ddIdx = args.indexOf("--");
         const launchCmd = ddIdx >= 0 ? args.slice(ddIdx + 1) : [];
         const cwdIdx = args.indexOf("--cwd");
-        const cwd = cwdIdx >= 0 ? args[cwdIdx + 1] : "/Users/remote";
+        const cwd = cwdIdx >= 0 ? args[cwdIdx + 1] : "/fixture/remote";
         const sid = `session:${hostKey === "local" ? "loc" : "mb"}-${++seq}`;
         const bid = `block:${hostKey === "local" ? "loc" : "mb"}-${++seq}`;
         sessions.set(sid, { hostKey, id: sid, label, blockIds: [bid] });
@@ -192,12 +192,12 @@ describe("Multi-Host Rex (Phase 2): Discovery, Remote Spawn, Sleep/Offline Separ
 
     const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:7431", "/local/bin/nest", {
       rexRunner: mock.runner,
-      publicNestUrl: "https://yumac-mini.tail940ec4.ts.net:8445",
+      publicNestUrl: "https://nest.example.ts.net:8445",
       extraHosts: {
         macbook: {
           endpoint: "https://mb.tail.ts.net",
-          nest_bin: "/Users/yu/dev/nest/bin/nest",
-          default_cwd: "/Users/yu/work",
+          nest_bin: "/fixture/dev/nest/bin/nest",
+          default_cwd: "/fixture/work",
         },
       },
     });
@@ -206,10 +206,10 @@ describe("Multi-Host Rex (Phase 2): Discovery, Remote Spawn, Sleep/Offline Separ
     await dispatcher.start();
 
     // 1. Check hosts report lists both local and macbook as online
-    const hosts = dispatcher.rex.checkHosts({ verbose: true });
+    const hosts = dispatcher.rex.checkHosts();
     expect(hosts.map((h) => h.name)).toContain("local");
     expect(hosts.map((h) => h.name)).toContain("macbook");
-    expect(hosts.find((h) => h.name === "local")!.resources?.cpu_cores).toBeGreaterThan(0);
+    expect(hosts.find((h) => h.name === "local")).not.toHaveProperty("resources");
 
     // 2. Spawn Monitor on local + Worker on macbook
     const spMon = await dispatcher.spawnSession(
@@ -228,7 +228,7 @@ describe("Multi-Host Rex (Phase 2): Discovery, Remote Spawn, Sleep/Offline Separ
     expect(spMb.session.state).toBe("working");
     const mbBlk = mock.blocks.get(spMb.session.rex_block_id!)!;
     // Remote launch injects reachable Tailnet URL & session token directly (NOT local NEST_HOME!)
-    expect(mbBlk.cmd.some((a) => a === "NEST_URL=https://yumac-mini.tail940ec4.ts.net:8445")).toBe(true);
+    expect(mbBlk.cmd.some((a) => a === "NEST_URL=https://nest.example.ts.net:8445")).toBe(true);
     expect(mbBlk.cmd.some((a) => a.startsWith("NEST_TOKEN="))).toBe(true);
     expect(mbBlk.cmd.some((a) => a.startsWith("NEST_HOME="))).toBe(false);
 
@@ -310,7 +310,7 @@ describe("Multi-Host Rex (Phase 2): Discovery, Remote Spawn, Sleep/Offline Separ
       transport: "rex",
       rex_session_id: "session:mb-old",
       rex_block_id: "block:mb-old",
-      cwd: "/Users/yu/research",
+      cwd: "/fixture/research",
       state: "stopped",
     });
 

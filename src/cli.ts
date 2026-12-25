@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { getDefaultNestUrl, getNestPaths, loadLocalToken } from "./paths.ts";
@@ -47,7 +47,7 @@ Sessions, Hosts, Harnesses & Provider Usage:
   resume <id> [prompt]
   retire <id>
   sync [--host <name>] [--group <g>]
-  hosts [--verbose]
+  hosts
   environments
   harnesses
   usage [--provider <name>]
@@ -55,10 +55,10 @@ Sessions, Hosts, Harnesses & Provider Usage:
   claim <code> [--out <token_file>] [--env-secret <secret>]
 
 Board (Pull):
-  post [body] [--topic <id> | --title <title>] [--reply-to <post_id>]
-  topics [--limit N]
-  read [--topic <id>] [--unread] [--since <id>] [--limit N] [--max-bytes N]
-  search "<query>" [--limit N]
+  post [body] [--topic <id> | --title <title>] [--group <id>] [--reply-to <post_id>]
+  topics [--group <id> | --all] [--limit N]
+  read [--group <id> | --all] [--topic <id>] [--unread] [--since <id>] [--limit N] [--max-bytes N]
+  search "<query>" [--group <id> | --all] [--limit N]
 
 Events & Deliveries (Push):
   subscribe --topic <id> | --event <type> --filter <key>
@@ -76,8 +76,7 @@ Locks:
 Groups, Safety & Monitor:
   group ls
   group show <group_id>
-  group set <group_id> [--max-sessions N] [--max-depth N]
-            [--monitor-on|--monitor-off]
+  group set <group_id> [--monitor-on|--monitor-off]
   group stop <group_id> [--reason "..."] [--detach]
   group resume <group_id>
   stop-all`;
@@ -115,7 +114,6 @@ function parseOpts(args: string[]): { pos: string[]; opts: Record<string, string
   const boolFlags = new Set([
     "all",
     "unread",
-    "verbose",
     "follow",
     "force",
     "no-rex",
@@ -141,6 +139,17 @@ function parseOpts(args: string[]): { pos: string[]; opts: Record<string, string
     }
   }
   return { pos, opts };
+}
+
+function boardQuery(opts: Record<string, string | boolean>, session?: string): URLSearchParams {
+  const qs = new URLSearchParams();
+  if (session) qs.set("session_id", session);
+  if (opts.group === true) throw new Error("--group requires an ID");
+  if (opts.group && opts.all) throw new Error("Choose --group or --all");
+  if (opts.group) qs.set("group", String(opts.group));
+  if (opts.all) qs.set("all", "1");
+  if (opts.limit) qs.set("limit", String(opts.limit));
+  return qs;
 }
 
 async function api(
@@ -195,6 +204,82 @@ function detectRexLocation(): { rexSessionId?: string; rexBlockId?: string } {
   return { rexBlockId: block };
 }
 
+function readServicePid(path: string, name: string): number | null {
+  let value: string;
+  try {
+    value = readFileSync(path, "utf8").trim();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  const pid = Number(value);
+  if (String(pid) !== value || !Number.isSafeInteger(pid) || pid <= 1) {
+    throw new Error(`Invalid ${name} PID in ${path}`);
+  }
+  return pid;
+}
+
+async function serviceControl(pidPath: string, pid: number, method: "GET" | "POST") {
+  if (typeof Bun === "undefined") throw new Error("Local service control requires Bun");
+  const response = await fetch("http://localhost/", {
+    unix: `${pidPath}.sock`,
+    method,
+    headers: { "X-Nest-Pid": String(pid) },
+    signal: AbortSignal.timeout(2000),
+    redirect: "error",
+  });
+  if (!response.ok) throw new Error(`Service control failed: ${response.status} ${await response.text()}`);
+  const info = await response.json() as { pid: number; url: string };
+  if (info.pid !== pid) throw new Error("Service owner mismatch");
+  return info;
+}
+
+async function manageService(
+  flags: GlobalFlags, sub: "start" | "stop", name: "nestd" | "nest-mcp",
+  pidPath: string, logPath: string, argv: string[],
+): Promise<void> {
+  if (sub === "stop") {
+    const pid = readServicePid(pidPath, name);
+    if (pid === null) {
+      console.log(`${name} is not running (no pid file)`);
+      return;
+    }
+    await serviceControl(pidPath, pid, "POST");
+    for (let i = 0; i < 100; i++) {
+      if (readServicePid(pidPath, name) !== pid) {
+        console.log(`${name} stopped (pid ${pid})`);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error(`Timed out waiting for ${name} (pid ${pid}) to stop`);
+  }
+
+  const logFd = openSync(logPath, "a");
+  const child = spawn("bun", argv, { detached: true, stdio: ["ignore", logFd, logFd] });
+  child.unref();
+  for (let i = 0; i < 40; i++) {
+    if (!child.pid || child.exitCode !== null || child.signalCode) break;
+    try {
+      const { url } = await serviceControl(pidPath, child.pid, "GET");
+      const mcp = name === "nest-mcp";
+      const r = await fetch(url + (mcp ? "/healthz" : "/api/health"), { signal: AbortSignal.timeout(1000) });
+      if (r.ok) {
+        const info = await r.json();
+        const endpoint = mcp ? { mcp_url: `${url}/mcp` } : { url };
+        if (flags.json) console.log(JSON.stringify({ ...info, pid: child.pid, ...endpoint }));
+        else {
+          const details = mcp ? `nest_reachable=${info.nest_reachable}` : `rex=${info.rex}, harnesses=${(info.harnesses || []).join(",")}`;
+          console.log(`${name} started (pid ${child.pid}, ${mcp ? url + "/mcp" : url}, ${details})\nlog: ${logPath}`);
+        }
+        return;
+      }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error(`${name} did not become healthy; check ${logPath}`);
+}
+
 async function handleDaemon(flags: GlobalFlags, args: string[]): Promise<void> {
   const sub = args[0] || "status";
   const paths = getNestPaths();
@@ -202,52 +287,12 @@ async function handleDaemon(flags: GlobalFlags, args: string[]): Promise<void> {
 
   if (sub === "run") {
     const child = spawn("bun", [daemonScript, ...args.slice(1)], { stdio: "inherit" });
-    await new Promise<void>((r) => child.on("exit", () => r()));
+    process.exitCode = await new Promise<number>((r) => child.on("exit", code => r(code ?? 1)));
     return;
   }
 
-  if (sub === "start") {
-    const logFd = openSync(paths.logPath, "a");
-    const child = spawn("bun", [daemonScript, ...args.slice(1)], {
-      detached: true,
-      stdio: ["ignore", logFd, logFd],
-    });
-    child.unref();
-
-    // Parse port/host for readiness wait
-    const { opts } = parseOpts(args.slice(1));
-    const host = opts.host && opts.host !== "0.0.0.0" ? String(opts.host) : "127.0.0.1";
-    const port = opts.port ? String(opts.port) : process.env.NEST_PORT || "7431";
-    const healthUrl = `http://${host}:${port}/api/health`;
-    for (let i = 0; i < 40; i++) {
-      try {
-        const r = await fetch(healthUrl);
-        if (r.ok) {
-          const info = await r.json();
-          if (flags.json) console.log(JSON.stringify({ pid: child.pid, url: `http://${host}:${port}`, ...info }));
-          else console.log(`nestd started (pid ${child.pid}, http://${host}:${port}, rex=${info.rex}, harnesses=${(info.harnesses || []).join(",")})\nlog: ${paths.logPath}`);
-          return;
-        }
-      } catch {}
-      await new Promise((r) => setTimeout(r, 150));
-    }
-    throw new Error(`nestd did not become healthy at ${healthUrl}; check ${paths.logPath}`);
-  }
-
-  if (sub === "stop") {
-    if (!existsSync(paths.pidPath)) {
-      console.log("nestd is not running (no pid file)");
-      return;
-    }
-    const pid = Number(readFileSync(paths.pidPath, "utf8").trim());
-    try {
-      process.kill(pid, "SIGTERM");
-      console.log(`nestd stopped (pid ${pid})`);
-    } catch {
-      console.log(`nestd pid ${pid} not found; cleaning stale pid file`);
-    }
-    try { unlinkSync(paths.pidPath); } catch {}
-    return;
+  if (sub === "start" || sub === "stop") {
+    return manageService(flags, sub, "nestd", paths.pidPath, paths.logPath, [daemonScript, ...args.slice(1)]);
   }
 
   if (sub === "status") {
@@ -281,52 +326,8 @@ async function handleMcp(flags: GlobalFlags, args: string[]): Promise<void> {
     return;
   }
 
-  if (sub === "start") {
-    const logFd = openSync(paths.mcpLogPath, "a");
-    const child = spawn("bun", [mcpScript, "serve", ...urlArgs, ...extraArgs], {
-      detached: true,
-      stdio: ["ignore", logFd, logFd],
-    });
-    child.unref();
-
-    const { opts } = parseOpts(extraArgs);
-    const host = opts.host && opts.host !== "0.0.0.0" ? String(opts.host) : process.env.NEST_MCP_HOST || "127.0.0.1";
-    const port = opts.port ? String(opts.port) : process.env.NEST_MCP_PORT || "7432";
-    const healthUrl = `http://${host}:${port}/healthz`;
-    for (let i = 0; i < 40; i++) {
-      try {
-        const r = await fetch(healthUrl);
-        if (r.ok) {
-          const info = (await r.json()) as Record<string, unknown>;
-          if (flags.json) {
-            console.log(JSON.stringify({ pid: child.pid, mcp_url: `http://${host}:${port}/mcp`, ...info }));
-          } else {
-            console.log(
-              `nest-mcp started (pid ${child.pid}, http://${host}:${port}/mcp, nest_reachable=${info.nest_reachable})\nlog: ${paths.mcpLogPath}`,
-            );
-          }
-          return;
-        }
-      } catch {}
-      await new Promise((r) => setTimeout(r, 150));
-    }
-    throw new Error(`nest-mcp did not become healthy at ${healthUrl}; check ${paths.mcpLogPath}`);
-  }
-
-  if (sub === "stop") {
-    if (!existsSync(paths.mcpPidPath)) {
-      console.log("nest-mcp is not running (no pid file)");
-      return;
-    }
-    const pid = Number(readFileSync(paths.mcpPidPath, "utf8").trim());
-    try {
-      process.kill(pid, "SIGTERM");
-      console.log(`nest-mcp stopped (pid ${pid})`);
-    } catch {
-      console.log(`nest-mcp pid ${pid} not found; cleaning stale pid file`);
-    }
-    try { unlinkSync(paths.mcpPidPath); } catch {}
-    return;
+  if (sub === "start" || sub === "stop") {
+    return manageService(flags, sub, "nest-mcp", paths.mcpPidPath, paths.mcpLogPath, [mcpScript, "serve", ...urlArgs, ...extraArgs]);
   }
 
   if (sub === "status") {
@@ -359,6 +360,10 @@ async function main() {
   }
   const args = rest.slice(1);
 
+  if ((cmd === "daemon" || cmd === "mcp") && args[0] && args[0] !== "status" &&
+      (flags.as || process.argv.includes("--token") || process.env.NEST_SESSION_TOKEN || process.env.NEST_TOKEN_FILE || process.env.NEST_TOKEN)) {
+    throw new Error("Local service control requires an administrator shell");
+  }
   if (cmd === "daemon") {
     await handleDaemon(flags, args);
     return;
@@ -397,21 +402,15 @@ async function main() {
   }
 
   if (cmd === "hosts") {
-    const { opts } = parseOpts(args);
-    const qs = opts.verbose ? "?verbose=1" : "";
-    const d = await api(flags, "GET", `/api/hosts${qs}`);
+    const d = await api(flags, "GET", "/api/hosts");
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
     console.log(`Config path: ${d.config_path}`);
     for (const h of (d.hosts as Record<string, unknown>[]) || []) {
       const c = (h.session_counts ?? {}) as Record<string, number>;
       const harnesses = Array.isArray(h.harnesses) ? (h.harnesses as string[]).join(",") : "";
       const errPart = h.error ? ` (${h.error})` : "";
-      const res = h.resources as Record<string, unknown> | null | undefined;
-      const resPart = res
-        ? `  load=${res.cpu_load_1m}/${res.cpu_cores}c mem_free=${res.mem_free_gb}/${res.mem_total_gb}GB${res.power ? ` power=${res.power}` : ""}`
-        : "";
       console.log(
-        `${String(h.name).padEnd(12)} [${String(h.status).padEnd(7)}] working=${c.working ?? 0} idle=${c.idle ?? 0} blocked=${c.blocked ?? 0} harnesses=${harnesses}${resPart}${errPart}`,
+        `${String(h.name).padEnd(12)} [${String(h.status).padEnd(7)}] working=${c.working ?? 0} idle=${c.idle ?? 0} blocked=${c.blocked ?? 0} harnesses=${harnesses}${errPart}`,
       );
     }
     return;
@@ -661,11 +660,13 @@ async function main() {
 
   if (cmd === "post") {
     const { pos, opts } = parseOpts(args);
+    if (opts.all || opts.group === true) throw new Error("Post to one group with --group <id>");
     let body = pos.join(" ").trim();
     if (!body) body = (await readStdinIfPiped()).trim();
     if (!body) throw new Error("Post body is required");
     const d = await api(flags, "POST", "/api/posts", {
       author: flags.as,
+      group_id: opts.group,
       body,
       topic_id: opts.topic ? Number(opts.topic) : undefined,
       title: opts.title ? String(opts.title) : undefined,
@@ -687,30 +688,29 @@ async function main() {
 
   if (cmd === "topics") {
     const { opts } = parseOpts(args);
-    const d = await api(flags, "GET", `/api/topics?limit=${opts.limit || 30}`);
+    const d = await api(flags, "GET", `/api/topics?${boardQuery(opts, flags.as)}`);
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
     const topics = (d.topics as Record<string, unknown>[]) || [];
     if (topics.length === 0) return console.log("No topics yet.");
     for (const t of topics) {
-      console.log(`#${t.id} (${t.post_count} posts) ${t.title} — by ${t.author}`);
+      console.log(`#${t.id} [group=${t.group_id}] (${t.post_count} posts) ${t.title} — by ${t.author}`);
     }
     return;
   }
 
   if (cmd === "read") {
     const { opts } = parseOpts(args);
-    const qs = new URLSearchParams();
+    const qs = boardQuery(opts, flags.as);
     if (opts.topic) qs.set("topic_id", String(opts.topic));
     if (opts.since) qs.set("since_id", String(opts.since));
     if (opts.unread && flags.as) qs.set("unread_for", flags.as);
-    if (opts.limit) qs.set("limit", String(opts.limit));
     if (opts["max-bytes"]) qs.set("max_bytes", String(opts["max-bytes"]));
     const d = await api(flags, "GET", `/api/posts?${qs.toString()}`);
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
     const posts = (d.posts as Record<string, unknown>[]) || [];
     if (posts.length === 0) return console.log("(no matching posts)");
     for (const p of posts) {
-      console.log(`[#${p.id} topic=#${p.topic_id} by=${p.author} at=${p.created_at}]`);
+      console.log(`[#${p.id} group=${p.group_id} topic=#${p.topic_id} by=${p.author} at=${p.created_at}]`);
       console.log(String(p.body));
       console.log("---");
     }
@@ -727,13 +727,13 @@ async function main() {
     const d = await api(
       flags,
       "GET",
-      `/api/posts/search?q=${encodeURIComponent(q)}&limit=${opts.limit || 30}`,
+      `/api/posts/search?q=${encodeURIComponent(q)}&${boardQuery(opts, flags.as)}`,
     );
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
     const posts = (d.posts as Record<string, unknown>[]) || [];
     if (posts.length === 0) return console.log("No matches.");
     for (const p of posts) {
-      console.log(`#${p.id} [topic=#${p.topic_id} ${p.topic_title}] by ${p.author}: ${String(p.body).replace(/\s+/g, " ").slice(0, 140)}`);
+      console.log(`#${p.id} [group=${p.group_id} topic=#${p.topic_id} ${p.topic_title}] by ${p.author}: ${String(p.body).replace(/\s+/g, " ").slice(0, 140)}`);
     }
     return;
   }
@@ -865,7 +865,7 @@ async function main() {
       if (flags.json) return console.log(JSON.stringify(d, null, 2));
       for (const g of (d.groups as Record<string, unknown>[]) || []) {
         console.log(
-          `${String(g.id).padEnd(16)} stopped=${g.stopped} max_sess=${g.max_sessions} max_depth=${g.max_spawn_depth} mon=${g.monitor_enabled ? "on" : "off"}`,
+          `${String(g.id).padEnd(16)} stopped=${g.stopped} mon=${g.monitor_enabled ? "on" : "off"}`,
         );
       }
       return;
@@ -880,12 +880,10 @@ async function main() {
     if (sub === "set") {
       const patch: Record<string, unknown> = {};
       for (const key of Object.keys(opts)) {
-        if (!["max-sessions", "max-depth", "monitor-on", "monitor-off"].includes(key)) {
+        if (!["monitor-on", "monitor-off"].includes(key)) {
           throw new Error(`Unknown group setting --${key}`);
         }
       }
-      if (opts["max-sessions"]) patch.max_sessions = Number(opts["max-sessions"]);
-      if (opts["max-depth"]) patch.max_spawn_depth = Number(opts["max-depth"]);
       if (opts["monitor-on"]) patch.monitor_enabled = true;
       if (opts["monitor-off"]) patch.monitor_enabled = false;
       const d = await api(flags, "PATCH", `/api/groups/${encodeURIComponent(gid)}`, patch);

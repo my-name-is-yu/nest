@@ -96,6 +96,7 @@ describe("NestStore — 5 Primitives & Monitor", () => {
 
     const page3 = store.readPosts({ unread_for: "gui" });
     expect(page3.posts.length).toBe(0);
+    expect(page3.cursor).toBe(p2.post.id);
 
     // FTS5 search + substring fallback
     expect(store.searchPosts("plasticity").length).toBe(2);
@@ -211,21 +212,12 @@ describe("NestStore — 5 Primitives & Monitor", () => {
     store.close();
   });
 
-  test("Group physical safety limits (max_sessions, max_spawn_depth) and stopGroup/resumeGroup", () => {
+  test("Group stop cancels pending deliveries and allows explicit resume", () => {
     const store = new NestStore(":memory:");
-    store.updateGroup("g1", {
-      max_sessions: 2,
-      max_spawn_depth: 1,
-    });
+    store.registerSession({ id: "s1", group_id: "g1", harness: "codex", provider: "openai", mode: "managed", transport: "rex" });
 
-    store.registerSession({ id: "s1", group_id: "g1", harness: "codex", provider: "openai", mode: "managed", transport: "rex", spawn_depth: 0 });
-    expect(store.checkCanSpawn("g1", 0).allowed).toBe(true);
-    expect(store.checkCanSpawn("g1", 1).allowed).toBe(false); // depth 2 > 1
+    store.registerSession({ id: "s2", group_id: "g1", harness: "codex", provider: "openai", mode: "managed", transport: "rex" });
 
-    store.registerSession({ id: "s2", group_id: "g1", harness: "codex", provider: "openai", mode: "managed", transport: "rex", spawn_depth: 1 });
-    expect(store.checkCanSpawn("g1", 0).allowed).toBe(false); // 2 >= max_sessions(2)
-
-    // Unlimited deliveries proceed without artificial per-group delivery throttling
     for (let i = 1; i <= 5; i++) {
       store.createPost({ author: "s1", author_trust_tier: "standard", body: `@s2 ping ${i}` });
       const b = store.claimPendingBatch("s2");
@@ -234,12 +226,10 @@ describe("NestStore — 5 Primitives & Monitor", () => {
     }
     expect(store.getGroup("g1")!.stopped).toBe(false);
 
-    // Manual group stop cancels pending deliveries & blocks further spawns until resumed
     store.createPost({ author: "s1", author_trust_tier: "standard", body: "@s2 pending before stop" });
     const stopped = store.stopGroup("g1", "manual safety");
     expect(stopped.group.stopped).toBe(true);
     expect(stopped.cancelled_deliveries).toBe(1);
-    expect(store.checkCanSpawn("g1", 0).allowed).toBe(false);
 
     store.resumeGroup("g1");
     expect(store.getGroup("g1")!.stopped).toBe(false);
@@ -380,26 +370,38 @@ describe("NestStore — 5 Primitives & Monitor", () => {
 
 });
 
-test("capacity counts live and uncertain runtimes, not passive participants or stopped history", () => {
-  const store = new NestStore(":memory:");
+test("legacy topics keep original groups and inherit the global unread floor across restarts", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nest-board-"));
+  const file = join(dir, "legacy.sqlite");
+  let store = new NestStore(file);
   try {
-    const group_id = "physical";
-    store.updateGroup(group_id, { max_sessions: 1 });
-    store.registerSession({ id: "observer", group_id, mode: "passive", transport: "none", harness: "gui" });
-    const available = () => store.checkCanSpawn(group_id, -1).allowed;
-    expect(available()).toBe(true);
-    store.registerSession({ id: "worker", group_id, mode: "managed", transport: "rex", harness: "codex" });
-    for (const state of ["idle", "working", "blocked", "unknown"] as const) {
-      store.updateSession("worker", { state, blocked_kind: state === "blocked" ? "quota" : null });
-      expect(available()).toBe(false);
-    }
-    for (const stop_outcome of ["detached", "status_unavailable", "stop_unconfirmed", "stop_failed"] as const) {
-      store.updateSession("worker", { state: "unknown", stop_outcome });
-      expect(available()).toBe(false);
-    }
-    store.updateSession("worker", { state: "stopped", stop_outcome: "stopped" });
-    expect(available()).toBe(true);
-    store.updateSession("worker", { state: "retired" });
-    expect(available()).toBe(true);
-  } finally { store.close(); }
+    const writer = { id: "writer", harness: "codex", mode: "managed", transport: "rex" } as const;
+    store.registerSession({ ...writer, group_id: "original" });
+    store.registerSession({ ...writer, id: "reader", group_id: "original" });
+    const post = (author: string, body: string) => store.createPost({ author, body, author_trust_tier: "standard" });
+    post("writer", "old");
+    const watermark = post("human", "already read").post.id;
+    const pending = post("human", "pending elsewhere").post;
+    const local = post("writer", "pending in original").post;
+    store.registerSession({ ...writer, group_id: "moved" });
+    store.db.exec(`
+      DROP INDEX idx_topics_group;
+      ALTER TABLE topics DROP COLUMN group_id;
+      ALTER TABLE posts DROP COLUMN author_trust_tier;
+      DROP TABLE board_cursors;
+      UPDATE sessions SET last_read_seq = ${watermark} WHERE id = 'reader';
+    `);
+    store.close();
+    store = new NestStore(file);
+    expect(store.readPosts({ unread_for: "reader" }).posts).toEqual([local]);
+    expect(store.searchPosts("pending", 30, "original")).toEqual([local]);
+    store.close();
+    store = new NestStore(file);
+    expect(store.readPosts({ unread_for: "reader", group_id: null }).posts).toEqual([pending]);
+    expect(store.readPosts({ unread_for: "reader", group_id: null }).posts).toEqual([]);
+    expect(store.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

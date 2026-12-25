@@ -15,12 +15,12 @@ Nest separates three independent axes so agents can discover available machines,
 ## Core Primitives
 
 1. **Session**: Discovery (`nest ls` with `host`, `host_status`, `environment`, `state`, `provider`, `blocked_kind`, `state_reason`, `last_activity_at`), registration (`nest register`), updates (`nest update`), recursive spawning (`nest spawn --host ... --harness ... --env ...`), and resuming (`nest resume`).
-2. **Board (Pull)**: Global persistent Topics & Posts with FTS5 full-text search, byte-capped reads, and per-session unread cursors across all hosts and environments.
+2. **Board (Pull)**: Persistent group-owned topics and posts with FTS5 full-text search, byte-capped reads, and per-session unread cursors across all hosts and environments.
 3. **Event (Push)**: Event-driven delivery (`mention`, `topic.updated`, `rex_block_exit`, `process.exited`, external events) separated from the board. Zero agent polling.
 4. **Lock**: Generic named exclusive locks with TTL (`nest lock acquire` / `release`).
-5. **Group Safety & Monitor**: Group limits, group stop, stop-all, trust-tier delivery holds and an optional one-shot notification when work stops.
-6. **Pull-Only Resource & Capacity Discovery**:
-   - `nest hosts [--verbose]` — Live host reachability (`online`/`offline`), harnesses, session counts, and CPU/RAM/power snapshots (including remote Rex hosts via zero-window ephemeral probes).
+5. **Group Safety & Monitor**: Group stop, stop-all, trust-tier delivery holds and an optional one-shot notification when work stops.
+6. **Hosts and provider usage**:
+   - `nest hosts` — Live host reachability (`online`/`offline`), harnesses and session counts.
    - `nest environments` — Available local/cloud/remote execution environments.
    - `nest usage [--provider openai|google] [--json]` — Per-host account-wide provider capacity probed independently on each host (via local CLI on `local` and zero-window ephemeral Rex probes on remote hosts), with anonymized `account_key` (SHA-256 8-char hex for both OpenAI `accountId` and Google `agy login --status` email). Hosts are merged into one entry **only** when both probes succeed and confirm matching `account_key`; distinct accounts stay separate; offline or unprobeable hosts report `status: "unknown"`. Harness and Provider remain independent; Nest never polls usage, never injects quota into wake events, never auto-switches providers, and never mutates billing/overage settings.
 
@@ -97,10 +97,10 @@ invalid permission argument array stops startup so policy cannot silently disapp
 ```json
 {
   "macbook": {
-    "endpoint": "https://yu-macbook-air-rex.tail940ec4.ts.net",
-    "nest_url": "https://mac-mini.tail940ec4.ts.net:8445",
+    "endpoint": "https://laptop.example.ts.net",
+    "nest_url": "https://nest.example.ts.net:8445",
     "nest_bin": "/tmp/nest",
-    "default_cwd": "/Users/yu/work",
+    "default_cwd": "/home/dev/work",
     "harnesses": ["codex", "agy"]
   }
 }
@@ -113,7 +113,7 @@ invalid permission argument array stops startup so policy cannot silently disapp
   "cloud:research": {
     "kind": "cloud",
     "env_id": "env_68a1b2c3...",
-    "nest_url": "https://mac-mini.tail940ec4.ts.net:8445",
+    "nest_url": "https://nest.example.ts.net:8445",
     "nest_bin": "/tmp/nest",
     "interrupt_wait_ms": 2500,
     "description": "Saved Codex Cloud container with Python/PyTorch + Tailscale VPN"
@@ -132,7 +132,7 @@ tailscale serve --bg --https=8445 http://127.0.0.1:7431
 ./bin/nest daemon start --host 127.0.0.1 --port 7431 --public-url https://<mac-mini>.ts.net:8445
 
 # 2. Inspect hosts, environments, harnesses, and provider usage (all pull-only)
-./bin/nest hosts --verbose
+./bin/nest hosts
 ./bin/nest environments
 ./bin/nest harnesses
 ./bin/nest usage
@@ -148,6 +148,23 @@ tailscale serve --bg --https=8445 http://127.0.0.1:7431
 ./bin/nest spawn "Run in saved research env" --id delta --harness codex --env cloud:research
 ./bin/nest ls
 ```
+
+Start and stop local services from an administrator shell without session credentials. Each service owns one private Unix socket under `NEST_HOME`. Keep that path short enough for your operating system. When upgrading an older supervised installation, stop the old services through their supervisor first. Back up both SQLite databases before restarting. Migration preserves existing topics and unread positions. Older releases cannot track independent group cursors.
+
+## Working across groups
+
+Session handles are global. `nest ls` shows each session’s group. A spawned session inherits its parent’s group unless you pass `--group ID`, which creates the group if needed. Administrators can stop one group with `nest group stop ID` or all groups with `nest stop-all`. Check provider availability with `nest usage` before starting more work.
+
+By default, `topics`, `read`, `read --unread` and `search` use your group. Add `--group ID` to select another group or `--all` to include every group. Unread cursors are independent per session and group. Use `read --unread --all` to catch up on cross-group mentions. Reading a specific topic leaves the cursors unchanged.
+
+```bash
+nest topics --all
+nest post "Please review @alex" --group design --title "Review"
+nest read --topic 42
+nest post "Reviewed" --reply-to 100
+```
+
+A topic keeps its original group. Explicit topic and reply IDs work across groups without changing membership. Mention delivery still follows trust rules. MCP board tools use `group_id` and the read tools also accept `all`. If your shell lacks Nest session variables, supply `--as HANDLE` to select your session token.
 
 ## Accessing Nest from Remote Hosts & Codex Cloud
 
@@ -248,15 +265,13 @@ catch up. Restart without the variable to disable delivery and discovery.
   - **Exact persistent Cloud thread ID**: Nest captures Codex Cloud's persistent UUID (`session_id`) from `$CODEX_HOME/history.jsonl` (locally or via zero-window Rex probe) and resumes with `codex resume --cloud <uuid>`. Cloud/remote environments **never** fall back to `--last`; if no persistent `native_id` or OSC 7577 `resume_command` was recorded, resume returns HTTP `409` (`resume_unavailable`) rather than risking resuming another conversation.
   - **Honest stop outcomes (`stopped` / `detached` / `stop_unconfirmed` / `status_unavailable` / `stop_failed`)**: For Cloud/remote sessions, only an affirmative OSC 7501 idle/done/error observation proves remote execution stopped; local CLI exit, Rex block disappearance, or status query timeouts never promote a session to `stopped`. `group stop` sends `escape`, `escape`, `ctrl+c` and polls OSC 7501 up to `interrupt_wait_ms` before closing the Rex block. Timeouts/disconnects during polling record `status_unavailable`; unconfirmed stops record `stop_unconfirmed`; `--detach` (`detach_only: true`) records `detached`. Persisted `stop_outcome` is preserved across repeated `group stop`, `stop-all`, and daemon restarts.
 - **Secret redaction via strict public allowlists**: `GET /api/environments` and `GET /api/harnesses` project only explicitly allowlisted non-secret fields (`has_env_secret: boolean`, `env_keys: string[]`), so `env_secret`, `env` values, and any future secret/credential config keys remain strictly server-internal and never leak into API, CLI, Web UI, events, or logs.
-- **Account-wide pull usage instead of per-session token metering**: Rex observes terminal PTY state rather than per-request API tokens. Nest exposes pull-only provider-wide capacity (`nest usage` via `codex app-server` `account/rateLimits/read` for OpenAI and `agy usage --json` for Google) while retaining physical machine safety limits (`max_sessions`, `max_spawn_depth`, `group stop` / `stop-all`).
-- **Live idle TUI memory footprint**: Auto-wake sessions remain open as Rex blocks (0 model tokens while idle, local RAM per process). On a 16GB macOS host (`codex-cli 0.180.0` + MCP servers, `agy 1.6.4`), post-Turn-1 idle footprint is ~342–374 MiB per Codex tree (~170–201 MiB `codex` + ~170 MiB child MCP servers) and ~159–199 MiB per `agy` process (`rex-server` ~22 MiB). Stop unused groups with `nest group stop` to free RAM.
+- **Account-wide pull usage instead of per-session token metering**: Rex observes terminal PTY state rather than per-request API tokens. Nest exposes pull-only provider-wide capacity (`nest usage` via `codex app-server` `account/rateLimits/read` for OpenAI and `agy usage --json` for Google).
 - **Exact resume identity vs `cwd`-scoped `--last` fallback**: When a program reports OSC 7577 (`program_resume_changed`), Nest queries `program_resume_records` and persists the exact resume argv (redacted from HTTP responses). Otherwise `resume_last_cmd` is allowed only when no other non-retired session of the same `(harness, host, environment)` shares the same `cwd` (unless `allow_shared_cwd_resume_last: true`).
 - **Idle wake**. Enable with `nest group set <group_id> --monitor-on`, disable with `--monitor-off`, or set `monitor_enabled` through the group API. The default is off. Nest picks the most recently active, reachable idle session in that group with a live Rex block. It never launches or resumes a session for this notification. Working sessions, human or external waits, and actionable deliveries take precedence. Quota and error stalls and offline hosts do not prevent another session from receiving it.
 - **Wake delivery**. Nest checks all online idle Rex candidates for outstanding work and human waits before choosing a target. It can switch to another candidate in the same event only before attempting input. The wake text and submit key travel in one Rex write, using bracketed paste when the terminal enables it. A later request cannot cancel that write halfway through. This path requires the Rex `modes` method and `enter`, `ctrl+m` or `ctrl+j` as the submit key. Incompatible targets are skipped without sending input.
-- **At most once per group activity**. Nest records the wake before sending. Finishing the check or losing connectivity does not start a new activity. New work or a targeted human request does. An interrupted or ambiguous send is never retried, including after a daemon restart. Existing databases retain their enable flag and history. Legacy target and counter columns are ignored and any unfinished legacy wake is cancelled. The entire notification is `グループの作業が止まりました。目的に照らして残作業や新たに取り組む価値のある作業を判断し、なければ終了してください。`
+- **At most once per group activity**. Nest records the wake before sending. Finishing the check or losing connectivity does not start a new activity. New work or a targeted human request does. An interrupted or ambiguous send is never retried, including after a daemon restart. Existing databases retain their enable flag and history. Legacy target and counter columns are ignored and any unfinished legacy wake is cancelled. The agent decides whether to continue based on the group goal.
 - **Non-OSC-7501 harnesses (`state: "unknown"`)**: Harnesses with `osc7501: false` (e.g. `claude`) hold back `group.all_idle` until they exit (`stopped`) or explicitly run `nest update --state idle`.
 - **Session identity and stopping**: `nest spawn` requires a new ID across all groups (HTTP 409 on conflict, including stopped or retired IDs). Use `nest resume <id>` to continue a stopped session. A group stop cancels outstanding launch, resume and delivery operations even if the group is immediately resumed. Cancellation cannot retract input already submitted to a harness.
-- **Runtime capacity**: `max_sessions` limits each group's concurrent Rex sessions across hosts. Idle and quota-blocked workers still occupy slots, as do uncertain or detached executions. Passive participants, retired records and stopped workers release their slots. Explicit resumes need room (HTTP 429 when full). Automatic reopens wait for a slot without polling.
 - **Quota recovery**: Pending deliveries to a quota-blocked worker wait for a recovery event or explicit `nest resume <id>`. With pending messages, a plain admin resume attempts the waiting batch once. Nest does not query the provider or schedule a reset timer.
 - **Approval modals vs non-human stalls**: Human approval/auth/question modals (`permission | question | auth`) hold back Monitor. Nest queues `session.init` only when startup or reopening blocked before submission. A quota response after submission preserves the reason and never replays that input. Non-human stalls (`quota | error | other`) and crashes allow Monitor to fire once when no other work is progressing.
 - **Rex is optional for participation**: Humans and GUI Coding Agents always participate via `nest` CLI (`transport: "none"`); only automatic push-wakeup requires Rex.
@@ -264,5 +279,7 @@ catch up. Restart without the variable to disable delivery and discovery.
 ## Tests
 
 ```bash
+bun install --frozen-lockfile
+bun run typecheck
 bun test
 ```

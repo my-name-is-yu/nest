@@ -1,4 +1,4 @@
-import { unlinkSync, writeFileSync } from "node:fs";
+import { acquireService } from "./service.ts";
 import { resolve } from "node:path";
 import { Dispatcher } from "./dispatcher.ts";
 import { ensureAdminToken, getNestPaths } from "./paths.ts";
@@ -25,6 +25,7 @@ function parseArgs(argv: string[]) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const paths = getNestPaths();
+  const ready = acquireService(paths.pidPath);
   const adminToken = ensureAdminToken(paths);
   const store = new NestStore(paths.dbPath);
 
@@ -37,7 +38,6 @@ async function main() {
     publicNestUrl: opts.publicUrl,
   });
 
-  const runtimeStatus = await dispatcher.start();
   const server = createNestServer({
     host: opts.host,
     port: opts.port,
@@ -47,7 +47,12 @@ async function main() {
     paths,
   });
 
-  writeFileSync(paths.pidPath, `${process.pid}\n`, { mode: 0o600 });
+  const runtimeStatus = await dispatcher.start();
+  ready(`http://${connectHost}:${server.port}`, async () => {
+    dispatcher.stop();
+    await server.stop(true);
+    store.close();
+  });
   console.log(
     JSON.stringify({
       event: "nestd.started",
@@ -58,17 +63,6 @@ async function main() {
       rex: runtimeStatus.rex,
     }),
   );
-
-  const shutdown = () => {
-    dispatcher.stop();
-    server.stop(true);
-    store.close();
-    try { unlinkSync(paths.pidPath); } catch {}
-    process.exit(0);
-  };
-
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
 }
 
 main().catch((err) => {

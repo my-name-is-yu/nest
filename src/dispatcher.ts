@@ -283,7 +283,6 @@ export class Dispatcher {
       if (this.busySessions.has(targetId)) continue;
       const retryQuota = this.quotaRetries.delete(targetId);
       if (session.state === "blocked" && session.blocked_kind === "quota" && !retryQuota) continue;
-      if (!this.store.checkCapacity(session.group_id, session).allowed) continue;
       const batch = this.store.claimPendingBatch(targetId, 10);
       if (batch.length === 0) continue;
 
@@ -352,10 +351,10 @@ export class Dispatcher {
       while (wake) {
         const { session, id, event, epoch } = wake;
         const signal = this.beginOperation(session.id);
-        let result: DeliverResult | undefined;
+        let result: ReturnType<RexRuntime["tryWake"]>;
         try {
           if (!this.store.wakeIsCurrent(session, epoch)) {
-            result = undefined;
+            result = { status: "unsent" };
           } else if (this.customHandler) {
             const delivery: DeliveryRecord = {
               id, event_seq: event.seq, target_session: session.id, status: "delivering",
@@ -371,14 +370,13 @@ export class Dispatcher {
           this.busySessions.delete(session.id);
         }
         if (this.stopped) return false;
-        // Only a definite pre-write rejection can pass this same wake to another target.
-        if (!result && !signal.aborted) {
+        if (result.status === "unsent" && !signal.aborted) {
           wake = this.store.nextUnsentWake(id, event, epoch, remaining);
           continue;
         }
-        if (signal.aborted || result?.status !== "delivered") {
-          if (!result?.uncertain) this.store.endWakeTurn(session.id);
-          this.store.cancelDeliveries([id], result?.reason || "Wake interrupted");
+        if (signal.aborted || result.status !== "delivered") {
+          if (result.status === "unsent" || !result.uncertain) this.store.endWakeTurn(session.id);
+          this.store.cancelDeliveries([id], ("reason" in result && result.reason) || "Wake interrupted");
         } else {
           this.store.completeDeliveries([id]);
         }
@@ -411,7 +409,7 @@ export class Dispatcher {
     const post = !isNonLocalEnv && this.harnesses.hasAgyPostRule(session)
       ? " post=unsandboxed (allowed)" : "";
     return {
-      context: `cli=${effectiveCli}${url}${post}`,
+      context: `cli=${effectiveCli} --as ${session.id}${url}${post}`,
       callbackReachable: urlInfo.callbackReachable,
       callbackNote: urlInfo.note,
     };
@@ -491,15 +489,15 @@ export class Dispatcher {
 
     const creator = principal.sessionId || "human";
     const parent = principal.sessionId ? this.store.getSession(principal.sessionId) : null;
-    const groupId = req.group_id || parent?.group_id || "default";
-    const parentDepth = parent ? parent.spawn_depth : -1;
+    const groupId = req.group_id?.trim() || parent?.group_id || "default";
 
     const id = validateHandle(req.id || `${harnessCfg.name}-${randomBytes(3).toString("hex")}`);
-    // Report conflicts even at capacity. The insert transaction also enforces uniqueness.
     if (this.store.getSession(id)) throw new HttpError(409, `Session "${id}" already exists`);
-    const gate = this.store.checkCanSpawn(groupId, parentDepth);
-    if (!gate.allowed) {
-      throw new HttpError(429, gate.reason || "Spawn blocked by group budget/state");
+    if (parent && this.store.getGroup(parent.group_id)?.stopped) {
+      throw new HttpError(429, `Group "${parent.group_id}" is stopped`);
+    }
+    if (this.store.ensureGroup(groupId).stopped) {
+      throw new HttpError(429, `Group "${groupId}" is stopped`);
     }
 
     // Enforce trust boundary: lower-trust sessions cannot spawn higher-trust sessions
@@ -530,7 +528,6 @@ export class Dispatcher {
       state: "idle",
       trust_tier: effectiveTier,
       created_by: creator,
-      spawn_depth: Math.max(0, parentDepth + 1),
       issue_token: true,
       create_only: true,
     });
@@ -626,11 +623,13 @@ export class Dispatcher {
       );
     }
 
+    const caller = principal.sessionId && this.store.getSession(principal.sessionId);
+    if (caller && this.store.getGroup(caller.group_id)?.stopped) {
+      throw new HttpError(409, `Group "${caller.group_id}" is stopped`);
+    }
     const g = this.store.getGroup(s.group_id)!;
     if (g.stopped) throw new HttpError(409, `Group "${s.group_id}" is stopped`);
 
-    const gate = this.store.checkCapacity(s.group_id, s);
-    if (!gate.allowed) throw new HttpError(429, gate.reason!);
     if (principal.kind === "admin" && this.busySessions.has(s.id)) {
       throw new HttpError(409, "Session launch or delivery in progress");
     }
@@ -696,29 +695,14 @@ export class Dispatcher {
     return { session: this.store.getSession(s.id)! };
   }
 
-  async interruptGroupSessions(
-    groupId: string,
-    reason = "manual",
-    opts?: { detachOnly?: boolean },
-  ): Promise<{
-    stopped: string[];
-    detached: string[];
-    unconfirmed: { session_id: string; reason: string }[];
-    status_unavailable: { session_id: string; reason: string }[];
-    failed: { session_id: string; error: string }[];
-    stop_results: SessionStopResult[];
-  }> {
+  async stopGroup(groupId: string, reason = "manual", opts?: { detachOnly?: boolean }) {
+    const groupStop = this.store.stopGroup(groupId, reason);
     const sessions = this.store.listSessions({ group_id: groupId });
     // Invalidate the whole group before awaiting the first stop, even if it resumes immediately.
     for (const s of sessions) {
       this.quotaRetries.delete(s.id);
       this.busySessions.get(s.id)?.abort(new HttpError(409, "Group stopped during operation"));
     }
-    const stopped: string[] = [];
-    const detached: string[] = [];
-    const unconfirmed: { session_id: string; reason: string }[] = [];
-    const statusUnavailable: { session_id: string; reason: string }[] = [];
-    const failed: { session_id: string; error: string }[] = [];
     const stopResults: SessionStopResult[] = [];
 
     for (const s of sessions) {
@@ -739,160 +723,68 @@ export class Dispatcher {
 
       if (s.mode !== "managed") continue;
 
-      stopResults.push({
-        session_id: s.id,
-        outcome,
-        ...(errMsg ? { reason: errMsg } : {}),
-      });
-
       const cur = this.store.getSession(s.id);
+      const active = cur && cur.state !== "retired";
       if (outcome === "stopped") {
-        if (cur && cur.state !== "retired" && (cur.state !== "stopped" || cur.stop_outcome !== "stopped")) {
-          this.store.updateSession(
-            s.id,
-            {
-              state: "stopped",
-              stop_outcome: "stopped",
-              blocked_kind: null,
-              state_reason: `group stopped: ${reason}`,
-            },
-            "system",
-          );
+        stopResults.push({ session_id: s.id, outcome });
+        if (active && (cur.state !== "stopped" || cur.stop_outcome !== "stopped")) {
+          this.store.updateSession(s.id, {
+            state: "stopped", stop_outcome: outcome, blocked_kind: null, state_reason: `group stopped: ${reason}`,
+          }, "system");
         }
-        stopped.push(s.id);
-      } else if (outcome === "detached") {
-        const dReason = errMsg?.startsWith("detached:")
-          ? errMsg
-          : `detached: local Rex block closed (${reason})`;
-        if (cur && cur.state !== "retired") {
-          this.store.updateSession(
-            s.id,
-            {
-              state: "unknown",
-              stop_outcome: "detached",
-              rex_session_id: null,
-              rex_block_id: null,
-              blocked_kind: null,
-              state_reason: dReason,
-            },
-            "system",
-          );
+        continue;
+      }
+
+      if (outcome === "stop_failed") {
+        const error = errMsg || "stop failed";
+        stopResults.push({ session_id: s.id, outcome, reason: error });
+        if (active) {
+          this.store.updateSession(s.id, { stop_outcome: outcome, state_reason: `stop_failed: ${error}` }, "system");
         }
-        detached.push(s.id);
-      } else if (outcome === "status_unavailable") {
-        const sReason = errMsg?.startsWith("status_unavailable:")
-          ? errMsg
-          : `status_unavailable: ${errMsg || "status could not be observed (timeout/disconnect)"}`;
-        if (cur && cur.state !== "retired") {
-          this.store.updateSession(
-            s.id,
-            {
-              state: "unknown",
-              stop_outcome: "status_unavailable",
-              rex_session_id: null,
-              rex_block_id: null,
-              blocked_kind: null,
-              state_reason: sReason,
-            },
-            "system",
-          );
-        }
-        statusUnavailable.push({ session_id: s.id, reason: sReason });
-        this.store.emitRawEvent("session.stop_status_unavailable", "system", groupId, {
-          session_id: s.id,
-          reason: sReason,
-        });
-      } else if (outcome === "stop_unconfirmed") {
-        const uReason = errMsg?.startsWith("stop_unconfirmed:")
-          ? errMsg
-          : `stop_unconfirmed: ${errMsg || "local Rex block closed without remote stop confirmation"}`;
-        if (cur && cur.state !== "retired") {
-          this.store.updateSession(
-            s.id,
-            {
-              state: "unknown",
-              stop_outcome: "stop_unconfirmed",
-              rex_session_id: null,
-              rex_block_id: null,
-              blocked_kind: null,
-              state_reason: uReason,
-            },
-            "system",
-          );
-        }
-        unconfirmed.push({ session_id: s.id, reason: uReason });
-        this.store.emitRawEvent("session.stop_unconfirmed", "system", groupId, {
-          session_id: s.id,
-          reason: uReason,
-        });
-      } else {
-        const failReason = errMsg || "stop failed";
-        if (cur && cur.state !== "retired") {
-          this.store.updateSession(
-            s.id,
-            {
-              stop_outcome: "stop_failed",
-              state_reason: `stop_failed: ${failReason}`,
-            },
-            "system",
-          );
-        }
-        failed.push({ session_id: s.id, error: failReason });
-        this.store.emitRawEvent("session.stop_failed", "system", groupId, {
-          session_id: s.id,
-          error: failReason,
-        });
+        this.store.emitRawEvent("session.stop_failed", "system", groupId, { session_id: s.id, error });
+        continue;
+      }
+
+      const fallback = {
+        detached: `local Rex block closed (${reason})`,
+        status_unavailable: "status could not be observed (timeout/disconnect)",
+        stop_unconfirmed: "local Rex block closed without remote stop confirmation",
+      }[outcome];
+      const detail = errMsg?.startsWith(`${outcome}:`) ? errMsg : `${outcome}: ${errMsg || fallback}`;
+      stopResults.push({ session_id: s.id, outcome, reason: detail });
+      if (active) {
+        this.store.updateSession(s.id, {
+          state: "unknown", stop_outcome: outcome, rex_session_id: null, rex_block_id: null,
+          blocked_kind: null, state_reason: detail,
+        }, "system");
+      }
+      if (outcome !== "detached") {
+        const event = outcome === "status_unavailable" ? "session.stop_status_unavailable" : "session.stop_unconfirmed";
+        this.store.emitRawEvent(event, "system", groupId, { session_id: s.id, reason: detail });
       }
     }
+
+    const reasons = (kind: "stop_unconfirmed" | "status_unavailable") =>
+      stopResults.flatMap(r => r.outcome === kind ? [{ session_id: r.session_id, reason: r.reason }] : []);
     return {
-      stopped,
-      detached,
-      unconfirmed,
-      status_unavailable: statusUnavailable,
-      failed,
+      ...groupStop,
+      stopped_sessions: stopResults.filter(r => r.outcome === "stopped").map(r => r.session_id),
+      detached_sessions: stopResults.filter(r => r.outcome === "detached").map(r => r.session_id),
+      unconfirmed_sessions: reasons("stop_unconfirmed"),
+      status_unavailable_sessions: reasons("status_unavailable"),
+      failed_sessions: stopResults.flatMap(r => r.outcome === "stop_failed" ? [{ session_id: r.session_id, error: r.reason }] : []),
       stop_results: stopResults,
     };
   }
 
-  async stopGroup(groupId: string, reason = "manual", opts?: { detachOnly?: boolean }) {
-    const res = this.store.stopGroup(groupId, reason);
-    const outcome = await this.interruptGroupSessions(groupId, reason, opts);
-    return {
-      ...res,
-      stopped_sessions: outcome.stopped,
-      detached_sessions: outcome.detached,
-      unconfirmed_sessions: outcome.unconfirmed,
-      status_unavailable_sessions: outcome.status_unavailable,
-      failed_sessions: outcome.failed,
-      stop_results: outcome.stop_results,
-    };
-  }
-
   async stopAll(reason = "stop-all") {
-    const groups = this.store.listGroups();
-    const stopped: string[] = [];
-    const detached: { group_id: string; session_id: string }[] = [];
-    const unconfirmed: { group_id: string; session_id: string; reason: string }[] = [];
-    const statusUnavailable: { group_id: string; session_id: string; reason: string }[] = [];
-    const failed: { group_id: string; session_id: string; error: string }[] = [];
-    // Start every stop before waiting for slow hosts in any one group.
-    const results = await Promise.all(groups.map(g => this.stopGroup(g.id, reason)));
-    for (const [i, g] of groups.entries()) {
-      const r = results[i];
-      stopped.push(g.id);
-      for (const sid of r.detached_sessions) detached.push({ group_id: g.id, session_id: sid });
-      for (const u of r.unconfirmed_sessions) unconfirmed.push({ group_id: g.id, ...u });
-      for (const su of r.status_unavailable_sessions) statusUnavailable.push({ group_id: g.id, ...su });
-      for (const f of r.failed_sessions) {
-        failed.push({ group_id: g.id, ...f });
-      }
-    }
+    const results = await Promise.all(this.store.listGroups().map(g => this.stopGroup(g.id, reason)));
     return {
-      stopped_groups: stopped,
-      detached_sessions: detached,
-      unconfirmed_sessions: unconfirmed,
-      status_unavailable_sessions: statusUnavailable,
-      failed_sessions: failed,
+      stopped_groups: results.map(r => r.group.id),
+      detached_sessions: results.flatMap(r => r.detached_sessions.map(session_id => ({ group_id: r.group.id, session_id }))),
+      unconfirmed_sessions: results.flatMap(r => r.unconfirmed_sessions.map(u => ({ group_id: r.group.id, ...u }))),
+      status_unavailable_sessions: results.flatMap(r => r.status_unavailable_sessions.map(u => ({ group_id: r.group.id, ...u }))),
+      failed_sessions: results.flatMap(r => r.failed_sessions.map(f => ({ group_id: r.group.id, ...f }))),
     };
   }
 

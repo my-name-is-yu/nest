@@ -292,7 +292,6 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
       stop_outcome: null,
       trust_tier: "untrusted" as const,
       created_by: "human",
-      spawn_depth: 0,
       last_read_seq: 0,
       last_activity_at: "",
       created_at: "",
@@ -555,7 +554,7 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
       oscUpdatedAt: "2026-12-25T13:00:00.000000+09:00",
       resumeRecords: [],
       fgName: "codex",
-      cwd: "/Users/yuyoshimuta",
+      cwd: "/fixture/work",
       capture: "› half typed human sentence...",
       sentTexts: [],
       sentKeys: [],
@@ -790,7 +789,7 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
 
     // #4: Failed block close -> MUST NOT mark session as stopped in DB!
     mock.setCloseError({ status: 1, stdout: "", stderr: "server error: close refused" });
-    const stopFail = await dispatcher.stopGroup("g-err", "budget");
+    const stopFail = await dispatcher.stopGroup("g-err", "manual");
     expect(stopFail.failed_sessions.length).toBe(1);
     expect(stopFail.failed_sessions[0].session_id).toBe("safe-1");
     expect(store.getSession("safe-1")!.state).toBe("working"); // NOT falsely marked stopped!
@@ -798,7 +797,7 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
 
     // Clear close error -> retry stop succeeds and marks stopped!
     mock.setCloseError(null);
-    const stopOk = await dispatcher.stopGroup("g-err", "budget-retry");
+    const stopOk = await dispatcher.stopGroup("g-err", "manual-retry");
     expect(stopOk.failed_sessions.length).toBe(0);
     expect(stopOk.stopped_sessions).toContain("safe-1");
     expect(store.getSession("safe-1")!.state).toBe("stopped");
@@ -881,7 +880,7 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
   });
 });
 
-describe("quota and runtime capacity", () => {
+describe("quota and runtime lifecycle", () => {
   const admin = { kind: "admin", trustTier: "human" } as const;
   const reason = "Usage limit reached";
   async function fixture() {
@@ -1017,6 +1016,28 @@ describe("quota and runtime capacity", () => {
     } finally { close(); }
   });
 
+  test("malformed terminal modes reject the wake before writing and allow another target", async () => {
+    const { d, store, mock, spawn, status, close } = await fixture();
+    try {
+      const a = (await spawn("older")).session;
+      const b = (await spawn("latest")).session;
+      const older = mock.blocks.get(a.rex_block_id!)!;
+      const latest = mock.blocks.get(b.rex_block_id!)!;
+      status(older, "done");
+      status(latest, "done");
+      const exec = mock.runner.execSync;
+      mock.runner.execSync = (args, opts) =>
+        args.includes("modes") && args.includes(latest.blockId)
+          ? { status: 0, stdout: '{"modes":[{"number":2004,"set":"false"}]}', stderr: "" }
+          : exec(args, opts);
+      store.updateGroup("q", { monitor_enabled: true });
+      await d.drainOnce();
+      expect(latest.sentTexts).not.toContain(MONITOR_REVALUATION_PROMPT);
+      expect(older.sentTexts.at(-1)).toBe(MONITOR_REVALUATION_PROMPT);
+      expect(store.listDeliveries().map(x => x.status)).toEqual(["cancelled", "delivered"]);
+    } finally { close(); }
+  });
+
   test("wake and submit share one write even when a mention arrives immediately afterward", async () => {
     const { d, store, mock, spawn, status, close } = await fixture();
     try {
@@ -1081,7 +1102,6 @@ describe("quota and runtime capacity", () => {
       await expect(d.spawnSession({
         id: " Worker ", group_id: "other", harness: "codex", prompt: "collision",
       }, admin)).rejects.toMatchObject({ status: 409 });
-      store.updateGroup("q", { max_sessions: 1 });
       await expect(spawn("worker")).rejects.toMatchObject({ status: 409 });
       expect(store.getSessionByToken(original.token)).toEqual(original.session);
       expect(mock.getSpawnCount()).toBe(1);
@@ -1274,59 +1294,60 @@ describe("quota and runtime capacity", () => {
     } finally { close(); }
   });
 
-  test("two concurrent manual resumes cannot reserve the same last slot", async () => {
+  test("two distinct stopped workers can resume concurrently", async () => {
     const { d, mock, store, spawn, close } = await fixture();
     try {
-      store.updateGroup("q", { max_sessions: 1 });
       for (const id of ["one", "two"]) {
         const { session } = await spawn(id);
         mock.blocks.delete(session.rex_block_id!);
         store.updateSession(id, { state: "stopped", stop_outcome: "stopped" });
       }
-      const first = d.resumeSession("one", admin);
-      await expect(d.resumeSession("two", admin)).rejects.toThrow(/max_sessions/);
-      await first;
-      expect(mock.getSpawnCount()).toBe(3);
+      await Promise.all([d.resumeSession("one", admin), d.resumeSession("two", admin)]);
+      expect(mock.getSpawnCount()).toBe(4);
     } finally { close(); }
   });
 
-  test("capacity wait does not suppress a live Monitor or schedule polling", async () => {
-    const { d, mock, store, spawn, status, close } = await fixture();
-    try {
-      const { session: old } = await spawn("old");
-      mock.blocks.delete(old.rex_block_id!);
-      store.updateSession("old", { state: "stopped", stop_outcome: "stopped" });
-      const { session: mon } = await spawn("mon");
-      store.updateSession("mon", { state: "idle" });
-      const { session: worker } = await spawn("worker");
-      store.updateGroup("q", { max_sessions: 2, monitor_enabled: true });
-      store.createPost({ author: "human", author_trust_tier: "human", body: "@old held for capacity" });
-      status(mock.blocks.get(worker.rex_block_id!)!, "done", reason);
-      await d.drainOnce();
-      expect(store.listDeliveries({ target_session: "old", status: "pending" })).toHaveLength(1);
-      expect(mock.blocks.get(mon.rex_block_id!)!.sentTexts.at(-1)).toBe(MONITOR_REVALUATION_PROMPT);
-      expect(d.hasRetryTimer()).toBe(false);
-    } finally { close(); }
-  });
-
-  test("a released slot cannot be overbooked by manual or automatic resume", async () => {
+  test("queued delivery can reopen a stopped worker alongside another worker", async () => {
     const { d, mock, store, spawn, close } = await fixture();
     try {
-      store.updateGroup("q", { max_sessions: 1 });
       const { session } = await spawn("old");
       mock.blocks.delete(session.rex_block_id!);
       store.updateSession("old", { state: "stopped", stop_outcome: "stopped", native_id: "old-id" });
-      const next = await spawn("replacement");
-      await expect(d.resumeSession("old", admin)).rejects.toThrow(/max_sessions/);
+      await spawn("replacement");
       store.createPost({ author: "human", author_trust_tier: "human", body: "@old wake" });
-      await d.drainOnce();
-      expect(mock.getSpawnCount()).toBe(2);
-      expect(store.listDeliveries({ target_session: "old", status: "pending" })).toHaveLength(1);
-      mock.blocks.delete(next.session.rex_block_id!);
-      store.updateSession("replacement", { state: "stopped", stop_outcome: "stopped" });
       await d.drainOnce();
       expect(mock.getSpawnCount()).toBe(3);
       expect(store.listDeliveries({ target_session: "old", status: "delivered" })).toHaveLength(1);
     } finally { close(); }
   });
+});
+
+test("mixed stop outcomes use the same reasons for each result, session and aggregate", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nest-mixed-"));
+  tempDirs.push(dir);
+  const paths = getNestPaths(dir);
+  const store = new NestStore(paths.dbPath);
+  const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:0", "/bin/nest", { enableRex: false });
+  try {
+    const outcomes = ["stopped", "detached", "status_unavailable", "stop_unconfirmed", "stop_failed"] as const;
+    for (const [index] of outcomes.entries()) {
+      store.registerSession({ id: "s" + index, group_id: "team", mode: "managed", transport: "rex", harness: "codex" });
+    }
+    dispatcher.rex.stopSession = async session => {
+      const outcome = outcomes[Number(session.id.slice(1))];
+      return { ok: outcome !== "stop_failed", outcome };
+    };
+    const response = await dispatcher.stopGroup("team");
+    expect(response.stopped_sessions).toEqual(["s0"]);
+    expect(response.detached_sessions).toEqual(["s1"]);
+    expect(response.stop_results).toHaveLength(5);
+    for (const result of response.stop_results) {
+      if (result.outcome === "stopped") continue;
+      const stateReason = store.getSession(result.session_id)!.state_reason;
+      expect(stateReason).toContain(result.reason);
+      if (result.outcome === "status_unavailable") expect(response.status_unavailable_sessions[0].reason).toBe(result.reason);
+      if (result.outcome === "stop_unconfirmed") expect(response.unconfirmed_sessions[0].reason).toBe(result.reason);
+      if (result.outcome === "stop_failed") expect(response.failed_sessions[0].error).toBe(result.reason);
+    }
+  } finally { dispatcher.stop(); store.close(); }
 });

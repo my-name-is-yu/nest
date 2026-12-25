@@ -1,4 +1,3 @@
-import { MONITOR_REVALUATION_PROMPT } from "../src/types.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -256,7 +255,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
     await env.dispatcher.drainOnce();
     expect(env.delivered.length).toBe(1);
     expect(env.delivered[0].sessionId).toBe("mon");
-    expect(env.delivered[0].message).toBe(MONITOR_REVALUATION_PROMPT);
+    expect(env.delivered[0].message).toBe("The group is idle. Consider its goal and decide whether any work remains or new work is worthwhile. If there is none, finish.");
 
     // Subsequent drains do NOT re-trigger Monitor
     await env.dispatcher.drainOnce();
@@ -436,7 +435,7 @@ test("agy post context follows the existing inline allow rule without exposing s
   const header = await session("worker");
   expect(header).toContain(key);
   expect(header).not.toMatch(/url=|home=/);
-  expect(header).toContain("cli=/usr/local/bin/nest");
+  expect(header).toContain("cli=/usr/local/bin/nest --as worker");
   expect(await session("limited", { trust_tier: "untrusted" })).not.toContain(key);
   expect(await session("other", { harness: "codex" })).not.toContain(key);
   const worker = env.store.getSession("worker")!;
@@ -448,4 +447,120 @@ test("agy post context follows the existing inline allow rule without exposing s
     configure(raw);
     expect(env.dispatcher.formatDeliveryPayload(worker, [])).not.toContain(key);
   }
+});
+
+test("spawn inherits group and parent across generations, explicit groups never grant administrative rights", async () => {
+  const env = await setupEnv();
+  let token = env.adminToken;
+  for (let i = 0; i < 10; i++) {
+    const child = await req(env, "POST", "/api/sessions/spawn", {
+      token, body: { id: `child-${i}`, prompt: "go", ...(i === 0 ? { group_id: "team" } : {}) },
+    });
+    expect(child.status).toBe(201);
+    expect(child.json.session).toMatchObject({ group_id: "team", created_by: i ? `child-${i - 1}` : "human" });
+    token = String(child.json.token);
+  }
+  const peer = await req(env, "POST", "/api/sessions/spawn", {
+    token, body: { id: "peer", group_id: "other", prompt: "go" },
+  });
+  expect(peer.status).toBe(201);
+  expect(env.store.getSession("peer")?.group_id).toBe("other");
+  expect(env.store.getSession("child-9")?.group_id).toBe("team");
+  for (const [method, path] of [
+    ["PATCH", "/api/groups/team"], ["POST", "/api/groups/team/stop"], ["POST", "/api/groups/team/resume"],
+    ["POST", "/api/stop-all"], ["POST", "/ui/group-toggle"],
+  ]) {
+    expect((await req(env, method, path, { token, body: { monitor_enabled: true } })).status).toBe(403);
+  }
+  expect((await req(env, "PATCH", "/api/groups/team", { token: env.adminToken, body: { unsupported: true } })).status).toBe(400);
+  expect((await req(env, "POST", "/api/sessions/register", {
+    token, body: { id: "child-9", group_id: "other" },
+  })).status).toBe(403);
+  expect((await req(env, "POST", "/api/sessions/register", {
+    token, body: { id: "child-9", mode: "passive", transport: "none" },
+  })).status).toBe(403);
+  for (const body of [{ rex_block_id: null }, { rex_session_id: "other" }, { state: "retired" }]) {
+    expect((await req(env, "PATCH", "/api/sessions/child-9", { token, body })).status).toBe(403);
+  }
+  expect((await req(env, "PATCH", "/api/sessions/child-9", {
+    token, body: { state: "working", description: "active" },
+  })).status).toBe(200);
+  await env.dispatcher.stopGroup("team");
+  expect((await req(env, "POST", "/api/sessions/spawn", {
+    token, body: { id: "escape", group_id: "fresh", prompt: "go" },
+  })).status).toBe(429);
+  expect(env.store.getGroup("fresh")).toBeNull();
+  expect((await req(env, "POST", "/api/sessions/peer/resume", { token, body: {} })).status).toBe(409);
+  expect((await req(env, "POST", "/api/sessions/spawn", {
+    token, body: { id: "late", prompt: "go" },
+  })).status).toBe(429);
+});
+
+test("group boards scope reads and preserve cross-group trust and membership", async () => {
+  const env = await setupEnv();
+  const { token } = env.store.registerSession({
+    id: "guest", harness: "codex", group_id: "red", trust_tier: "untrusted", mode: "managed", transport: "rex",
+  });
+  const owner = env.store.registerSession({
+    id: "owner", harness: "codex", group_id: "blue", mode: "managed", transport: "rex",
+  });
+  const post = (body: object) => req(env, "POST", "/api/posts", { token, body });
+  const get = (path: string) => req(env, "GET", path, { token });
+  const first = await req(env, "POST", "/api/posts", { token: owner.token, body: { body: "shared blue" } });
+  const { id } = first.json.topic as { id: number };
+  const original = first.json.post as { id: number };
+  env.store.addSubscription("owner", "topic.updated", String(id));
+  const reply = await post({ reply_to: original.id, body: "@owner shared reply" });
+  expect(reply.status).toBe(201);
+  expect(reply.json.post).toMatchObject({ topic_id: id, group_id: "blue", author: "guest" });
+  expect(reply.json.held_for).toEqual(["owner"]);
+  expect(reply.json.delivered_to).toEqual([]);
+  expect((await post({ topic_id: id, group_id: "red", body: "wrong owner" })).status).toBe(400);
+  expect((await post({ reply_to: 999, body: "missing" })).status).toBe(400);
+  expect((await post({ group_id: "new", body: "shared new" })).json.topic).toMatchObject({ group_id: "new" });
+  expect(env.store.getGroup("new")).toBeTruthy();
+  expect((await post({ body: "shared red" })).json.topic).toMatchObject({ group_id: "red" });
+  expect(env.store.getSession("guest")?.group_id).toBe("red");
+  expect((await get("/api/topics")).json.topics).toMatchObject([{ group_id: "red" }]);
+  expect((await get("/api/topics?all=1")).json.topics).toHaveLength(3);
+  expect((await get("/api/topics?group=red&all=1")).status).toBe(400);
+  expect((await get("/api/topics?session_id=owner")).status).toBe(403);
+  expect((await get("/api/posts?unread_for=owner")).status).toBe(403);
+  expect((await get("/api/posts/search?q=shared")).json.posts).toHaveLength(1);
+  expect((await get("/api/posts/search?q=hare")).json.posts).toHaveLength(1);
+  expect((await get("/api/posts/search?q=shared&all=1")).json.posts).toHaveLength(4);
+  expect((await get("/api/posts?unread_for=guest")).json.posts).toMatchObject([{ group_id: "red" }]);
+  expect((await get(`/api/posts?topic_id=${id}&unread_for=guest`)).json.posts).toHaveLength(2);
+  expect((await get("/api/posts?group=blue&unread_for=guest&limit=1")).json.posts).toMatchObject([{ author: "owner" }]);
+  expect((await get("/api/posts?all=1&unread_for=guest")).json.posts).toMatchObject([{ group_id: "blue" }, { group_id: "new" }]);
+  expect((await get("/api/posts?all=1&unread_for=guest")).json.posts).toEqual([]);
+});
+
+test("CLI uses the selected session for board scope and never substitutes admin for a missing token", async () => {
+  const env = await setupEnv();
+  async function cli(...args: string[]) {
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), "--json", ...args], {
+      env: { NEST_URL: env.baseUrl, NEST_HOME: env.dir },
+      stdout: "pipe", stderr: "pipe",
+    });
+    const [code, out, err] = await Promise.all([
+      child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+    ]);
+    return { code, out, err };
+  }
+  expect((await cli("register", "--id", "writer", "--group", "lab", "--mode", "passive")).code).toBe(0);
+  const writer = (...args: string[]) => cli("--as", "writer", ...args);
+  const local = await writer("post", "local");
+  expect(JSON.parse(local.out).post).toMatchObject({ author: "writer", group_id: "lab" });
+  const other = await writer("post", "--group", "archive", "external");
+  const topic = JSON.parse(other.out).post.topic_id;
+  expect(JSON.parse((await writer("topics")).out).topics).toHaveLength(1);
+  expect(JSON.parse((await writer("read", "--topic", String(topic))).out).posts).toHaveLength(1);
+  expect(JSON.parse((await writer("search", "external", "--all")).out).posts).toHaveLength(1);
+  expect((await writer("topics", "--all", "--group", "lab")).code).toBe(1);
+  expect((await writer("daemon", "stop")).code).toBe(1);
+  expect((await writer("mcp", "stop")).code).toBe(1);
+  expect((await writer("group", "set", "lab", "--monitor-on")).code).toBe(1);
+  expect((await cli("--as", "missing", "group", "set", "lab", "--monitor-on")).code).toBe(1);
+  expect(env.store.getGroup("lab")?.monitor_enabled).toBe(false);
 });

@@ -12,11 +12,9 @@ export type StopOutcomeKind =
   | "stop_failed";
 export type TrustTier = "human" | "standard" | "untrusted";
 
-export interface SessionStopResult {
-  session_id: string;
-  outcome: StopOutcomeKind;
-  reason?: string;
-}
+export type SessionStopResult =
+  | { session_id: string; outcome: "stopped" }
+  | { session_id: string; outcome: Exclude<StopOutcomeKind, "stopped">; reason: string };
 
 export interface PublicEnvironmentView {
   name: string;
@@ -92,14 +90,6 @@ export interface HostConfig {
   harnesses?: string[];
 }
 
-export interface HostResources {
-  cpu_load_1m: number;
-  cpu_cores: number;
-  mem_total_gb: number;
-  mem_free_gb: number;
-  power: string | null;
-}
-
 export interface HostReport {
   name: string;
   endpoint: string | null;
@@ -115,7 +105,6 @@ export interface HostReport {
   };
   last_seen_at: string | null;
   error?: string;
-  resources?: HostResources | null;
 }
 
 export interface HarnessConfig {
@@ -187,7 +176,6 @@ export interface SessionRecord {
   stop_outcome: StopOutcomeKind | null;
   trust_tier: TrustTier;
   created_by: string;
-  spawn_depth: number;
   last_read_seq: number;
   last_activity_at: string;
   created_at: string;
@@ -196,8 +184,6 @@ export interface SessionRecord {
 
 export interface GroupRecord {
   id: string;
-  max_sessions: number;
-  max_spawn_depth: number;
   stopped: boolean;
   monitor_enabled: boolean;
   last_activity_seq: number;
@@ -254,6 +240,7 @@ export interface UsageResponse {
 }
 
 export interface TopicRecord {
+  group_id: string;
   id: number;
   title: string;
   author: string;
@@ -264,6 +251,7 @@ export interface TopicRecord {
 }
 
 export interface PostRecord {
+  group_id: string;
   id: number;
   topic_id: number;
   topic_title?: string;
@@ -351,4 +339,4 @@ export interface DeliverResult {
 }
 
 export const MONITOR_REVALUATION_PROMPT =
-  "グループの作業が止まりました。目的に照らして残作業や新たに取り組む価値のある作業を判断し、なければ終了してください。";
+  "The group is idle. Consider its goal and decide whether any work remains or new work is worthwhile. If there is none, finish.";

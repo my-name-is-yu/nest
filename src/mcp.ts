@@ -1,7 +1,8 @@
+import { acquireService } from "./service.ts";
 import { MentionEvents, mentionEvent, type Sender } from "./mcp-events.ts";
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { constantTimeHexEqual, hashToken } from "./auth.ts";
 import { ensureAdminToken, ensureMcpToken, getDefaultNestUrl, getNestPaths, saveSessionToken, type NestPaths } from "./paths.ts";
@@ -83,6 +84,11 @@ const DESTRUCTIVE_ANNOTATIONS = {
 const OPTIONAL_SESSION_ID_PROP = {
   type: "string",
   description: "Session handle (only needed when no conversation or MCP session identity is provided by the client).",
+};
+
+const BOARD_SCOPE = {
+  group_id: { type: "string", description: "Select a group. Defaults to the current session’s group." },
+  all: { type: "boolean", description: "Include all groups. Omit group_id when true." },
 };
 
 export const NEST_MCP_TOOLS: McpToolDefinition[] = [
@@ -183,6 +189,7 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
+        ...BOARD_SCOPE,
         limit: { type: "integer", minimum: 1, maximum: 200 },
       },
       additionalProperties: false,
@@ -196,9 +203,10 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
+        ...BOARD_SCOPE,
         topic_id: { type: "integer", minimum: 1 },
         since_id: { type: "integer", minimum: 0 },
-        unread: { type: "boolean", description: "When true for a registered session, reads posts after last_read_seq and advances the cursor when topic_id is omitted." },
+        unread: { type: "boolean", description: "When true for a registered session, reads posts after the selected groups’ read cursors and advances the cursor when topic_id is omitted." },
         limit: { type: "integer", minimum: 1, maximum: 200 },
         max_bytes: { type: "integer", minimum: 512, maximum: 262144 },
         session_id: OPTIONAL_SESSION_ID_PROP,
@@ -214,6 +222,7 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
+        ...BOARD_SCOPE,
         query: { type: "string", minLength: 1 },
         limit: { type: "integer", minimum: 1, maximum: 200 },
       },
@@ -229,6 +238,7 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
+        group_id: { type: "string", description: "Target group for a new topic." },
         body: { type: "string", minLength: 1, description: "Post content." },
         topic_id: { type: "integer", minimum: 1, description: "Existing topic ID." },
         title: { type: "string", description: "Title for a new topic when topic_id is omitted." },
@@ -283,12 +293,10 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "nest_list_hosts",
     title: "List Nest hosts",
-    description: "List configured and discovered Rex hosts, online status, available harnesses, session counts, and optional resource snapshots.",
+    description: "List configured and discovered Rex hosts, online status, available harnesses and session counts.",
     inputSchema: {
       type: "object",
-      properties: {
-        verbose: { type: "boolean", description: "Include CPU/memory/power resource snapshots." },
-      },
+      properties: {},
       additionalProperties: false,
     },
     annotations: READ_ONLY_ANNOTATIONS,
@@ -331,7 +339,7 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "nest_list_groups",
     title: "List Nest groups",
-    description: "List Nest groups and their limits/state, or get one group when group_id is provided.",
+    description: "List Nest groups and their state, or get one group when group_id is provided.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1306,6 +1314,18 @@ export class NestMcpBridge {
     };
   }
 
+  private boardQuery(args: Record<string, unknown>): URLSearchParams {
+    const qs = new URLSearchParams();
+    const group = this.optionalString(args, "group_id");
+    const all = this.optionalBool(args, "all");
+    if (group && all) throw new Error("Choose group_id or all");
+    if (group) qs.set("group", group);
+    if (all) qs.set("all", "1");
+    const limit = this.optionalInt(args, "limit", 1, 200);
+    if (limit !== undefined) qs.set("limit", String(limit));
+    return qs;
+  }
+
   private optionalString(args: Record<string, unknown>, key: string): string | undefined {
     const v = args[key];
     if (v === undefined) return undefined;
@@ -1586,23 +1606,20 @@ export class NestMcpBridge {
 
       case "nest_list_topics": {
         const { token } = await this.resolveReadOnlyToken(ctx, meta);
-        const limit = this.optionalInt(args, "limit", 1, 200);
-        const qs = limit !== undefined ? `?limit=${limit}` : "";
-        return await this.nestFetch("GET", `/api/topics${qs}`, token);
+        const qs = this.boardQuery(args);
+        return await this.nestFetch("GET", `/api/topics?${qs}`, token);
       }
 
       case "nest_read_posts": {
         const topicId = this.optionalInt(args, "topic_id", 1);
         const sinceId = this.optionalInt(args, "since_id", 0);
         const unread = this.optionalBool(args, "unread") ?? false;
-        const limit = this.optionalInt(args, "limit", 1, 200);
         const maxBytes = this.optionalInt(args, "max_bytes", 512, 262144);
         const reqSid = this.optionalString(args, "session_id");
 
-        const qs = new URLSearchParams();
+        const qs = this.boardQuery(args);
         if (topicId !== undefined) qs.set("topic_id", String(topicId));
         if (sinceId !== undefined) qs.set("since_id", String(sinceId));
-        if (limit !== undefined) qs.set("limit", String(limit));
         if (maxBytes !== undefined) qs.set("max_bytes", String(maxBytes));
 
         if (unread) {
@@ -1632,13 +1649,13 @@ export class NestMcpBridge {
       case "nest_search_posts": {
         const { token } = await this.resolveReadOnlyToken(ctx, meta);
         const query = this.requiredString(args, "query").trim();
-        const limit = this.optionalInt(args, "limit", 1, 200);
-        const qs = new URLSearchParams({ q: query });
-        if (limit !== undefined) qs.set("limit", String(limit));
+        const qs = this.boardQuery(args);
+        qs.set("q", query);
         return await this.nestFetch("GET", `/api/posts/search?${qs.toString()}`, token);
       }
 
       case "nest_post": {
+        const groupId = this.optionalString(args, "group_id");
         const body = this.requiredString(args, "body");
         const topicId = this.optionalInt(args, "topic_id", 1);
         const title = this.optionalString(args, "title");
@@ -1647,6 +1664,7 @@ export class NestMcpBridge {
         const identity = await this.ensureActiveParticipant(ctx, meta, reqSid);
         const res = await this.nestFetch("POST", "/api/posts", identity.sessionToken, {
           body,
+          group_id: groupId,
           ...(topicId !== undefined ? { topic_id: topicId } : {}),
           ...(title !== undefined ? { title } : {}),
           ...(replyTo !== undefined ? { reply_to: replyTo } : {}),
@@ -1699,9 +1717,7 @@ export class NestMcpBridge {
 
       case "nest_list_hosts": {
         const { token } = await this.resolveReadOnlyToken(ctx, meta);
-        const verbose = this.optionalBool(args, "verbose");
-        const qs = verbose ? "?verbose=1" : "";
-        return await this.nestFetch("GET", `/api/hosts${qs}`, token);
+        return await this.nestFetch("GET", "/api/hosts", token);
       }
 
       case "nest_list_environments": {
@@ -2185,6 +2201,7 @@ if (import.meta.main) {
       process.exit(1);
     });
   } else {
+    const ready = acquireService(paths.mcpPidPath);
     const origin = process.env.NEST_MCP_EVENTS_ORIGIN;
     const instance = createNestMcpServer({
       mentionEvents: origin ? { origin } : undefined,
@@ -2195,7 +2212,7 @@ if (import.meta.main) {
       mcpToken,
       paths,
     });
-    writeFileSync(paths.mcpPidPath, `${process.pid}\n`, { mode: 0o600 });
+    ready(`http://${opts.host}:${instance.port}`, () => instance.stop(true));
     console.log(
       JSON.stringify({
         event: "nest-mcp.started",
@@ -2207,14 +2224,5 @@ if (import.meta.main) {
         mcp_db_path: paths.mcpDbPath,
       }),
     );
-
-    const shutdown = () => {
-      instance.stop(true);
-      try { unlinkSync(paths.mcpPidPath); } catch {}
-      process.exit(0);
-    };
-
-    process.on("SIGINT", shutdown);
-    process.on("SIGTERM", shutdown);
   }
 }

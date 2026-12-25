@@ -1,7 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
-import { cpus, freemem, loadavg, totalmem } from "node:os";
 import { spawnSync } from "node:child_process";
-import type { EnvironmentConfig, HostConfig, HostResources } from "./types.ts";
+import type { EnvironmentConfig, HostConfig } from "./types.ts";
 
 export function isLoopbackUrl(rawUrl: string): boolean {
   try {
@@ -176,54 +175,4 @@ export class HostRegistry {
     this.cachedTailscaleIp = null;
     return null;
   }
-}
-
-/** Pull-only local host resource snapshot (zero background daemon). */
-export function collectLocalResources(): HostResources {
-  const cpuCores = cpus().length || 1;
-  const load1m = Math.round((loadavg()[0] ?? 0) * 100) / 100;
-  const totalGb = Math.round((totalmem() / 1024 ** 3) * 10) / 10;
-
-  let freeBytes = freemem();
-  if (process.platform === "darwin") {
-    try {
-      const vm = spawnSync("vm_stat", [], { encoding: "utf8", timeout: 2000 });
-      if (vm.status === 0) {
-        const pageMatch = vm.stdout.match(/page size of (\d+) bytes/i);
-        const pageSize = pageMatch ? Number(pageMatch[1]) : 16384;
-        const readPages = (label: string) => {
-          const m = vm.stdout.match(new RegExp(`${label}:\\s+(\\d+)`, "i"));
-          return m ? Number(m[1]) : 0;
-        };
-        const availablePages =
-          readPages("Pages free") + readPages("Pages inactive") + readPages("Pages speculative");
-        if (availablePages > 0) freeBytes = availablePages * pageSize;
-      }
-    } catch {}
-  }
-  const freeGb = Math.round((freeBytes / 1024 ** 3) * 10) / 10;
-
-  let power: string | null = null;
-  if (process.platform === "darwin") {
-    try {
-      const pm = spawnSync("pmset", ["-g", "batt"], { encoding: "utf8", timeout: 2000 });
-      if (pm.status === 0) {
-        const firstLine = pm.stdout.split("\n")[0] || "";
-        const pct = pm.stdout.match(/(\d+)%/);
-        if (firstLine.includes("AC Power")) {
-          power = pct ? `AC (${pct[1]}%)` : "AC";
-        } else if (firstLine.includes("Battery Power")) {
-          power = pct ? `Battery ${pct[1]}%` : "Battery";
-        }
-      }
-    } catch {}
-  }
-
-  return {
-    cpu_load_1m: load1m,
-    cpu_cores: cpuCores,
-    mem_total_gb: totalGb,
-    mem_free_gb: freeGb,
-    power,
-  };
 }
