@@ -1,7 +1,17 @@
 import { existsSync, readFileSync } from "node:fs";
 import { cpus, freemem, loadavg, totalmem } from "node:os";
 import { spawnSync } from "node:child_process";
-import type { HostConfig, HostResources } from "./types.ts";
+import type { EnvironmentConfig, HostConfig, HostResources } from "./types.ts";
+
+export function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    const h = u.hostname.toLowerCase();
+    return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]" || h === "0.0.0.0";
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Declarative Host registry combining:
@@ -78,21 +88,76 @@ export class HostRegistry {
     return [...this.configs.values()];
   }
 
-  /** Resolve the Nest API URL that agents running on `host` should call back to. */
-  resolveNestUrl(host: HostConfig, localUrl: string, publicUrl?: string | null): string {
-    if (host.nest_url) return host.nest_url.replace(/\/+$/, "");
-    if (host.endpoint === null) return localUrl.replace(/\/+$/, "");
-    if (publicUrl) return publicUrl.replace(/\/+$/, "");
+  /** Resolve the Nest API URL that agents running on `host` (and optional `env`) should call back to. */
+  resolveNestUrl(
+    host: HostConfig,
+    localUrl: string,
+    publicUrl?: string | null,
+    envConfig?: EnvironmentConfig | null,
+  ): string {
+    const eff = this.resolveEffectiveNestUrl(host, envConfig, localUrl, publicUrl);
+    return eff.url ?? localUrl.replace(/\/+$/, "");
+  }
+
+  /**
+   * Resolve callback URL and reachability across both Host and Environment axes.
+   * For non-local environments (e.g. Codex Cloud running from a local Rex host),
+   * prefers env.nest_url -> publicUrl -> non-loopback host.nest_url / localUrl,
+   * and explicitly reports callbackReachable=false instead of falsely claiming 127.0.0.1 works in Cloud.
+   */
+  resolveEffectiveNestUrl(
+    host: HostConfig,
+    envConfig: EnvironmentConfig | null | undefined,
+    localUrl: string,
+    publicUrl?: string | null,
+  ): { url: string | null; callbackReachable: boolean; note?: string } {
+    const clean = (u?: string | null) => (u ? u.trim().replace(/\/+$/, "") : "");
+    const isNonLocalEnv = Boolean(envConfig && envConfig.kind !== "local");
+
+    if (isNonLocalEnv) {
+      if (clean(envConfig?.nest_url)) {
+        const u = clean(envConfig!.nest_url);
+        return {
+          url: u,
+          callbackReachable: !isLoopbackUrl(u),
+          ...(isLoopbackUrl(u)
+            ? { note: `Environment "${envConfig!.name}" nest_url (${u}) is loopback and unreachable from ${envConfig!.kind}` }
+            : {}),
+        };
+      }
+      if (clean(publicUrl) && !isLoopbackUrl(clean(publicUrl))) {
+        return { url: clean(publicUrl), callbackReachable: true };
+      }
+      if (clean(host.nest_url) && !isLoopbackUrl(clean(host.nest_url))) {
+        return { url: clean(host.nest_url), callbackReachable: true };
+      }
+      if (clean(localUrl) && !isLoopbackUrl(clean(localUrl))) {
+        return { url: clean(localUrl), callbackReachable: true };
+      }
+      return {
+        url: null,
+        callbackReachable: false,
+        note: `No non-loopback Nest URL configured for ${envConfig!.kind} environment "${envConfig!.name}" (start nestd with --public-url or set nest_url in environments.json)`,
+      };
+    }
+
+    if (clean(host.nest_url)) return { url: clean(host.nest_url), callbackReachable: true };
+    if (host.endpoint === null) return { url: clean(localUrl), callbackReachable: true };
+    if (clean(publicUrl)) return { url: clean(publicUrl), callbackReachable: true };
     try {
       const u = new URL(localUrl);
-      if (u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "0.0.0.0") {
+      if (isLoopbackUrl(localUrl)) {
         const tsIp = this.detectTailscaleIp();
         if (tsIp) {
-          return `${u.protocol}//${tsIp}${u.port ? `:${u.port}` : ""}`;
+          return {
+            url: `${u.protocol}//${tsIp}${u.port ? `:${u.port}` : ""}`,
+            callbackReachable: true,
+          };
         }
       }
     } catch {}
-    return localUrl.replace(/\/+$/, "");
+    const fallback = clean(localUrl);
+    return { url: fallback, callbackReachable: !isLoopbackUrl(fallback) };
   }
 
   private detectTailscaleIp(): string | null {

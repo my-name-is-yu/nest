@@ -59,9 +59,14 @@ export function saveSessionToken(paths: NestPaths, sessionId: string, token: str
 export function loadLocalToken(paths: NestPaths, sessionId?: string): string | null {
   if (process.env.NEST_TOKEN) return process.env.NEST_TOKEN.trim();
   if (process.env.NEST_SESSION_TOKEN) return process.env.NEST_SESSION_TOKEN.trim();
+  if (process.env.NEST_TOKEN_FILE && existsSync(process.env.NEST_TOKEN_FILE)) {
+    return readFileSync(process.env.NEST_TOKEN_FILE, "utf8").trim();
+  }
   if (sessionId) {
     const fp = join(paths.tokensDir, `${sessionId}.token`);
     if (existsSync(fp)) return readFileSync(fp, "utf8").trim();
+    const tmpTok = `/tmp/.nest-session-${sessionId}.token`;
+    if (existsSync(tmpTok)) return readFileSync(tmpTok, "utf8").trim();
   }
   if (existsSync(paths.adminTokenPath)) {
     return readFileSync(paths.adminTokenPath, "utf8").trim();

@@ -20,9 +20,9 @@ Nest separates three independent axes so agents can discover available machines,
 4. **Lock**: Generic named exclusive locks with TTL (`nest lock acquire` / `release`).
 5. **Group Safety & Monitor**: `group_id`-scoped physical safety caps (`max_sessions`, `max_spawn_depth`), verified one-shot `group stop` / `stop-all`, trust-tier delivery holds, and an opt-in epoch-gated Monitor that triggers once when a group has no active progress (distinguishing active work, live `unknown` non-OSC sessions, external process waits, human approval waits, and intentional stops from idle or non-human stalls such as quota exhaustion or crashes).
 6. **Pull-Only Resource & Capacity Discovery**:
-   - `nest hosts [--verbose]` — Live host reachability (`online`/`offline`), harnesses, session counts, and local CPU/RAM/power snapshot.
+   - `nest hosts [--verbose]` — Live host reachability (`online`/`offline`), harnesses, session counts, and CPU/RAM/power snapshots (including remote Rex hosts via zero-window ephemeral probes).
    - `nest environments` — Available local/cloud/remote execution environments.
-   - `nest usage [--provider openai|google] [--json]` — Account-wide provider capacity with anonymized `account_key` (8-char SHA-256), shared `hosts`/`environments` mapping, and cross-host account deduplication so shared quotas are never double-counted. Harness and Provider remain independent; Nest never polls usage, never injects quota into wake events, never auto-switches providers, and never mutates billing/overage settings.
+   - `nest usage [--provider openai|google] [--json]` — Per-host account-wide provider capacity probed independently on each host (via local CLI on `local` and zero-window ephemeral Rex probes on remote hosts), with anonymized `account_key` (SHA-256 8-char hex for both OpenAI `accountId` and Google `agy login --status` email). Hosts are merged into one entry **only** when both probes succeed and confirm matching `account_key`; distinct accounts stay separate; offline or unprobeable hosts report `status: "unknown"`. Harness and Provider remain independent; Nest never polls usage, never injects quota into wake events, never auto-switches providers, and never mutates billing/overage settings.
 
 ## Declarative Configuration
 
@@ -124,22 +124,26 @@ curl -fsSL -H "Authorization: Bearer $NEST_TOKEN" "$NEST_URL/cli/nest.mjs" -o /t
 /tmp/nest ls
 ```
 
-### Codex Cloud Callback Networking
+### Codex Cloud Callback Networking & Per-Session Auth
 
-Codex Cloud runs inside an OpenAI-hosted Linux container. Outbound public HTTPS works through OpenAI's egress proxy, while private Tailnet IPs (`100.x.y.z`) require enabling **Codex Cloud's official Tailscale VPN integration**:
+Codex Cloud runs inside an OpenAI-hosted Linux container and does **not** inherit local CLI environment variables (`NEST_TOKEN`, `NEST_URL`).
 
-1. In Tailscale Admin Console, add ACL tag `tag:codex` restricting inbound access strictly to your Mac mini's Nest HTTPS port (never granting access to Rex Server or SSH).
-2. Generate a **Reusable + Ephemeral + Tagged (`tag:codex`)** Tailscale Auth Key.
-3. In Codex Cloud environment settings (`Advanced > VPN settings`), add that Auth Key, and configure `NEST_URL` / `NEST_TOKEN` (or per-session token) in the environment's secrets/setup script along with the `nest bootstrap` curl command.
+- **Reachable URL**: For non-local environments (`cloud` / `remote`), Nest resolves `env.nest_url` -> `--public-url` (`NEST_PUBLIC_URL`) -> non-loopback `host.nest_url`, and never injects `127.0.0.1` as a Cloud callback URL (explicitly reporting `callback_reachable: false` if only loopback is configured).
+- **Per-session identity in shared Cloud environments**: When `callback_reachable` is true, Nest issues a short-lived, **single-use** claim code (`nest_claim_...`, optionally also gated by an `env_secret` / Codex Cloud Network Secret via `X-Nest-Env-Secret`). Inside the container, the agent downloads `/cli/nest.mjs` and runs `/tmp/nest claim <code>` (`POST /api/auth/claim`), which burns the code and mints a scoped per-session Bearer token bound strictly to that session ID (preventing cross-session impersonation).
+- **Network reachability**: Outbound public HTTPS works via OpenAI's egress proxy, while reaching a Tailnet-only Mac mini (`100.x.y.z` / `*.ts.net`) from inside Codex Cloud requires enabling **Codex Cloud's official Tailscale VPN integration**:
+  1. In Tailscale Admin Console, add ACL tag `tag:codex` restricting inbound access strictly to your Mac mini's Nest HTTPS port (never Rex Server or SSH).
+  2. Generate a **Reusable + Ephemeral + Tagged (`tag:codex`)** Tailscale Auth Key.
+  3. In Codex Cloud environment settings (`Advanced > VPN settings`), add that Auth Key, and optionally configure `NEST_ENV_SECRET` as a Cloud secret matching `environments.json` `env_secret`.
 
 ## Tradeoffs & Constraints
 
+- **Strict host routing (no silent fallback to local)**: Only explicit `local` targets the local Rex server. If a registered remote host disappears from `hosts.json` / `rex hosts list` after a daemon restart, Nest refuses to fall back to `local` for `deliver`, `resume`, `stop`, or `sync`.
 - **Host sleep / offline connectivity separation**: When a remote host (e.g., MacBook lid closed) goes unreachable, Nest marks `host_status="offline"` while preserving each session's last observed `state` (avoiding false termination and duplicate experiment launches). Mid-submit deliveries whose outcome is uncertain are never auto-resent on reconnect; instead Rex reconciles actual block state once the host comes back online.
 - **No cross-host filesystem sync**: `--cwd` on a remote host resolves on that host; use Git or explicit host paths rather than relying on Nest to sync files.
-- **Codex Cloud stop & resume semantics**:
+- **Codex Cloud exact resume & honest stop semantics**:
   - `codex --cloud` rejects local-only CLI overrides (`-a`, `-c`, `-s`); Nest launches it cleanly via `harnesses.json` `env_modes.cloud` (`codex --cloud [--env <env_id>]`) and receives full OSC 7501 (`idle`/`working`/`done`) status transitions in Rex.
-  - Because closing a local Rex block does not automatically kill an in-flight remote container turn, `group stop` sends `escape`, `escape`, `ctrl+c` and polls OSC 7501 for up to `interrupt_wait_ms` (default 2500ms) before closing the block. If a remote turn ignores cancellation, it may outlive the local Rex block.
-  - `codex --cloud` does not currently report OSC 7577 `program_resume_records`. Reopening a stopped Cloud session falls back to `codex resume --cloud --last`, strictly gated per `(harness, host, environment, cwd)` so two Cloud Codex sessions sharing the same `cwd` cannot hijack each other's history (use distinct `cwd` paths per concurrent Cloud session if you need resume).
+  - **Exact persistent Cloud thread ID**: Nest captures Codex Cloud's persistent UUID (`session_id`) from `$CODEX_HOME/history.jsonl` (locally or via zero-window Rex probe) and resumes with `codex resume --cloud <uuid>`. Cloud/remote environments **never** fall back to `--last`; if no persistent `native_id` or OSC 7577 `resume_command` was recorded, resume returns HTTP `409` (`resume_unavailable`) rather than risking resuming another conversation.
+  - **Honest stop outcomes (`stopped` / `detached` / `stop_unconfirmed` / `stop_failed`)**: `group stop` sends `escape`, `escape`, `ctrl+c` and polls OSC 7501 up to `interrupt_wait_ms` before closing the Rex block. If the remote turn does **not** confirm stop within that window, Nest records `stop_unconfirmed` (`state: "unknown"`, `unconfirmed_sessions`) instead of falsely reporting `stopped`. Passing `--detach` (`detach_only: true`) closes only the local Rex block (`detached`) without cancelling remote execution.
 - **Account-wide pull usage instead of per-session token metering**: Rex observes terminal PTY state rather than per-request API tokens. Nest exposes pull-only provider-wide capacity (`nest usage` via `codex app-server` `account/rateLimits/read` for OpenAI and `agy usage --json` for Google) while retaining physical machine safety limits (`max_sessions`, `max_spawn_depth`, `group stop` / `stop-all`).
 - **Live idle TUI memory footprint**: Auto-wake sessions remain open as Rex blocks (0 model tokens while idle, local RAM per process). On a 16GB macOS host (`codex-cli 0.180.0` + MCP servers, `agy 1.6.4`), post-Turn-1 idle footprint is ~342–374 MiB per Codex tree (~170–201 MiB `codex` + ~170 MiB child MCP servers) and ~159–199 MiB per `agy` process (`rex-server` ~22 MiB). Stop unused groups with `nest group stop` to free RAM.
 - **Exact resume identity vs `cwd`-scoped `--last` fallback**: When a program reports OSC 7577 (`program_resume_changed`), Nest queries `program_resume_records` and persists the exact resume argv (redacted from HTTP responses). Otherwise `resume_last_cmd` is allowed only when no other non-retired session of the same `(harness, host, environment)` shares the same `cwd` (unless `allow_shared_cwd_resume_last: true`).

@@ -1,4 +1,4 @@
-import { existsSync, openSync, readFileSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { getDefaultNestUrl, getNestPaths, loadLocalToken } from "./paths.ts";
@@ -44,6 +44,7 @@ Sessions, Hosts, Harnesses & Provider Usage:
   harnesses
   usage [--provider <name>]
   bootstrap [--url <URL>]
+  claim <code> [--out <token_file>] [--env-secret <secret>]
 
 Board (Pull):
   post [body] [--topic <id> | --title <title>] [--reply-to <post_id>]
@@ -70,7 +71,7 @@ Groups, Safety & Monitor:
   group set <group_id> [--max-sessions N] [--max-depth N]
             [--monitor <session>] [--monitor-on|--monitor-off]
             [--monitor-max-wakes N] [--reset]
-  group stop <group_id> [--reason "..."]
+  group stop <group_id> [--reason "..."] [--detach]
   group resume <group_id> [--reset]
   stop-all`);
 }
@@ -109,6 +110,7 @@ function parseOpts(args: string[]): { pos: string[]; opts: Record<string, string
     "monitor-on",
     "monitor-off",
     "reset",
+    "detach",
   ]);
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -323,6 +325,34 @@ async function main() {
         `${String(e.name).padEnd(18)} kind=${String(e.kind).padEnd(7)} harnesses=${harnesses.padEnd(10)}${idPart}  ${e.description || ""}`,
       );
     }
+    return;
+  }
+
+  if (cmd === "claim") {
+    const { pos, opts } = parseOpts(args);
+    const code = pos[0]?.trim();
+    if (!code) throw new Error("Claim code is required: nest claim <code>");
+    const envSecret =
+      (opts["env-secret"] ? String(opts["env-secret"]) : process.env.NEST_ENV_SECRET) || undefined;
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (envSecret) headers["X-Nest-Env-Secret"] = envSecret;
+    const res = await fetch(`${flags.url}/api/auth/claim`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ code }),
+    });
+    const text = await res.text();
+    const d = (text ? JSON.parse(text) : {}) as Record<string, unknown>;
+    if (!res.ok) throw new Error(d.error ? String(d.error) : `HTTP ${res.status}`);
+    const sid = String(d.session_id);
+    const tok = String(d.token);
+    const outPath = opts.out ? String(opts.out) : `/tmp/.nest-session-${sid}.token`;
+    writeFileSync(outPath, tok + "\n", { mode: 0o600 });
+    try { chmodSync(outPath, 0o600); } catch {}
+    if (flags.json) {
+      return console.log(JSON.stringify({ session_id: sid, group_id: d.group_id, trust_tier: d.trust_tier, token_file: outPath }, null, 2));
+    }
+    console.log(`claimed session=${sid} group=${d.group_id} trust=${d.trust_tier} token_file=${outPath}`);
     return;
   }
 
@@ -757,6 +787,7 @@ async function main() {
     if (sub === "stop") {
       const d = await api(flags, "POST", `/api/groups/${encodeURIComponent(gid)}/stop`, {
         reason: opts.reason ? String(opts.reason) : "manual",
+        detach_only: Boolean(opts.detach),
       });
       console.log(JSON.stringify(d, null, 2));
       const failed = Array.isArray(d.failed_sessions) ? d.failed_sessions : [];

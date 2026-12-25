@@ -70,6 +70,7 @@ class CloudMockRexRunner implements RexRunner {
   closedBlocks: { blockId: string; at: number }[] = [];
   statusPollsAfterInterrupt = 0;
   interruptStarted = false;
+  ignoreInterrupts = false;
   seq = 0;
 
   execSync(args: string[], opts?: { timeout?: number; input?: string }): RexExecResult {
@@ -129,7 +130,7 @@ class CloudMockRexRunner implements RexRunner {
       const blk = this.blocks.get(bid);
       if (!blk) return { status: 3, stdout: "", stderr: `Error: block target "${bid}" not found` };
       if (method === "program_status") {
-        if (this.interruptStarted) {
+        if (this.interruptStarted && !this.ignoreInterrupts) {
           this.statusPollsAfterInterrupt++;
           // Simulate Cloud turn taking 2 poll ticks (~500ms) after Escape+Ctrl-C to finish cancelling
           if (this.statusPollsAfterInterrupt >= 2) {
@@ -481,6 +482,230 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
     } finally {
       srv.stop(true);
       dispatcher.stop();
+      store.close();
+    }
+  });
+
+  test("Regression P1 #5 & P2 #6: Cloud NEST_URL prefers publicNestUrl (never 127.0.0.1), one-time per-session claim prevents impersonation & wakes local/remote peers, and unconfirmed/detach stops are reported truthfully", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nest-cloud-auth-stop-"));
+    cleanupDirs.push(dir);
+    const paths = getNestPaths(dir);
+    const adminToken = ensureAdminToken(paths);
+    const store = new NestStore(paths.dbPath);
+    const runner = new CloudMockRexRunner();
+
+    // Case A: Loopback-only daemon (NO publicNestUrl, NO env.nest_url) MUST NOT inject 127.0.0.1 into Cloud prompt
+    const loopbackDisp = new Dispatcher(store, paths, "http://127.0.0.1:7431", "/usr/local/bin/nest", {
+      rexRunner: runner,
+    });
+    (loopbackDisp.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).submitDelayMs = 0;
+    (loopbackDisp.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).verifySubmitDelayMs = 0;
+    await loopbackDisp.start();
+    const lbSpawn = await loopbackDisp.spawnSession(
+      { id: "cloud-loopback", group_id: "g-lb", harness: "codex", environment: "cloud", prompt: "test lb" },
+      { kind: "admin", trustTier: "human" },
+    );
+    expect(lbSpawn.callback_reachable).toBe(false);
+    expect(lbSpawn.callback_note).toContain("No non-loopback Nest URL");
+    expect(runner.sentInputs[0].text).not.toContain("127.0.0.1");
+    expect(runner.sentInputs[0].text).not.toContain("claim=");
+    loopbackDisp.stop();
+
+    // Case B: Daemon with publicNestUrl (and NO env.nest_url!) -> Cloud receives publicNestUrl + single-use claim code!
+    const runner2 = new CloudMockRexRunner();
+    const store2 = new NestStore(join(dir, "nest2.sqlite"));
+    const paths2 = getNestPaths(join(dir, "h2"));
+    const admin2 = ensureAdminToken(paths2);
+    const disp2 = new Dispatcher(store2, paths2, "http://127.0.0.1:0", "/usr/local/bin/nest", {
+      rexRunner: runner2,
+      publicNestUrl: "https://yumac-mini.tail940ec4.ts.net:8445",
+      extraEnvironments: {
+        "cloud:shared-team": {
+          kind: "cloud",
+          env_id: "env_shared_9",
+          env_secret: "net-secret-xyz",
+          interrupt_wait_ms: 400,
+        },
+      },
+    });
+    (disp2.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).submitDelayMs = 0;
+    (disp2.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).verifySubmitDelayMs = 0;
+    await disp2.start();
+
+    const srv2 = createNestServer({
+      store: store2,
+      dispatcher: disp2,
+      paths: paths2,
+      adminToken: admin2,
+      host: "127.0.0.1",
+      port: 0,
+    });
+    const base2 = `http://127.0.0.1:${srv2.port}`;
+    const adminHeaders = { Authorization: `Bearer ${admin2}`, "Content-Type": "application/json" };
+
+    try {
+      // Register an auto-wake local peer so we can test Cloud -> local wake!
+      await fetch(`${base2}/api/sessions/register`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          id: "mini-peer",
+          group_id: "g-shared",
+          host: "local",
+          harness: "codex",
+          mode: "attached",
+          transport: "rex",
+          rex_session_id: "session:mini-1",
+          rex_block_id: "block:mini-1",
+          state: "idle",
+        }),
+      });
+
+      // Spawn two Cloud sessions in the SAME shared environment
+      const sp1 = await fetch(`${base2}/api/sessions/spawn`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          id: "cloud-1",
+          group_id: "g-shared",
+          harness: "codex",
+          environment: "cloud:shared-team",
+          prompt: "worker 1",
+        }),
+      });
+      expect(sp1.status).toBe(201);
+      const sp1Body = (await sp1.json()) as { callback_reachable: boolean };
+      expect(sp1Body.callback_reachable).toBe(true);
+
+      const sp2 = await fetch(`${base2}/api/sessions/spawn`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          id: "cloud-2",
+          group_id: "g-shared",
+          harness: "codex",
+          environment: "cloud:shared-team",
+          prompt: "worker 2",
+        }),
+      });
+      expect(sp2.status).toBe(201);
+
+      const prompt1 = runner2.sentInputs[0].text;
+      const prompt2 = runner2.sentInputs[1].text;
+      expect(prompt1).toContain("url=https://yumac-mini.tail940ec4.ts.net:8445");
+      expect(prompt1).not.toContain("127.0.0.1");
+      const claim1 = prompt1.match(/claim=(nest_claim_[0-9a-f]+)/)?.[1]!;
+      const claim2 = prompt2.match(/claim=(nest_claim_[0-9a-f]+)/)?.[1]!;
+      expect(claim1).toBeTruthy();
+      expect(claim2).toBeTruthy();
+      expect(claim1).not.toBe(claim2);
+
+      // 1. Unused claim code can download portable /cli/nest.mjs
+      const cliDl = await fetch(`${base2}/cli/nest.mjs`, {
+        headers: { Authorization: `Bearer ${claim1}` },
+      });
+      expect(cliDl.status).toBe(200);
+      expect(await cliDl.text()).toContain("#!/usr/bin/env node");
+
+      // 2. Claim exchange requires X-Nest-Env-Secret when configured on environment
+      const badSecret = await fetch(`${base2}/api/auth/claim`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: claim1 }),
+      });
+      expect(badSecret.status).toBe(401);
+
+      // 3. Valid claim exchange returns per-session token bound to cloud-1, and burns claim1 (single-use!)
+      const okClaim1 = await fetch(`${base2}/api/auth/claim`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Nest-Env-Secret": "net-secret-xyz" },
+        body: JSON.stringify({ code: claim1 }),
+      });
+      expect(okClaim1.status).toBe(200);
+      const c1Data = (await okClaim1.json()) as { session_id: string; token: string };
+      expect(c1Data.session_id).toBe("cloud-1");
+      expect(c1Data.token.length).toBeGreaterThan(20);
+
+      // Replay MUST fail (401)
+      const replay = await fetch(`${base2}/api/auth/claim`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Nest-Env-Secret": "net-secret-xyz" },
+        body: JSON.stringify({ code: claim1 }),
+      });
+      expect(replay.status).toBe(401);
+
+      // 4. Per-session identity: cloud-1 can post as cloud-1 (waking @mini-peer) & spawn local child,
+      //    but CANNOT impersonate cloud-2 (HTTP 403)!
+      const c1Headers = { Authorization: `Bearer ${c1Data.token}`, "Content-Type": "application/json" };
+      const postOk = await fetch(`${base2}/api/posts`, {
+        method: "POST",
+        headers: c1Headers,
+        body: JSON.stringify({ title: "Cloud Findings", body: "@mini-peer Cloud-1 finished check" }),
+      });
+      expect(postOk.status).toBe(201);
+      const postData = (await postOk.json()) as { post: { author: string }; delivered_to: string[] };
+      expect(postData.post.author).toBe("cloud-1");
+      expect(postData.delivered_to).toContain("mini-peer");
+
+      const impersonate = await fetch(`${base2}/api/posts`, {
+        method: "POST",
+        headers: c1Headers,
+        body: JSON.stringify({ author: "cloud-2", title: "Spoof", body: "fake" }),
+      });
+      expect(impersonate.status).toBe(403);
+
+      // Cloud-1 can spawn a local session via Nest API
+      const cloudSpawnsLocal = await fetch(`${base2}/api/sessions/spawn`, {
+        method: "POST",
+        headers: c1Headers,
+        body: JSON.stringify({ id: "local-from-cloud", harness: "codex", prompt: "follow up locally" }),
+      });
+      expect(cloudSpawnsLocal.status).toBe(201);
+      expect(store2.getSession("local-from-cloud")?.created_by).toBe("cloud-1");
+
+      // 5. Honest stop confirmation: when Cloud turn ignores interrupts and stays working past interrupt_wait_ms,
+      //    stop MUST report stop_unconfirmed (NOT stopped!) and leave session state="unknown" with factual reason!
+      runner2.ignoreInterrupts = true;
+      const unconfStop = await fetch(`${base2}/api/groups/g-shared/stop`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ reason: "mid-turn-halt" }),
+      });
+      expect(unconfStop.status).toBe(200);
+      const uBody = (await unconfStop.json()) as {
+        stopped_sessions: string[];
+        unconfirmed_sessions: { session_id: string; reason: string }[];
+        stop_results: { session_id: string; outcome: string }[];
+      };
+      expect(uBody.stopped_sessions).toEqual(["local-from-cloud"]);
+      expect(uBody.unconfirmed_sessions.map((u) => u.session_id).sort()).toEqual(["cloud-1", "cloud-2"]);
+      expect(store2.getSession("cloud-1")?.state).toBe("unknown");
+      expect(store2.getSession("cloud-1")?.state_reason).toContain("stop_unconfirmed:");
+
+      // 6. Explicit detach_only closes Rex block without sending interrupt keys and reports detached
+      await fetch(`${base2}/api/groups/g-detach/resume`, { method: "POST", headers: adminHeaders, body: "{}" }).catch(() => {});
+      await fetch(`${base2}/api/sessions/spawn`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ id: "cloud-det", group_id: "g-detach", harness: "codex", environment: "cloud", prompt: "bg job" }),
+      });
+      const keysBeforeDetach = runner2.sentKeys.length;
+      const detResp = await fetch(`${base2}/api/groups/g-detach/stop`, {
+        method: "POST",
+        headers: adminHeaders,
+        body: JSON.stringify({ reason: "leave-running", detach_only: true }),
+      });
+      expect(detResp.status).toBe(200);
+      const detData = (await detResp.json()) as { detached_sessions: string[]; stopped_sessions: string[] };
+      expect(detData.detached_sessions).toEqual(["cloud-det"]);
+      expect(detData.stopped_sessions).toEqual([]);
+      expect(runner2.sentKeys.length).toBe(keysBeforeDetach); // NO interrupt keys sent!
+      expect(store2.getSession("cloud-det")?.state).toBe("unknown");
+      expect(store2.getSession("cloud-det")?.state_reason).toContain("detached:");
+    } finally {
+      srv2.stop(true);
+      disp2.stop();
+      store2.close();
       store.close();
     }
   });

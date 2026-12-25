@@ -19,7 +19,9 @@ import {
   type HarnessConfig,
   type HostConfig,
   type SessionRecord,
+  type SessionStopResult,
   type SpawnRequest,
+  type StopOutcomeKind,
 } from "./types.ts";
 
 export interface CustomTransportHandler {
@@ -319,23 +321,34 @@ export class Dispatcher {
   }
 
   private resolveSessionCliContext(session: SessionRecord): {
-    effectiveUrl: string;
+    effectiveUrl: string | null;
+    callbackReachable: boolean;
+    callbackNote?: string;
     effectiveCli: string;
     isRemoteHost: boolean;
     isNonLocalEnv: boolean;
   } {
-    const hostCfg = this.hosts.get(session.host) ?? { name: "local", endpoint: null };
+    const hostCfg = this.hosts.get(session.host) ?? {
+      name: session.host || "local",
+      endpoint: session.host && session.host !== "local" ? session.host : null,
+    };
     const envCfg = this.environments.resolve(session.environment);
     const isRemoteHost = hostCfg.endpoint !== null;
     const isNonLocalEnv = Boolean(envCfg && envCfg.kind !== "local");
-    const effectiveUrl =
-      envCfg?.nest_url || this.hosts.resolveNestUrl(hostCfg, this.nestUrl, this.publicNestUrl);
+    const urlInfo = this.hosts.resolveEffectiveNestUrl(hostCfg, envCfg, this.nestUrl, this.publicNestUrl);
     const effectiveCli = isNonLocalEnv
       ? (envCfg?.nest_bin || "nest")
       : isRemoteHost
         ? (hostCfg.nest_bin || "nest")
         : this.nestBin;
-    return { effectiveUrl, effectiveCli, isRemoteHost, isNonLocalEnv };
+    return {
+      effectiveUrl: urlInfo.url,
+      callbackReachable: urlInfo.callbackReachable,
+      callbackNote: urlInfo.note,
+      effectiveCli,
+      isRemoteHost,
+      isNonLocalEnv,
+    };
   }
 
   /**
@@ -347,12 +360,13 @@ export class Dispatcher {
       this.resolveSessionCliContext(session);
     const homePart =
       !isRemoteHost && !isNonLocalEnv && process.env.NEST_HOME ? `, home=${this.paths.home}` : "";
+    const urlPart = effectiveUrl ? `, url=${effectiveUrl}` : "";
     const mon = batch.find((d) => d.event?.type === "group.all_idle");
     const nonMon = batch.filter((d) => d.event?.type !== "group.all_idle");
 
     if (mon && nonMon.length === 0) {
       const p = mon.event!.payload;
-      return `[nest monitor] group=${p.group_id} epoch=${p.epoch_seq} (as=${session.id}, cli=${effectiveCli}, url=${effectiveUrl}${homePart}): ${MONITOR_REVALUATION_PROMPT}`;
+      return `[nest monitor] group=${p.group_id} epoch=${p.epoch_seq} (as=${session.id}, cli=${effectiveCli}${urlPart}${homePart}): ${MONITOR_REVALUATION_PROMPT}`;
     }
 
     if (nonMon.length === 1 && nonMon[0].event?.type === "session.init" && !mon) {
@@ -375,7 +389,7 @@ export class Dispatcher {
     });
 
     const summary = parts.join(" | ");
-    const base = `[nest event] ${summary} (session=${session.id}, url=${effectiveUrl}, cli=${effectiveCli}${homePart})`;
+    const base = `[nest event] ${summary} (session=${session.id}${urlPart}, cli=${effectiveCli}${homePart})`;
     if (mon) {
       const p = mon.event!.payload;
       return `${base} | [nest monitor] group=${p.group_id} epoch=${p.epoch_seq}: ${MONITOR_REVALUATION_PROMPT}`;
@@ -386,7 +400,14 @@ export class Dispatcher {
   async spawnSession(
     req: SpawnRequest,
     principal: AuthPrincipal,
-  ): Promise<{ session: SessionRecord; token: string; blocked_reason?: string }> {
+  ): Promise<{
+    session: SessionRecord;
+    token: string;
+    callback_reachable: boolean;
+    callback_note?: string;
+    claim_expires_at?: string;
+    blocked_reason?: string;
+  }> {
     const harnessCfg = this.harnesses.get(req.harness);
     if (!harnessCfg) {
       const available = this.harnesses.list().map((h) => h.name).join(", ");
@@ -470,18 +491,18 @@ export class Dispatcher {
     if (token) saveSessionToken(this.paths, session.id, token);
 
     // Purely factual identity header (NO workflow/coordination instructions!)
-    const effectiveUrl =
-      envCfg.nest_url || this.hosts.resolveNestUrl(hostCfg, this.nestUrl, this.publicNestUrl);
-    const effectiveCli = isNonLocalEnv
-      ? (envCfg.nest_bin || "nest")
-      : isRemote
-        ? (hostCfg.nest_bin || "nest")
-        : this.nestBin;
+    const cliCtx = this.resolveSessionCliContext(session);
     const homeFlag =
       !isRemote && !isNonLocalEnv && process.env.NEST_HOME ? ` home=${this.paths.home}` : "";
     const hostFlag = hostCfg.name !== "local" ? ` host=${hostCfg.name}` : "";
     const envFlag = environment !== "local" ? ` env=${environment}` : "";
-    const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag} url=${effectiveUrl} cli=${effectiveCli}${homeFlag}`;
+    const urlFlag = cliCtx.effectiveUrl ? ` url=${cliCtx.effectiveUrl}` : "";
+    const claimInfo =
+      isNonLocalEnv && cliCtx.callbackReachable
+        ? this.store.createSessionClaim(session.id, { envSecret: envCfg.env_secret })
+        : null;
+    const claimFlag = claimInfo ? ` claim=${claimInfo.code}` : "";
+    const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag}${urlFlag} cli=${cliCtx.effectiveCli}${claimFlag}${homeFlag}`;
     const fullPrompt = `${factualHeader} ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
 
     try {
@@ -521,6 +542,9 @@ export class Dispatcher {
       return {
         session: updated,
         token: token!,
+        callback_reachable: cliCtx.callbackReachable,
+        ...(cliCtx.callbackNote ? { callback_note: cliCtx.callbackNote } : {}),
+        ...(claimInfo ? { claim_expires_at: claimInfo.expires_at } : {}),
         ...(spawnRes.blocked_reason ? { blocked_reason: spawnRes.blocked_reason } : {}),
       };
     } catch (err) {
@@ -571,9 +595,10 @@ export class Dispatcher {
       this.resolveSessionCliContext(s);
     const homePart =
       !isRemoteHost && !isNonLocalEnv && process.env.NEST_HOME ? `, home=${this.paths.home}` : "";
+    const urlPart = effectiveUrl ? ` url=${effectiveUrl}` : "";
     const msg =
       prompt ||
-      `[nest event] resumed session=${s.id} url=${effectiveUrl} cli=${effectiveCli}${homePart}`;
+      `[nest event] resumed session=${s.id}${urlPart} cli=${effectiveCli}${homePart}`;
 
     const res = this.customHandler
       ? await this.customHandler.deliver(s, msg, [])
@@ -595,33 +620,47 @@ export class Dispatcher {
   async interruptGroupSessions(
     groupId: string,
     reason = "manual",
-  ): Promise<{ stopped: string[]; failed: { session_id: string; error: string }[] }> {
+    opts?: { detachOnly?: boolean },
+  ): Promise<{
+    stopped: string[];
+    detached: string[];
+    unconfirmed: { session_id: string; reason: string }[];
+    failed: { session_id: string; error: string }[];
+    stop_results: SessionStopResult[];
+  }> {
     const sessions = this.store.listSessions({ group_id: groupId });
     const stopped: string[] = [];
+    const detached: string[] = [];
+    const unconfirmed: { session_id: string; reason: string }[] = [];
     const failed: { session_id: string; error: string }[] = [];
+    const stopResults: SessionStopResult[] = [];
 
     for (const s of sessions) {
-      let ok = true;
+      let outcome: StopOutcomeKind = "stopped";
       let errMsg: string | undefined;
 
       if (this.customHandler?.stop) {
         const res = await this.customHandler.stop(s);
         if (res && res.ok === false) {
-          ok = false;
+          outcome = "stop_failed";
           errMsg = res.error || "custom stop failed";
         }
       } else if (s.transport === "rex") {
-        const res = await this.rex.stopSession(s);
-        if (!res.ok) {
-          ok = false;
-          errMsg = res.error || "rex block close failed";
-        }
+        const res = await this.rex.stopSession(s, opts);
+        outcome = res.outcome;
+        errMsg = res.error;
       }
 
       if (s.mode !== "managed") continue;
 
-      if (ok) {
-        const cur = this.store.getSession(s.id);
+      stopResults.push({
+        session_id: s.id,
+        outcome,
+        ...(errMsg ? { reason: errMsg } : {}),
+      });
+
+      const cur = this.store.getSession(s.id);
+      if (outcome === "stopped") {
         if (cur && cur.state !== "retired" && cur.state !== "stopped") {
           this.store.updateSession(
             s.id,
@@ -630,6 +669,41 @@ export class Dispatcher {
           );
         }
         stopped.push(s.id);
+      } else if (outcome === "detached") {
+        if (cur && cur.state !== "retired") {
+          this.store.updateSession(
+            s.id,
+            {
+              state: "unknown",
+              rex_session_id: null,
+              rex_block_id: null,
+              blocked_kind: null,
+              state_reason: `detached: local Rex block closed (${reason})`,
+            },
+            "system",
+          );
+        }
+        detached.push(s.id);
+      } else if (outcome === "stop_unconfirmed") {
+        const uReason = errMsg || "local Rex block closed without remote stop confirmation";
+        if (cur && cur.state !== "retired") {
+          this.store.updateSession(
+            s.id,
+            {
+              state: "unknown",
+              rex_session_id: null,
+              rex_block_id: null,
+              blocked_kind: null,
+              state_reason: `stop_unconfirmed: ${uReason}`,
+            },
+            "system",
+          );
+        }
+        unconfirmed.push({ session_id: s.id, reason: uReason });
+        this.store.emitRawEvent("session.stop_unconfirmed", "system", groupId, {
+          session_id: s.id,
+          reason: uReason,
+        });
       } else {
         const failReason = errMsg || "stop failed";
         failed.push({ session_id: s.id, error: failReason });
@@ -639,31 +713,43 @@ export class Dispatcher {
         });
       }
     }
-    return { stopped, failed };
+    return { stopped, detached, unconfirmed, failed, stop_results: stopResults };
   }
 
-  async stopGroup(groupId: string, reason = "manual") {
+  async stopGroup(groupId: string, reason = "manual", opts?: { detachOnly?: boolean }) {
     const res = this.store.stopGroup(groupId, reason);
-    const outcome = await this.interruptGroupSessions(groupId, reason);
+    const outcome = await this.interruptGroupSessions(groupId, reason, opts);
     return {
       ...res,
       stopped_sessions: outcome.stopped,
+      detached_sessions: outcome.detached,
+      unconfirmed_sessions: outcome.unconfirmed,
       failed_sessions: outcome.failed,
+      stop_results: outcome.stop_results,
     };
   }
 
   async stopAll(reason = "stop-all") {
     const groups = this.store.listGroups();
     const stopped: string[] = [];
+    const detached: { group_id: string; session_id: string }[] = [];
+    const unconfirmed: { group_id: string; session_id: string; reason: string }[] = [];
     const failed: { group_id: string; session_id: string; error: string }[] = [];
     for (const g of groups) {
       const r = await this.stopGroup(g.id, reason);
       stopped.push(g.id);
+      for (const sid of r.detached_sessions) detached.push({ group_id: g.id, session_id: sid });
+      for (const u of r.unconfirmed_sessions) unconfirmed.push({ group_id: g.id, ...u });
       for (const f of r.failed_sessions) {
         failed.push({ group_id: g.id, ...f });
       }
     }
-    return { stopped_groups: stopped, failed_sessions: failed };
+    return {
+      stopped_groups: stopped,
+      detached_sessions: detached,
+      unconfirmed_sessions: unconfirmed,
+      failed_sessions: failed,
+    };
   }
 
   syncAll(opts?: { host?: string; importRex?: boolean; groupId?: string }) {

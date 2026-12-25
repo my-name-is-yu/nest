@@ -220,10 +220,32 @@ ${locks
           });
         }
 
-        const principal = authenticate(req, url);
+        // ---- One-time Per-Session Claim Exchange (for Cloud/remote containers; no query-string secrets!) ----
+        if (method === "POST" && path === "/api/auth/claim") {
+          const body = await readJsonBody(req);
+          const code = String(body.code || "").trim();
+          const envSecret =
+            req.headers.get("x-nest-env-secret") ||
+            (body.env_secret ? String(body.env_secret) : undefined);
+          const { session, token } = cfg.store.exchangeSessionClaim(code, envSecret);
+          saveSessionToken(cfg.paths, session.id, token);
+          return jsonResp({
+            session_id: session.id,
+            group_id: session.group_id,
+            trust_tier: session.trust_tier,
+            token,
+          });
+        }
 
-        // ---- Portable Node/Bun CLI Bundle (for remote hosts & Cloud VMs; requires valid Bearer token) ----
+        // ---- Portable Node/Bun CLI Bundle (accepts valid Bearer token OR unused one-time claim code) ----
         if (method === "GET" && path === "/cli/nest.mjs") {
+          const authHeader = req.headers.get("authorization") || "";
+          const rawBearer = authHeader.toLowerCase().startsWith("bearer ")
+            ? authHeader.slice(7).trim()
+            : "";
+          if (!rawBearer || !cfg.store.isValidUnusedClaim(rawBearer)) {
+            authenticate(req, url);
+          }
           const script = getPortableCliBundle();
           return new Response(script, {
             status: 200,
@@ -233,6 +255,8 @@ ${locks
             },
           });
         }
+
+        const principal = authenticate(req, url);
 
         // ---- Harnesses, Hosts & Provider Usage (Pull-only) ----
         if (method === "GET" && path === "/api/harnesses") {
@@ -679,7 +703,11 @@ ${locks
           const gid = decodeURIComponent(grpAction[1]);
           if (grpAction[2] === "stop") {
             const body = await readJsonBody(req);
-            return jsonResp(await cfg.dispatcher.stopGroup(gid, String(body.reason || "manual")));
+            return jsonResp(
+              await cfg.dispatcher.stopGroup(gid, String(body.reason || "manual"), {
+                detachOnly: Boolean(body.detach_only),
+              }),
+            );
           }
           const body = await readJsonBody(req);
           const g = cfg.store.resumeGroup(gid, Boolean(body.reset_counters));

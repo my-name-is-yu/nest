@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
+import { randomBytes } from "node:crypto";
 import { chmodSync } from "node:fs";
 import { resolve } from "node:path";
-import { generateToken, hashToken, shouldHoldDelivery } from "./auth.ts";
+import { constantTimeHexEqual, generateToken, hashToken, shouldHoldDelivery } from "./auth.ts";
 import type {
   BlockedKind,
   DeliveryRecord,
@@ -151,6 +152,15 @@ export class NestStore {
         last_seen_at TEXT,
         last_error TEXT,
         updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS session_claims (
+        code_hash TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id),
+        env_secret_hash TEXT,
+        expires_at TEXT NOT NULL,
+        used_at TEXT,
+        created_at TEXT NOT NULL
       );
 
       CREATE INDEX IF NOT EXISTS idx_sessions_group ON sessions(group_id);
@@ -622,6 +632,105 @@ export class NestStore {
       .query(`SELECT * FROM sessions WHERE auth_token_hash = ?`)
       .get(h) as Record<string, unknown> | null;
     return row ? this.mapSession(row) : null;
+  }
+
+  /**
+   * Create a short-lived, single-use claim code bound strictly to one session (for Cloud/remote containers
+   * that do not inherit local CLI env vars and must establish per-session identity without sharing admin tokens).
+   */
+  createSessionClaim(
+    sessionId: string,
+    opts?: { ttlSeconds?: number; envSecret?: string | null },
+  ): { code: string; expires_at: string } {
+    const sess = this.getSession(sessionId);
+    if (!sess) throw new HttpError(404, `Session "${sessionId}" not found`);
+    const code = `nest_claim_${randomBytes(18).toString("hex")}`;
+    const codeHash = hashToken(code);
+    const envSecretHash = opts?.envSecret ? hashToken(opts.envSecret) : null;
+    const ttl = Math.max(30, Math.min(opts?.ttlSeconds ?? 900, 86400));
+    const createdAt = nowIso();
+    const expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
+    this.db
+      .query(
+        `INSERT INTO session_claims (code_hash, session_id, env_secret_hash, expires_at, used_at, created_at)
+         VALUES (?, ?, ?, ?, NULL, ?)`,
+      )
+      .run(codeHash, sessionId, envSecretHash, expiresAt, createdAt);
+    return { code, expires_at: expiresAt };
+  }
+
+  /** Check whether a claim code is currently unused and unexpired (without consuming it, e.g. for CLI bundle download). */
+  isValidUnusedClaim(rawCode: string): { session_id: string } | null {
+    if (!rawCode || !rawCode.startsWith("nest_claim_")) return null;
+    const h = hashToken(rawCode);
+    const row = this.db
+      .query(`SELECT session_id, expires_at, used_at FROM session_claims WHERE code_hash = ?`)
+      .get(h) as { session_id: string; expires_at: string; used_at: string | null } | null;
+    if (!row || row.used_at !== null) return null;
+    if (Date.parse(row.expires_at) <= Date.now()) return null;
+    return { session_id: row.session_id };
+  }
+
+  /**
+   * Atomically consume a single-use claim code and mint a fresh per-session scoped Bearer token.
+   * Rejects expired, replayed, or env-secret-mismatched requests with HTTP 401.
+   */
+  exchangeSessionClaim(
+    rawCode: string,
+    envSecret?: string | null,
+  ): { session: SessionRecord; token: string } {
+    const code = (rawCode || "").trim();
+    if (!code) throw new HttpError(401, "Missing claim code");
+    const h = hashToken(code);
+    let mintedToken = "";
+    let claimedSessionId = "";
+
+    const runTx = this.db.transaction(() => {
+      const row = this.db
+        .query(
+          `SELECT code_hash, session_id, env_secret_hash, expires_at, used_at
+           FROM session_claims WHERE code_hash = ?`,
+        )
+        .get(h) as {
+        code_hash: string;
+        session_id: string;
+        env_secret_hash: string | null;
+        expires_at: string;
+        used_at: string | null;
+      } | null;
+
+      if (!row) throw new HttpError(401, "Invalid claim code");
+      if (row.used_at !== null) throw new HttpError(401, "Claim code already used");
+      if (Date.parse(row.expires_at) <= Date.now()) throw new HttpError(401, "Claim code expired");
+      if (row.env_secret_hash) {
+        const provided = (envSecret || "").trim();
+        if (!provided || !constantTimeHexEqual(hashToken(provided), row.env_secret_hash)) {
+          throw new HttpError(401, "Invalid or missing environment secret (X-Nest-Env-Secret)");
+        }
+      }
+
+      const sess = this.getSession(row.session_id);
+      if (!sess || sess.state === "retired") {
+        throw new HttpError(401, "Target session is unavailable");
+      }
+
+      const now = nowIso();
+      this.db.query(`UPDATE session_claims SET used_at = ? WHERE code_hash = ?`).run(now, h);
+      mintedToken = generateToken();
+      const tokenHash = hashToken(mintedToken);
+      this.db
+        .query(`UPDATE sessions SET auth_token_hash = ?, updated_at = ? WHERE id = ?`)
+        .run(tokenHash, now, sess.id);
+      this.insertEventTx("session.claimed", sess.id, sess.group_id, {
+        session_id: sess.id,
+        environment: sess.environment,
+        host: sess.host,
+      });
+      claimedSessionId = sess.id;
+    });
+    runTx();
+
+    return { session: this.getSession(claimedSessionId)!, token: mintedToken };
   }
 
   getSessionByNativeId(harness: string, nativeId: string): SessionRecord | null {

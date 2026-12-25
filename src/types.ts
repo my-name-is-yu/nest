@@ -4,7 +4,14 @@ export type SessionState = "working" | "idle" | "blocked" | "unknown" | "stopped
 export type BlockedKind = "permission" | "question" | "auth" | "quota" | "error" | "other";
 export type HostStatus = "online" | "offline";
 export type EnvironmentKind = "local" | "cloud" | "remote";
+export type StopOutcomeKind = "stopped" | "detached" | "stop_unconfirmed" | "stop_failed";
 export type TrustTier = "human" | "standard" | "untrusted";
+
+export interface SessionStopResult {
+  session_id: string;
+  outcome: StopOutcomeKind;
+  reason?: string;
+}
 
 export interface EnvironmentConfig {
   name: string;
@@ -17,6 +24,8 @@ export interface EnvironmentConfig {
   nest_url?: string;
   /** Optional CLI command/path inside this environment (e.g. "/tmp/nest"). */
   nest_bin?: string;
+  /** Optional shared environment secret required alongside one-time per-session claim codes (e.g. Codex Cloud Network Secret). */
+  env_secret?: string;
   /** Grace period (ms) to wait after sending interrupt keys before closing a Rex block (cloud/remote). */
   interrupt_wait_ms?: number;
   description?: string;
