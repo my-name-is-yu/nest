@@ -616,6 +616,14 @@ test("Serve identity grants read-only board access exclusively over loopback", a
   expect(
     (await fetch(baseUrl + "/api/posts", { headers, method: "POST" })).status,
   ).toBe(401);
+  expect(feed).toContain('aria-current="page">Topics');
+  expect(feed).toContain(`<article class="topic"><h2><a href="/board?topic=${post.topic_id}`);
+  expect(feed).toContain(`href="/board?post=${reply.post.id}#p${reply.post.id}" title="Latest post"`);
+  expect(feed).toContain('href="/board?group=default"');
+  const matches = await (await fetch(url + "?q=Original", { headers })).text();
+  expect(matches).toContain('title="Matching post"');
+  const people = await (await fetch(url + "?people=1", { headers })).text();
+  expect(people).toContain('aria-current="page">Participants');
   expect(feed).toContain("Latest reply");
   expect(feed).toContain("1 reply");
   expect(feed).not.toContain(adminToken);
