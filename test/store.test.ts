@@ -284,13 +284,84 @@ describe("NestStore — 5 Primitives & Monitor", () => {
     const trig2 = store.evaluateMonitorCandidates();
     expect(trig2.length).toBe(1);
 
-    // Complete trig2, then manually stop group -> Monitor never fires again
+    // Stop group -> Monitor never fires again
     const batch2 = store.claimPendingBatch("mon");
     store.completeDeliveries(batch2.map((d) => d.id), "lab");
     store.updateSession("worker", { state: "working" });
     store.stopGroup("lab", "user done");
     store.updateSession("worker", { state: "idle" });
     expect(store.evaluateMonitorCandidates()).toEqual([]);
+    store.close();
+  });
+
+  test("Regression P1: external process.exited event consumes one-shot wait so Monitor fires automatically afterward", () => {
+    const store = new NestStore(":memory:");
+    store.registerSession({ id: "worker", group_id: "exp", harness: "codex", mode: "managed", transport: "codex_ws", state: "idle" });
+    store.registerSession({ id: "mon", group_id: "exp", harness: "agy", mode: "managed", transport: "agy_ephemeral", state: "idle" });
+    store.updateGroup("exp", { monitor_session_id: "mon", monitor_enabled: true });
+
+    // Subscribe to external experiment completion; Monitor stays dormant while experiment runs
+    store.addSubscription("worker", "process.exited", "train-job-9");
+    expect(store.evaluateMonitorCandidates()).toEqual([]);
+
+    // Experiment finishes -> emit process.exited (WITHOUT manual unsubscribe!)
+    const ext = store.emitTargetedEvent({
+      type: "process.exited",
+      source: "system",
+      source_trust_tier: "human",
+      filter_key: "train-job-9",
+      payload: { exit_code: 0 },
+    });
+    expect(ext.delivered_to).toEqual(["worker"]);
+    // One-shot subscription was consumed automatically
+    expect(store.listSubscriptions("worker")).toEqual([]);
+
+    // While delivery is pending/worker is working, Monitor still does not fire
+    expect(store.evaluateMonitorCandidates()).toEqual([]);
+    const b = store.claimPendingBatch("worker");
+    store.completeDeliveries(b.map((d) => d.id), "exp");
+    store.updateSession("worker", { state: "working" });
+    expect(store.evaluateMonitorCandidates()).toEqual([]);
+
+    // Worker finishes handling experiment result -> Monitor now fires automatically!
+    store.updateSession("worker", { state: "idle" });
+    const trig = store.evaluateMonitorCandidates();
+    expect(trig.length).toBe(1);
+    expect(trig[0].monitorSessionId).toBe("mon");
+    store.close();
+  });
+
+  test("Regression P1: group.all_idle never shares a batch with or swallows normal mention deliveries", () => {
+    const store = new NestStore(":memory:");
+    store.registerSession({ id: "worker", group_id: "lab", harness: "codex", mode: "managed", transport: "codex_ws", state: "idle" });
+    store.registerSession({ id: "mon", group_id: "lab", harness: "agy", mode: "managed", transport: "agy_ephemeral", state: "idle" });
+    store.updateGroup("lab", { monitor_session_id: "mon", monitor_enabled: true });
+
+    // Monitor fires and queues group.all_idle delivery to `mon`
+    const trig = store.evaluateMonitorCandidates();
+    expect(trig.length).toBe(1);
+
+    // Before `mon` drains, `worker` sends a normal `@mon` mention
+    store.createPost({
+      author: "worker",
+      author_trust_tier: "standard",
+      body: "@mon found a critical result in run 7",
+    });
+
+    // Claiming batch for `mon` MUST return ONLY the normal mention and cancel stale group.all_idle
+    const batch = store.claimPendingBatch("mon", 10);
+    expect(batch.length).toBe(1);
+    expect(batch[0].event?.type).toBe("mention");
+
+    const cancelled = store.listDeliveries({ status: "cancelled", target_session: "mon" });
+    expect(cancelled.length).toBe(1);
+    expect(cancelled[0].event?.type).toBe("group.all_idle");
+
+    // Once `mon` processes the mention and everything settles idle, Monitor re-evaluates cleanly!
+    store.completeDeliveries(batch.map((d) => d.id), "lab");
+    const trigAfter = store.evaluateMonitorCandidates();
+    expect(trigAfter.length).toBe(1);
+    expect(trigAfter[0].monitorSessionId).toBe("mon");
     store.close();
   });
 });

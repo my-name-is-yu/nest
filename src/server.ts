@@ -335,11 +335,12 @@ ${locks
         if (method === "POST" && resumeMatch) {
           const id = decodeURIComponent(resumeMatch[1]);
           const body = await readJsonBody(req);
-          const s = await cfg.dispatcher.resumeSession(
+          const res = await cfg.dispatcher.resumeSession(
             id,
+            principal,
             body.prompt ? String(body.prompt) : undefined,
           );
-          return jsonResp({ session: s });
+          return jsonResp(res);
         }
 
         if (method === "POST" && path === "/api/sync") {
@@ -484,6 +485,7 @@ ${locks
             String(body.event_type || ""),
             String(body.filter_key || ""),
           );
+          if (removed) cfg.dispatcher.scheduleDrain();
           return jsonResp({ removed });
         }
 

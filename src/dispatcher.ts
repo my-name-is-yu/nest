@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { canActAs, shouldHoldDelivery } from "./auth.ts";
 import { saveSessionToken, type NestPaths } from "./paths.ts";
 import { HttpError, NestStore } from "./store.ts";
 import {
@@ -27,7 +28,8 @@ export class Dispatcher {
 
   private draining = false;
   private drainScheduled = false;
-  private sweepTimer: ReturnType<typeof setInterval> | null = null;
+  private drainAgain = false;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private customHandler: CustomTransportHandler | null = null;
   private unsubStore: (() => void) | null = null;
 
@@ -74,6 +76,30 @@ export class Dispatcher {
         });
         this.scheduleDrain();
       },
+      onDeliverySettled: (sessionId, deliveryIds, outcome) => {
+        const s = this.store.getSession(sessionId);
+        if (!s || deliveryIds.length === 0) return;
+        if (outcome.status === "delivered") {
+          this.store.completeDeliveries(deliveryIds, s.group_id);
+        } else if (outcome.status === "cancelled") {
+          this.store.cancelDeliveries(deliveryIds, outcome.reason || "cancelled");
+        } else {
+          this.store.requeueOrFailDeliveries(
+            deliveryIds,
+            outcome.reason || "async delivery failed",
+            Boolean(outcome.permanent),
+          );
+          if (!outcome.permanent) this.scheduleRetry();
+        }
+      },
+      onSessionError: (sessionId, source, error, details) => {
+        const s = this.store.getSession(sessionId);
+        this.store.emitRawEvent("session.error", source, s?.group_id ?? null, {
+          session_id: sessionId,
+          error,
+          ...(details ?? {}),
+        });
+      },
       onActivityReady: () => {
         this.scheduleDrain();
       },
@@ -97,7 +123,9 @@ export class Dispatcher {
       if (
         ev.type === "mention" ||
         ev.type === "topic.updated" ||
+        ev.type === "session.resume" ||
         ev.type === "group.all_idle" ||
+        ev.type === "group.resumed" ||
         ev.type === "delivery.approved" ||
         ev.type === "session.state_changed" ||
         ev.type === "rex_block_exit" ||
@@ -108,17 +136,15 @@ export class Dispatcher {
       }
     });
 
-    // Safety sweep every 2s for deferred deliveries & quiet-window monitor checks (zero LLM polling)
-    this.sweepTimer = setInterval(() => this.scheduleDrain(), 2000);
     this.scheduleDrain();
 
     return { codex: codexOk, rex: rexOk };
   }
 
   stop(): void {
-    if (this.sweepTimer) {
-      clearInterval(this.sweepTimer);
-      this.sweepTimer = null;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
     }
     if (this.unsubStore) {
       this.unsubStore();
@@ -126,6 +152,18 @@ export class Dispatcher {
     }
     this.codex.stop();
     this.rex.stop();
+  }
+
+  private scheduleRetry(delayMs = 2000): void {
+    if (this.retryTimer) return;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      this.scheduleDrain();
+    }, delayMs);
+  }
+
+  hasRetryTimer(): boolean {
+    return this.retryTimer !== null;
   }
 
   scheduleDrain(): void {
@@ -138,8 +176,12 @@ export class Dispatcher {
   }
 
   async drainOnce(): Promise<void> {
-    if (this.draining) return;
+    if (this.draining) {
+      this.drainAgain = true;
+      return;
+    }
     this.draining = true;
+    let needsRetry = false;
     try {
       // 1. Drain pending deliveries per target session
       const targets = this.store.pendingTargetSessions();
@@ -162,9 +204,9 @@ export class Dispatcher {
           } else if (session.transport === "rex_tui") {
             result = await this.rex.deliver(session, text);
           } else if (session.transport === "agy_ephemeral") {
-            result = await this.agy.deliver(session, text);
+            result = await this.agy.deliver(session, text, ids);
           } else {
-            result = { status: "failed", reason: `Unsupported transport: ${session.transport}` };
+            result = { status: "failed", reason: `Unsupported transport: ${session.transport}`, permanent: true };
           }
         } catch (err) {
           result = { status: "failed", reason: String(err) };
@@ -172,7 +214,10 @@ export class Dispatcher {
 
         if (result.status === "delivered") {
           this.store.completeDeliveries(ids, session.group_id);
+        } else if (result.status === "accepted") {
+          // Delivery stays 'delivering' until adapter invokes onDeliverySettled upon turn completion
         } else if (result.status === "deferred") {
+          needsRetry = true;
           // Put back to pending without burning retry count
           const tx = this.store.db.transaction(() => {
             for (const id of ids) {
@@ -185,7 +230,12 @@ export class Dispatcher {
           });
           tx();
         } else {
-          this.store.requeueOrFailDeliveries(ids, result.reason || "delivery error", false);
+          this.store.requeueOrFailDeliveries(
+            ids,
+            result.reason || "delivery error",
+            Boolean(result.permanent),
+          );
+          if (!result.permanent) needsRetry = true;
         }
       }
 
@@ -199,6 +249,11 @@ export class Dispatcher {
       }
     } finally {
       this.draining = false;
+      if (needsRetry) this.scheduleRetry();
+      if (this.drainAgain) {
+        this.drainAgain = false;
+        this.scheduleDrain();
+      }
     }
   }
 
@@ -209,12 +264,14 @@ export class Dispatcher {
   formatDeliveryPayload(session: SessionRecord, batch: DeliveryRecord[]): string {
     const homePart = process.env.NEST_HOME ? `, home=${this.paths.home}` : "";
     const mon = batch.find((d) => d.event?.type === "group.all_idle");
-    if (mon) {
+    const nonMon = batch.filter((d) => d.event?.type !== "group.all_idle");
+
+    if (mon && nonMon.length === 0) {
       const p = mon.event!.payload;
       return `[nest monitor] group=${p.group_id} epoch=${p.epoch_seq} (as=${session.id}, cli=${this.nestBin}, url=${this.nestUrl}${homePart}): ${MONITOR_REVALUATION_PROMPT}`;
     }
 
-    const parts = batch.map((d) => {
+    const parts = nonMon.map((d) => {
       const ev = d.event!;
       const p = ev.payload;
       if (ev.type === "mention") {
@@ -227,7 +284,12 @@ export class Dispatcher {
     });
 
     const summary = parts.join(" | ");
-    return `[nest event] ${summary} (session=${session.id}, url=${this.nestUrl}, cli=${this.nestBin}${homePart})`;
+    const base = `[nest event] ${summary} (session=${session.id}, url=${this.nestUrl}, cli=${this.nestBin}${homePart})`;
+    if (mon) {
+      const p = mon.event!.payload;
+      return `${base}\n[nest monitor] group=${p.group_id} epoch=${p.epoch_seq} (as=${session.id}, cli=${this.nestBin}, url=${this.nestUrl}${homePart}): ${MONITOR_REVALUATION_PROMPT}`;
+    }
+    return base;
   }
 
   async spawnSession(
@@ -327,20 +389,57 @@ export class Dispatcher {
     }
   }
 
-  async resumeSession(sessionId: string, prompt?: string): Promise<SessionRecord> {
+  async resumeSession(
+    sessionId: string,
+    principal: AuthPrincipal,
+    prompt?: string,
+  ): Promise<{ session: SessionRecord; queued?: boolean }> {
     const s = this.store.getSession(sessionId);
     if (!s) throw new HttpError(404, `Session "${sessionId}" not found`);
     if (s.state === "retired") throw new HttpError(400, `Session "${sessionId}" is retired`);
+
+    // Enforce the same trust-tier boundary as message delivery (prevent confused-deputy escalation via resume)
+    if (shouldHoldDelivery(principal.trustTier, s.trust_tier)) {
+      throw new HttpError(
+        403,
+        `Trust tier "${principal.trustTier}" cannot resume higher-trust session "${s.id}" (${s.trust_tier})`,
+      );
+    }
+
     const g = this.store.getGroup(s.group_id)!;
     if (g.stopped) throw new HttpError(409, `Group "${s.group_id}" is stopped`);
-
-    const msg =
-      prompt ||
-      `[nest event] resumed session=${s.id} url=${this.nestUrl} cli=${this.nestBin}`;
+    if (g.max_deliveries > 0 && g.deliveries_used >= g.max_deliveries) {
+      throw new HttpError(429, `Group "${s.group_id}" reached max_deliveries (${g.max_deliveries})`);
+    }
+    if (g.max_tokens > 0 && g.tokens_used >= g.max_tokens) {
+      throw new HttpError(429, `Group "${s.group_id}" reached max_tokens (${g.max_tokens})`);
+    }
 
     if (s.transport === "none") {
-      return this.store.updateSession(s.id, { state: "idle" }, "human");
+      if (!canActAs(principal, s.id)) {
+        throw new HttpError(403, `Cannot resume passive session "${s.id}" as "${principal.sessionId}"`);
+      }
+      return { session: this.store.updateSession(s.id, { state: "idle" }, principal.sessionId || "human") };
     }
+
+    // Non-admin peer resumes route through the unified event/delivery pipeline so attribution,
+    // audit trail, budget accounting, and retry semantics stay 100% consistent.
+    if (principal.kind === "session") {
+      this.store.emitTargetedEvent({
+        type: "session.resume",
+        source: principal.sessionId!,
+        source_trust_tier: principal.trustTier,
+        target_session: s.id,
+        payload: prompt ? { prompt } : {},
+      });
+      await this.drainOnce();
+      return { session: this.store.getSession(s.id)!, queued: true };
+    }
+
+    const homePart = process.env.NEST_HOME ? `, home=${this.paths.home}` : "";
+    const msg =
+      prompt ||
+      `[nest event] resumed session=${s.id} url=${this.nestUrl} cli=${this.nestBin}${homePart}`;
 
     let res: DeliverResult;
     if (this.customHandler) {
@@ -355,7 +454,11 @@ export class Dispatcher {
     if (res.status === "failed") {
       throw new HttpError(502, `Resume failed: ${res.reason}`);
     }
-    return this.store.getSession(s.id)!;
+    if (res.status === "deferred") {
+      throw new HttpError(409, `Resume deferred: ${res.reason}`);
+    }
+    this.store.emitRawEvent("session.resumed", "human", s.group_id, { session_id: s.id });
+    return { session: this.store.getSession(s.id)! };
   }
 
   async interruptGroupSessions(groupId: string): Promise<void> {

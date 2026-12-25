@@ -29,6 +29,7 @@ export class HttpError extends Error {
 
 const HANDLE_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 const RESERVED_HANDLES = new Set(["all", "system", "admin", "monitor", "nest"]);
+const ONE_SHOT_WAIT_EVENTS = new Set(["process.exited", "rex_block_exit"]);
 
 export function validateHandle(id: string): string {
   const clean = id.trim().toLowerCase();
@@ -1137,6 +1138,12 @@ export class NestStore {
           .query(`SELECT session_id FROM subscriptions WHERE event_type = ? AND filter_key = ?`)
           .all(input.type, input.filter_key) as { session_id: string }[];
         for (const s of subs) targets.add(s.session_id);
+        // Consume one-shot external completion waits once their exit event fires so Monitor is not permanently blocked
+        if (subs.length > 0 && ONE_SHOT_WAIT_EVENTS.has(input.type)) {
+          this.db
+            .query(`DELETE FROM subscriptions WHERE event_type = ? AND filter_key = ?`)
+            .run(input.type, input.filter_key);
+        }
       }
 
       const firstTarget = [...targets][0];
@@ -1309,7 +1316,87 @@ export class NestStore {
       });
       if (pending.length === 0) return;
 
-      for (const d of pending) {
+      // Never mix group.all_idle Monitor notifications with normal events in the same batch!
+      const normal = pending.filter((d) => d.event?.type !== "group.all_idle");
+      const monitors = pending.filter((d) => d.event?.type === "group.all_idle");
+
+      let toClaim: DeliveryRecord[] = [];
+      if (normal.length > 0) {
+        // Real event arrived: cancel any stale queued group.all_idle monitor deliveries and let Monitor re-evaluate later
+        if (monitors.length > 0) {
+          for (const m of monitors) {
+            this.db
+              .query(
+                `UPDATE deliveries SET status = 'cancelled', last_error = 'superseded by normal event' WHERE id = ?`,
+              )
+              .run(m.id);
+            const monGroupId = m.event?.group_id;
+            if (monGroupId) {
+              this.db
+                .query(
+                  `UPDATE groups SET monitor_wakes_without_work = MAX(0, monitor_wakes_without_work - 1), updated_at = ? WHERE id = ?`,
+                )
+                .run(nowIso(), monGroupId);
+            }
+          }
+        }
+        toClaim = normal;
+      } else if (monitors.length > 0) {
+        // Claim only the newest group.all_idle delivery (cancel any older duplicates),
+        // and verify the monitored group is still all-idle before waking Monitor.
+        const latest = monitors[monitors.length - 1];
+        for (const dup of monitors.slice(0, -1)) {
+          this.db
+            .query(
+              `UPDATE deliveries SET status = 'cancelled', last_error = 'superseded by newer monitor trigger' WHERE id = ?`,
+            )
+            .run(dup.id);
+        }
+        const monGroupId = latest.event?.group_id;
+        let stillAllIdle = true;
+        if (monGroupId) {
+          const mg = this.getGroup(monGroupId);
+          const activeCount = (
+            this.db
+              .query(
+                `SELECT COUNT(*) AS c FROM sessions WHERE group_id = ? AND state IN ('working', 'blocked')`,
+              )
+              .get(monGroupId) as { c: number }
+          ).c;
+          const otherPending = (
+            this.db
+              .query(
+                `SELECT COUNT(*) AS c FROM deliveries d
+                 JOIN events e ON e.seq = d.event_seq
+                 WHERE d.status IN ('pending', 'delivering')
+                   AND e.type != 'group.all_idle'
+                   AND d.target_session IN (SELECT id FROM sessions WHERE group_id = ?)`,
+              )
+              .get(monGroupId) as { c: number }
+          ).c;
+          if (!mg || mg.stopped || !mg.monitor_enabled || activeCount > 0 || otherPending > 0) {
+            stillAllIdle = false;
+          }
+        }
+        if (!stillAllIdle) {
+          this.db
+            .query(
+              `UPDATE deliveries SET status = 'cancelled', last_error = 'group no longer all-idle' WHERE id = ?`,
+            )
+            .run(latest.id);
+          if (monGroupId) {
+            this.db
+              .query(
+                `UPDATE groups SET monitor_wakes_without_work = MAX(0, monitor_wakes_without_work - 1), updated_at = ? WHERE id = ?`,
+              )
+              .run(nowIso(), monGroupId);
+          }
+          return;
+        }
+        toClaim = [latest];
+      }
+
+      for (const d of toClaim) {
         this.db
           .query(`UPDATE deliveries SET status = 'delivering', attempts = attempts + 1 WHERE id = ?`)
           .run(d.id);
@@ -1367,6 +1454,18 @@ export class NestStore {
         this.db
           .query(`UPDATE deliveries SET status = ?, last_error = ? WHERE id = ?`)
           .run(nextStatus, error.slice(0, 500), id);
+      }
+    });
+    tx();
+  }
+
+  cancelDeliveries(ids: number[], reason: string): void {
+    if (ids.length === 0) return;
+    const tx = this.db.transaction(() => {
+      for (const id of ids) {
+        this.db
+          .query(`UPDATE deliveries SET status = 'cancelled', last_error = ? WHERE id = ?`)
+          .run(reason.slice(0, 500), id);
       }
     });
     tx();

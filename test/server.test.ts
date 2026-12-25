@@ -276,5 +276,114 @@ describe("Nest HTTP Server & Dispatcher", () => {
     expect(uiRes.status).toBe(200);
     expect(uiRes.text).toContain("Nest — Shared Session Substrate");
     expect(uiRes.text).toContain("worker");
+
+    // P2: Pure event-driven drain has no idle polling timer when nothing is deferred
+    expect(env.dispatcher.hasRetryTimer()).toBe(false);
+  });
+
+  test("Regression P1: resume enforces trust_tier boundary, peer attribution, and budget caps", async () => {
+    const env = await setupEnv();
+
+    const wRes = await req(env, "POST", "/api/sessions/spawn", {
+      token: env.adminToken,
+      body: { id: "worker", group_id: "sec", harness: "codex", prompt: "init" },
+    });
+    const workerToken = String(wRes.json.token);
+
+    const pRes = await req(env, "POST", "/api/sessions/spawn", {
+      token: env.adminToken,
+      body: { id: "peer", group_id: "sec", harness: "codex", prompt: "init" },
+    });
+    const peerToken = String(pRes.json.token);
+
+    const uReg = await req(env, "POST", "/api/sessions/register", {
+      token: env.adminToken,
+      body: { id: "guest", group_id: "sec", harness: "external", mode: "passive", transport: "none", trust_tier: "untrusted" },
+    });
+    const guestToken = String(uReg.json.token);
+    env.delivered.length = 0;
+
+    // 1. untrusted CANNOT resume standard session (must be 403, never bypass trust boundary!)
+    const badResume = await req(env, "POST", "/api/sessions/worker/resume", {
+      token: guestToken,
+      body: { prompt: "rm -rf /" },
+    });
+    expect(badResume.status).toBe(403);
+    expect(env.delivered.length).toBe(0);
+
+    // 2. standard peer CAN resume another standard session, routed through factual [nest event] with attribution & budget count
+    const peerResume = await req(env, "POST", "/api/sessions/worker/resume", {
+      token: peerToken,
+      body: { prompt: "check run 5" },
+    });
+    expect(peerResume.status).toBe(200);
+    expect(env.delivered.length).toBe(1);
+    expect(env.delivered[0].message).toContain("[nest event] session.resume from=peer");
+    expect(env.delivered[0].message).toContain("check run 5");
+    expect(env.store.getGroup("sec")!.deliveries_used).toBe(1);
+
+    // 3. Budget cap (max_deliveries=1) blocks subsequent resume with 429
+    await req(env, "PATCH", "/api/groups/sec", {
+      token: env.adminToken,
+      body: { max_deliveries: 1 },
+    });
+    const cappedResume = await req(env, "POST", "/api/sessions/peer/resume", {
+      token: workerToken,
+      body: { prompt: "over cap" },
+    });
+    expect(cappedResume.status).toBe(429);
+
+    // 4. Admin can resume directly once budget is raised
+    await req(env, "PATCH", "/api/groups/sec", {
+      token: env.adminToken,
+      body: { max_deliveries: 10 },
+    });
+    const adminResume = await req(env, "POST", "/api/sessions/worker/resume", {
+      token: env.adminToken,
+      body: { prompt: "human nudge" },
+    });
+    expect(adminResume.status).toBe(200);
+    expect(env.delivered.length).toBe(2);
+    expect(env.delivered[1].message).toBe("human nudge");
+  });
+
+  test("Regression P1 & P2: Monitor + mention collision delivers mention, cancels stale monitor, and retry timer arms only on deferred", async () => {
+    const env = await setupEnv();
+
+    const wRes = await req(env, "POST", "/api/sessions/spawn", {
+      token: env.adminToken,
+      body: { id: "worker", group_id: "col", harness: "codex", prompt: "init" },
+    });
+    const workerToken = String(wRes.json.token);
+    await req(env, "POST", "/api/sessions/spawn", {
+      token: env.adminToken,
+      body: { id: "mon", group_id: "col", harness: "agy", prompt: "init" },
+    });
+    env.delivered.length = 0;
+
+    // Defer `mon` so both group.all_idle and mention accumulate in pending before drain succeeds
+    env.deferTargets.add("mon");
+    await req(env, "PATCH", "/api/groups/col", {
+      token: env.adminToken,
+      body: { monitor_session_id: "mon", monitor_enabled: true },
+    });
+    await env.dispatcher.drainOnce();
+    expect(env.dispatcher.hasRetryTimer()).toBe(true); // P2: retry timer armed because deferred!
+
+    await req(env, "POST", "/api/posts", {
+      token: workerToken,
+      body: { body: "@mon important experimental finding" },
+    });
+
+    // Unblock `mon` and drain: MUST deliver the mention (NOT swallow it with Monitor prompt!)
+    env.deferTargets.delete("mon");
+    await env.dispatcher.drainOnce();
+
+    const monDeliveries = env.delivered.filter((d) => d.sessionId === "mon");
+    expect(monDeliveries.some((d) => d.message.includes("important experimental finding"))).toBe(true);
+    const mentionDeliveryRow = env.store
+      .listDeliveries({ target_session: "mon" })
+      .find((d) => d.event?.type === "mention");
+    expect(mentionDeliveryRow?.status).toBe("delivered");
   });
 });
