@@ -100,10 +100,11 @@ export const BUILTIN_HARNESSES: Record<string, HarnessConfig> = {
   agy: {
     name: "agy",
     provider: "google",
-    start_cmd: ["agy", "--no-server", "--mode", "auto"],
-    resume_cmd: ["agy", "--no-server", "--mode", "auto", "-r", "{{native_id}}"],
-    resume_last_cmd: ["agy", "--no-server", "--mode", "auto", "--continue"],
+    start_cmd: ["agy", "--no-server"],
+    resume_cmd: ["agy", "--no-server", "-r", "{{native_id}}"],
+    resume_last_cmd: ["agy", "--no-server", "--continue"],
     model_args: ["--model", "{{model}}"],
+    permission_args: ["--mode", "auto"],
     untrusted_args: ["--sandbox"],
     osc7501: true,
     startup_timeout_ms: 15000,
@@ -255,7 +256,7 @@ export class HarnessRegistry {
     cfg: HarnessConfig,
     session: SessionRecord,
     mode: "start" | "resume",
-    opts?: { peerCountInSameCwd?: number; envConfig?: EnvironmentConfig | null },
+    opts?: { peerCountInSameCwd?: number; envConfig?: EnvironmentConfig | null; nestBin?: string },
   ): string[] {
     const envCfg = opts?.envConfig ?? null;
     const isNonLocalEnv = Boolean(envCfg && envCfg.kind !== "local");
@@ -280,8 +281,8 @@ export class HarnessRegistry {
         const recorded = session.resume_command;
         // Reuse identity, not stale privilege flags, when rebuilding a managed command.
         if (!isNonLocalEnv && (cfg.name === "codex" || cfg.name === "agy")) {
-          const marker = cfg.name === "codex" ? "resume" : "-r";
-          const index = recorded.indexOf(marker, 1);
+          const markers = cfg.name === "codex" ? ["resume"] : ["-r", "--resume", "--conversation"];
+          const index = recorded.findIndex((arg, i) => i > 0 && markers.includes(arg));
           const id = index > 0 ? recorded[index + 1] : undefined;
           if (id && !id.startsWith("-")) nativeId = id;
           if (!nativeId || nativeId.startsWith("-") || !activeResume?.includes("{{native_id}}")) {
@@ -325,6 +326,12 @@ export class HarnessRegistry {
 
     if (!isNonLocalEnv) {
       const args = session.trust_tier === "untrusted" ? cfg.untrusted_args : cfg.permission_args;
+      if (args?.some(arg => arg.includes("{{nest_bin}}"))) {
+        // Permission rules must target a fixed executable, never a PATH lookup or wildcard.
+        if (!opts?.nestBin || !/^\/[A-Za-z0-9_./+-]+$/.test(opts.nestBin)) {
+          throw new Error("{{nest_bin}} requires an absolute Nest CLI path without spaces or special characters");
+        }
+      }
       if (args?.length) template.push(...args);
     }
 
@@ -340,6 +347,7 @@ export class HarnessRegistry {
     }
 
     const vars: Record<string, string> = {
+      nest_bin: opts?.nestBin || "",
       native_id: nativeId || "",
       model: session.model || "",
       session_id: session.id,

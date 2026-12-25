@@ -59,7 +59,7 @@ All files live under `~/.local/share/nest/` (or `$NEST_HOME`):
 Edit `$NEST_HOME/harnesses.json` on the machine running nestd and restart that daemon
 when its sessions can be interrupted. The same `permission_args` apply on every Rex
 host for local execution, including native and last-session resumes. Leave them
-unset to inherit the harness defaults. Keep permissions out of command templates.
+unset to use the defaults (agy starts in auto mode). Keep permissions out of command templates.
 The old Codex approval override and `NEST_AGY_SKIP_PERMS` switch are gone.
 Direct CLI launches are unaffected.
 
@@ -69,6 +69,19 @@ Merge the example into the controller file only if that access is appropriate.
 There is no need to edit the MacBook's Codex config or set NEST_HOME for a worker.
 Cloud and remote runtimes use their own environment settings. Local permission
 arguments never propagate to those runtimes.
+
+The agy entry in the same example passes session-only `--settings` with a
+`command({{nest_bin}} post)` allow rule. Nest substitutes the local CLI path or
+the Rex host’s configured absolute `nest_bin`. Use a trusted installation path
+without spaces or shell metacharacters. Run the exact CLI shown in the session
+header with `post` as its first argument. The rule applies to that command prefix
+with any post arguments. This allows that command to run outside agy’s terminal
+sandbox. Other tools keep their normal approval rules.
+
+The CLI’s first-use workspace trust prompt is separate. Use an already trusted
+working directory for unattended tasks. Nest never accepts a prompt for you.
+Existing deny or ask rules can still prevent a post. Local agy permission
+arguments do not apply to `agy --remote-agent` or untrusted sessions.
 
 Session authentication and cross-tier approval still apply. Untrusted workers use
 `untrusted_args` instead of the normal permission arguments. A malformed file or

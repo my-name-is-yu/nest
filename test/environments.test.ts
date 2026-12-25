@@ -1182,9 +1182,9 @@ describe("daemon-owned permissions", () => {
       expect(reg.buildCommand(reg.get("codex")!, makeDummySession({}), "start")).toEqual(["codex"]);
       const agy = reg.get("agy")!;
       expect(reg.buildCommand(agy, makeDummySession({harness:"agy"}), "start"))
-        .toEqual(["agy", "--no-server", "--mode", "auto", "--example"]);
+        .toEqual(["agy", "--no-server", "--example"]);
       expect(reg.buildCommand(agy, makeDummySession({harness:"agy", trust_tier:"untrusted"}), "start"))
-        .toEqual(["agy", "--no-server", "--mode", "auto", "--sandbox"]);
+        .toEqual(["agy", "--no-server", "--sandbox"]);
     } finally {
       if (previous === undefined) delete process.env.NEST_AGY_SKIP_PERMS;
       else process.env.NEST_AGY_SKIP_PERMS = previous;
@@ -1209,4 +1209,37 @@ test("malformed policy cannot silently fall back to host permissions", () => {
   } finally {
     store.close();
   }
+});
+
+describe("agy permissions on Rex hosts", () => {
+  const reg = new HarnessRegistry(join(import.meta.dir, "../examples/harnesses.json"));
+  const cfg = reg.get("agy")!;
+  for (const host of ["local", "macbook"]) {
+    test(`${host} uses only its own Nest post rule across start and resume`, () => {
+      const nestBin = `/opt/${host}/bin/nest`;
+      const s = makeDummySession({ host, harness: "agy" });
+      const policy = ["--mode", "auto", "--settings",
+        JSON.stringify({ permissions: { allow: [`command(${nestBin} post)`] } })];
+      const base = ["agy", "--no-server"];
+      expect(reg.buildCommand(cfg, s, "start", { nestBin })).toEqual([...base, ...policy]);
+      expect(reg.buildCommand(cfg, s, "resume", { nestBin })).toEqual([...base, "--continue", ...policy]);
+      expect(reg.buildCommand(cfg, { ...s, native_id: "id-1" }, "resume", { nestBin }))
+        .toEqual([...base, "-r", "id-1", ...policy]);
+      for (const marker of ["-r", "--resume", "--conversation"]) {
+        const resume_command = ["agy", "--dangerously-skip-permissions", marker, "id-1"];
+        expect(reg.buildCommand(cfg, { ...s, resume_command }, "resume", { nestBin }))
+          .toEqual([...base, "-r", "id-1", ...policy]);
+        expect(reg.buildCommand(cfg, { ...s, resume_command, trust_tier: "untrusted" }, "resume", { nestBin }))
+          .toEqual([...base, "-r", "id-1", "--sandbox"]);
+      }
+      expect(reg.buildCommand(cfg, s, "start", { envConfig: new EnvironmentRegistry().resolve("remote") }))
+        .toEqual([...base, "--mode", "auto", "--remote-agent"]);
+    });
+  }
+  test("requires an explicit executable path for the allow rule", () => {
+    for (const nestBin of [undefined, "nest", "/tmp/*", "/tmp/a b", "/tmp/a)"]) {
+      expect(() => reg.buildCommand(cfg, makeDummySession({ harness: "agy" }), "start", { nestBin }))
+        .toThrow(/absolute Nest CLI path/);
+    }
+  });
 });

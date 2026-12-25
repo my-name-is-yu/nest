@@ -1233,6 +1233,7 @@ export class RexRuntime {
     const mode = opts?.mode ?? "start";
     const envConfig = this.environments.resolve(session.environment);
     const argv = this.harnesses.buildCommand(cfg, session, mode, {
+      nestBin: isRemote ? hostCfg.nest_bin : this.nestBin,
       peerCountInSameCwd: opts?.peerCountInSameCwd,
       envConfig,
     });
