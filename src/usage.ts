@@ -11,8 +11,13 @@ function round1(n: number): number {
   return Math.round(n * 10) / 10;
 }
 
-function clampPct(n: number): number {
-  return Math.max(0, Math.min(100, round1(n)));
+function formatPct(n: number): number {
+  if (n <= 0) return 0;
+  if (n >= 100) return 100;
+  // Preserve sub-0.1% positive remainders (e.g. 0.04%) instead of rounding down to 0
+  if (n < 0.1) return Math.round(n * 1000) / 1000;
+  if (n > 99.9) return Math.round(n * 1000) / 1000;
+  return round1(n);
 }
 
 function formatWindowMinutes(mins: number | null): string {
@@ -199,11 +204,18 @@ export function parseOpenAIUsage(raw: Record<string, unknown>): { pools: UsagePo
     const limitName = entry.limitName ? String(entry.limitName) : limitId;
     const windows: UsageWindow[] = [];
 
+    let anyRawWindowEmpty = false;
     for (const slot of ["primary", "secondary"] as const) {
       const w = entry[slot] as Record<string, unknown> | null | undefined;
       if (!w || typeof w !== "object") continue;
-      const used = typeof w.usedPercent === "number" ? clampPct(w.usedPercent) : null;
-      const remaining = used !== null ? clampPct(100 - used) : null;
+      const rawUsed =
+        typeof w.usedPercent === "number" && Number.isFinite(w.usedPercent)
+          ? w.usedPercent
+          : null;
+      const rawRemaining = rawUsed !== null ? 100 - rawUsed : null;
+      if (rawRemaining !== null && rawRemaining <= 0) anyRawWindowEmpty = true;
+      const used = rawUsed !== null ? formatPct(rawUsed) : null;
+      const remaining = rawRemaining !== null ? formatPct(rawRemaining) : null;
       const mins =
         typeof w.windowDurationMins === "number" && Number.isFinite(w.windowDurationMins)
           ? w.windowDurationMins
@@ -231,7 +243,6 @@ export function parseOpenAIUsage(raw: Record<string, unknown>): { pools: UsagePo
 
     const reachedType = entry.rateLimitReachedType ? String(entry.rateLimitReachedType) : null;
     const spendReached = Boolean(entry.spendControlReached);
-    const anyWindowEmpty = windows.some((w) => w.remaining_percent !== null && w.remaining_percent <= 0);
     const modelSlug = entry.normalModelSlug ? String(entry.normalModelSlug) : null;
 
     return {
@@ -240,7 +251,7 @@ export function parseOpenAIUsage(raw: Record<string, unknown>): { pools: UsagePo
       ...(modelSlug ? { models: [modelSlug] } : {}),
       plan_type: entry.planType ? String(entry.planType) : null,
       ordinary_usage_allowed: ordinaryAllowed,
-      limit_reached: Boolean(reachedType) || spendReached || ordinaryAllowed === false || anyWindowEmpty,
+      limit_reached: Boolean(reachedType) || spendReached || ordinaryAllowed === false || anyRawWindowEmpty,
       limit_reached_type: reachedType ?? (spendReached ? "spend_control" : null),
       windows,
       credits,
@@ -264,13 +275,17 @@ export function parseGoogleUsage(raw: Record<string, unknown>): {
     const gDesc = typeof g.description === "string" ? g.description : undefined;
     const buckets = Array.isArray(g.buckets) ? (g.buckets as Record<string, unknown>[]) : [];
 
+    let limitReached = false;
     const windows: UsageWindow[] = buckets.map((b, bIdx) => {
       const remFrac =
         typeof b.remaining_fraction === "number" && Number.isFinite(b.remaining_fraction)
           ? b.remaining_fraction
           : null;
-      const remaining = remFrac !== null ? clampPct(remFrac * 100) : null;
-      const used = remaining !== null ? clampPct(100 - remaining) : null;
+      // Evaluate exhaustion strictly on raw unrounded fraction (e.g. 0.0004 = 0.04% is NOT exhausted)
+      if (remFrac !== null && remFrac <= 0) limitReached = true;
+      const rawRemPct = remFrac !== null ? remFrac * 100 : null;
+      const remaining = rawRemPct !== null ? formatPct(rawRemPct) : null;
+      const used = rawRemPct !== null ? formatPct(100 - rawRemPct) : null;
       const winStr = String(b.window ?? "unknown");
       return {
         id: String(b.id ?? `bucket-${bIdx + 1}`),
@@ -283,7 +298,6 @@ export function parseGoogleUsage(raw: Record<string, unknown>): {
       };
     });
 
-    const limitReached = windows.some((w) => w.remaining_percent !== null && w.remaining_percent <= 0);
     return {
       id: name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || `group-${idx + 1}`,
       name,

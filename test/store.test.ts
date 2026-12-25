@@ -426,4 +426,32 @@ describe("NestStore — 5 Primitives & Monitor", () => {
     expect(store.getSession("helper-w")!.state_reason).toBe("exited (code 137)");
     store.close();
   });
+
+  test("Regression P1: Pending delivery to a quota-blocked session does NOT prevent Monitor from waking", () => {
+    const store = new NestStore(":memory:");
+    store.registerSession({ id: "mon", group_id: "qgrp", harness: "agy", provider: "google", mode: "managed", transport: "rex", state: "idle" });
+    store.registerSession({ id: "a-codex", group_id: "qgrp", harness: "codex", provider: "openai", mode: "managed", transport: "rex", state: "working" });
+    store.registerSession({ id: "b-agy", group_id: "qgrp", harness: "agy", provider: "google", mode: "managed", transport: "rex", state: "idle" });
+    store.updateGroup("qgrp", { monitor_session_id: "mon", monitor_enabled: true });
+
+    // A hits quota exhaustion; B sends a progress-check mention to A (stays pending) and goes idle
+    store.updateSession("a-codex", { state: "blocked", blocked_kind: "quota", state_reason: "You've hit your usage limit" });
+    store.createPost({ author: "b-agy", author_trust_tier: "standard", body: "@a-codex status check?" });
+    expect(store.listDeliveries({ status: "pending", target_session: "a-codex" }).length).toBe(1);
+
+    // Monitor MUST fire once AND claimPendingBatch MUST keep the Monitor delivery (not cancel it)!
+    const trig = store.evaluateMonitorCandidates();
+    expect(trig.length).toBe(1);
+    expect(trig[0].monitorSessionId).toBe("mon");
+
+    const monBatch = store.claimPendingBatch("mon", 10);
+    expect(monBatch.length).toBe(1);
+    expect(monBatch[0].event?.type).toBe("group.all_idle");
+    store.completeDeliveries(monBatch.map((d) => d.id), "qgrp");
+
+    // Contrast: a pending delivery targeting a healthy idle session DOES hold Monitor back
+    store.createPost({ author: "human", author_trust_tier: "human", body: "@b-agy new actionable work" });
+    expect(store.evaluateMonitorCandidates()).toEqual([]);
+    store.close();
+  });
 });

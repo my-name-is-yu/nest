@@ -110,6 +110,40 @@ describe("Pull-only Provider Usage (OpenAI, Google, Harness/Provider Independenc
     expect(parsed.pools[1].models).toEqual(["Claude Opus 5.5", "Claude Sonnet 5.5"]);
   });
 
+  test("Regression P2: Sub-0.1% remaining (e.g. 0.04%) is NOT falsely marked limit_reached due to rounding", () => {
+    const gRaw = {
+      command: {
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                { id: "g-5h", name: "5h", window: "5h", remaining_fraction: 0.0004 },
+              ],
+            },
+          ],
+        },
+      },
+    };
+    const g = parseGoogleUsage(gRaw);
+    expect(g.pools[0].limit_reached).toBe(false);
+    expect(g.pools[0].windows[0].remaining_percent).toBe(0.04);
+
+    const oRaw = {
+      ordinaryUsageAllowed: true,
+      rateLimits: {
+        limitId: "codex",
+        primary: { usedPercent: 99.96, windowDurationMins: 300, resetsAt: 1798591819 },
+        secondary: null,
+        rateLimitReachedType: null,
+        spendControlReached: false,
+      },
+    };
+    const o = parseOpenAIUsage(oRaw);
+    expect(o.pools[0].limit_reached).toBe(false);
+    expect(o.pools[0].windows[0].remaining_percent).toBe(0.04);
+  });
+
   test("UsageService isolates errors, maps harnesses to providers independently, and handles unsupported providers cleanly", async () => {
     const harnesses = new HarnessRegistry(undefined, {
       "my-codex-profile": { start_cmd: ["codex"], provider: "openai" },

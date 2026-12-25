@@ -279,10 +279,11 @@ export class RexRuntime {
               this.cb.onActivityReady();
             }
           } else if (mapped === "idle") {
-            // Check if an error or completed turn ended due to a provider quota/rate-limit halt
+            // Check if an error or completed turn ended due to a provider quota/rate-limit halt.
+            // Use the last 8 lines on normal done/idle (12 on error) with tightened halt-only patterns.
             let quotaReason = this.matchQuotaPattern(recMsg || "", cfg);
             if (!quotaReason && rsid && (prev === "working" || rawSt === "error" || rawSt === "failed")) {
-              const tail = this.captureTail(rsid, blockId, 15);
+              const tail = this.captureTail(rsid, blockId, rawSt === "error" || rawSt === "failed" ? 12 : 8);
               quotaReason = this.matchQuotaPattern(tail, cfg);
             }
             if (quotaReason) {
@@ -541,6 +542,7 @@ export class RexRuntime {
       preStatusEpoch?: number;
       preStatusUpdatedAt?: string | null;
       onBeforeSubmit?: () => void;
+      onSubmitFailed?: () => void;
     },
   ): Promise<{ exec: RexExecResult; statusMoved: boolean; postStatus: ReturnType<RexRuntime["getBlockProgramStatus"]> | null }> {
     const submitKey = opts?.submitKey || "enter";
@@ -569,7 +571,12 @@ export class RexRuntime {
       ["send-key", "-s", rexSessionId, "-b", rexBlockId, submitKey],
       { timeout: 5000 },
     );
-    if (keyRes.status !== 0) return { exec: keyRes, statusMoved: false, postStatus: null };
+    if (keyRes.status !== 0) {
+      if ((this.blockStatusEpoch.get(rexBlockId) ?? 0) === preEpoch) {
+        opts?.onSubmitFailed?.();
+      }
+      return { exec: keyRes, statusMoved: false, postStatus: null };
+    }
 
     if (!opts?.verifyOscSubmit || this.verifySubmitDelayMs <= 0) {
       return { exec: keyRes, statusMoved: false, postStatus: null };
@@ -588,11 +595,17 @@ export class RexRuntime {
       postSt.rawState === "blocked";
 
     if (!statusMoved && (postSt.rawState === "idle" || postSt.rawState === "done")) {
-      this.runner.execSync(
+      const retryRes = this.runner.execSync(
         ["send-key", "-s", rexSessionId, "-b", rexBlockId, submitKey],
         { timeout: 5000 },
       );
-      return { exec: keyRes, statusMoved: false, postStatus: postSt };
+      if (retryRes.status !== 0) {
+        if ((this.blockStatusEpoch.get(rexBlockId) ?? 0) === preEpoch) {
+          opts?.onSubmitFailed?.();
+        }
+        return { exec: retryRes, statusMoved: false, postStatus: postSt };
+      }
+      return { exec: retryRes, statusMoved: false, postStatus: postSt };
     }
     return { exec: keyRes, statusMoved, postStatus: postSt };
   }
@@ -795,9 +808,14 @@ export class RexRuntime {
         preStatusEpoch: preEpoch,
         preStatusUpdatedAt: readyUpdatedAt,
         onBeforeSubmit: () => this.cb.onStateChange(session.id, "working", "rex_spawn"),
+        onSubmitFailed: () =>
+          this.cb.onStateChange(session.id, "idle", "rex_spawn_failed", {
+            blockedKind: null,
+            stateReason: "submit key failed",
+          }),
       });
       if (sRes.exec.status !== 0) {
-        throw new Error(`rex send failed: ${sRes.exec.stderr.trim()}`);
+        throw new Error(`rex send failed: ${sRes.exec.stderr.trim() || sRes.exec.stdout.trim()}`);
       }
       this.lastSentAt.set(session.id, Date.now());
 
@@ -948,6 +966,7 @@ export class RexRuntime {
     }
 
     // 3. Guard: Screen-based blocked modal detection (covers non-OSC-7501 & unflagged modals)
+    //    and avoid spamming prompts into a session already known to be blocked by provider quota/error.
     const tail = this.captureTail(rsid, rbid, 25);
     const blockedPat = this.matchBlockedPattern(tail, cfg);
     if (blockedPat) {
@@ -961,6 +980,12 @@ export class RexRuntime {
         this.cb.onSessionBlocked(session.id, reason, kind);
       }
       return { status: "deferred", reason };
+    }
+    if (session.state === "blocked" && (session.blocked_kind === "quota" || session.blocked_kind === "error")) {
+      return {
+        status: "deferred",
+        reason: `Session is blocked:${session.blocked_kind} (${session.state_reason || "stalled"})`,
+      };
     }
 
     // 4. Guard: Avoid clobbering human's half-typed input on attached Rex panes
@@ -983,6 +1008,9 @@ export class RexRuntime {
     const submitKey = cfg?.submit_key || "enter";
     const usesOsc = Boolean(st.rawState);
     const preEpoch = this.blockStatusEpoch.get(rbid) ?? 0;
+    const prevState = session.state;
+    const prevBlockedKind = session.blocked_kind;
+    const prevStateReason = session.state_reason;
     const sRes = await this.sendLine(rsid, rbid, line, {
       submitKey,
       verifyOscSubmit: usesOsc,
@@ -991,11 +1019,18 @@ export class RexRuntime {
       onBeforeSubmit: usesOsc
         ? () => this.cb.onStateChange(session.id, "working", "rex_deliver")
         : undefined,
+      onSubmitFailed: usesOsc
+        ? () =>
+            this.cb.onStateChange(session.id, prevState, "rex_deliver_failed", {
+              blockedKind: prevBlockedKind,
+              stateReason: prevStateReason,
+            })
+        : undefined,
     });
     if (sRes.exec.status !== 0) {
       return {
         status: "failed",
-        reason: `rex send failed: ${sRes.exec.stderr.trim() || sRes.exec.stdout.trim()}`,
+        reason: `rex send failed: ${sRes.exec.stderr.trim() || sRes.exec.stdout.trim() || sRes.exec.error || `exit ${sRes.exec.status}`}`,
       };
     }
     this.lastSentAt.set(session.id, Date.now());
@@ -1113,8 +1148,41 @@ export class RexRuntime {
             if (resumeCmd) {
               this.store.updateSession(existing.id, { resume_command: resumeCmd }, "rex_sync");
             }
-            if (nextState && existing.state !== "retired" && existing.state !== nextState) {
-              this.store.updateSession(existing.id, { state: nextState }, "rex_sync");
+            if (nextState && existing.state !== "retired") {
+              // Preserve diagnosed quota/error block & reason until there is positive evidence of recovery
+              // (e.g. session actively working again, different block modal, or process exit).
+              const preserveStall =
+                proc.alive &&
+                existing.state === "blocked" &&
+                (existing.blocked_kind === "quota" || existing.blocked_kind === "error") &&
+                nextState === "idle";
+              if (!preserveStall) {
+                const cfg = this.harnesses.get(existing.harness);
+                if (nextState === "blocked") {
+                  const kind = this.classifyBlockedKind(st.kind, st.msg, cfg);
+                  const reason = st.msg || st.kind || existing.state_reason || "blocked";
+                  if (
+                    existing.state !== "blocked" ||
+                    existing.blocked_kind !== kind ||
+                    existing.state_reason !== reason
+                  ) {
+                    this.store.updateSession(
+                      existing.id,
+                      { state: "blocked", blocked_kind: kind, state_reason: reason },
+                      "rex_sync",
+                    );
+                  }
+                } else if (existing.state !== nextState) {
+                  this.store.updateSession(
+                    existing.id,
+                    {
+                      state: nextState,
+                      ...(!proc.alive ? { state_reason: existing.state_reason || "exited" } : {}),
+                    },
+                    "rex_sync",
+                  );
+                }
+              }
             }
             synced++;
             continue;

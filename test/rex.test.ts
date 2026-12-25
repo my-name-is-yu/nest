@@ -57,7 +57,9 @@ function createMockRex() {
   };
   let processErrorOverride: RexExecResult | null = null;
   let closeErrorOverride: RexExecResult | null = null;
+  let sendKeyOverride: ((blk: MockBlock, key: string, callCount: number) => RexExecResult | null) | null = null;
   let onSendKeyHook: ((blk: MockBlock, key: string) => void) | null = null;
+  let sendKeyCalls = 0;
   let spawnCount = 0;
 
   const runner: RexRunner = {
@@ -195,6 +197,11 @@ function createMockRex() {
         const key = args[args.length - 1];
         const blk = blocks.get(bid);
         if (!blk) return { status: 1, stdout: "", stderr: "no block" };
+        sendKeyCalls++;
+        if (sendKeyOverride) {
+          const custom = sendKeyOverride(blk, key, sendKeyCalls);
+          if (custom) return custom;
+        }
         blk.sentKeys.push(key);
         onSendKeyHook?.(blk, key);
         return { status: 0, stdout: "", stderr: "" };
@@ -217,6 +224,10 @@ function createMockRex() {
     },
     setCloseError(err: RexExecResult | null) {
       closeErrorOverride = err;
+    },
+    setSendKeyOverride(fn: ((blk: MockBlock, key: string, callCount: number) => RexExecResult | null) | null) {
+      sendKeyCalls = 0;
+      sendKeyOverride = fn;
     },
     setOnSendKey(fn: ((blk: MockBlock, key: string) => void) | null) {
       onSendKeyHook = fn;
@@ -472,6 +483,28 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     expect(afterQuota.state_reason).toContain("Quota exceeded");
     // Monitor was woken once despite agy-trust being in blocked(quota)!
     expect(monBlk.sentTexts.some((t) => t.includes("[nest monitor] group=g1"))).toBe(true);
+
+    // Regression P1: `nest sync` MUST preserve blocked:quota & state_reason while OSC stays done/idle
+    dispatcher.syncAll({ importRex: false });
+    const afterSync = store.getSession("agy-trust")!;
+    expect(afterSync.state).toBe("blocked");
+    expect(afterSync.blocked_kind).toBe("quota");
+    expect(afterSync.state_reason).toContain("Quota exceeded");
+
+    // Regression P1: Mentioning a quota-blocked session defers cleanly AND still wakes Monitor!
+    store.updateSession("mon-g1", { state: "idle" }, "test");
+    const monBefore = monBlk.sentTexts.length;
+    store.createPost({ author: "human", author_trust_tier: "human", body: "@agy-trust progress check?" });
+    await dispatcher.drainOnce();
+    expect(store.listDeliveries({ status: "pending", target_session: "agy-trust" }).length).toBe(1);
+    expect(monBlk.sentTexts.length).toBe(monBefore + 1);
+    expect(monBlk.sentTexts[monBlk.sentTexts.length - 1]).toContain("[nest monitor] group=g1");
+
+    // Once the block actually starts working again, `nest sync` reflects recovery cleanly
+    blk1.oscState = "working";
+    dispatcher.syncAll({ importRex: false });
+    expect(store.getSession("agy-trust")!.state).toBe("working");
+    expect(store.getSession("agy-trust")!.blocked_kind).toBeNull();
 
     dispatcher.stop();
     store.close();
@@ -760,6 +793,79 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     expect(stopOk.failed_sessions.length).toBe(0);
     expect(stopOk.stopped_sessions).toContain("safe-1");
     expect(store.getSession("safe-1")!.state).toBe("stopped");
+
+    dispatcher.stop();
+    store.close();
+  });
+
+  test("Regression P1 #3 & precision: Failed initial/retry Enter rolls back working state; prose mentioning rate limit is not a false quota block", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nest-rex-p1-enter-"));
+    tempDirs.push(dir);
+    const paths = getNestPaths(dir);
+    const store = new NestStore(paths.dbPath);
+    const mock = createMockRex();
+
+    const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:7431", "/usr/local/bin/nest", {
+      rexRunner: mock.runner,
+    });
+    (dispatcher.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).submitDelayMs = 0;
+    (dispatcher.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).verifySubmitDelayMs = 0;
+    await dispatcher.start();
+
+    const sp = await dispatcher.spawnSession(
+      { id: "enter-test", harness: "codex", prompt: "init", group_id: "g-enter" },
+      { kind: "admin", trustTier: "human" },
+    );
+    const blk = mock.blocks.get(sp.session.rex_block_id!)!;
+    store.updateSession("enter-test", { state: "idle" }, "test");
+
+    // Enable real submit verification delay
+    (dispatcher.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).submitDelayMs = 10;
+    (dispatcher.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).verifySubmitDelayMs = 60;
+
+    // Case A: Initial send-key Enter fails -> MUST return failed and roll back state to idle (NOT working!)
+    mock.setSendKeyOverride((_b, key) =>
+      key === "enter" ? { status: 1, stdout: "", stderr: "rex send-key failed (initial)" } : null,
+    );
+    const resInitFail = await dispatcher.rex.deliver(store.getSession("enter-test")!, "msg A");
+    expect(resInitFail.status).toBe("failed");
+    expect(store.getSession("enter-test")!.state).toBe("idle");
+
+    // Case B: Initial send-key succeeds (no OSC movement), retry send-key fails -> MUST return failed and roll back to idle!
+    mock.setSendKeyOverride((_b, key, count) =>
+      key === "enter" && count === 2
+        ? { status: 1, stdout: "", stderr: "rex send-key failed (retry)" }
+        : null,
+    );
+    const resRetryFail = await dispatcher.rex.deliver(store.getSession("enter-test")!, "msg B");
+    expect(resRetryFail.status).toBe("failed");
+    expect(resRetryFail.reason).toContain("retry");
+    expect(store.getSession("enter-test")!.state).toBe("idle");
+
+    // Case C: Ordinary prose mentioning "rate limit" and "usage limit" on done MUST NOT trigger false blocked:quota
+    mock.setSendKeyOverride(null);
+    store.updateSession("enter-test", { state: "working" }, "test");
+    blk.oscState = "done";
+    blk.capture =
+      "I analyzed the API rate limit and usage limit documentation and compared how providers document limit behavior.\n› Ask Codex to do anything\n";
+    dispatcher.rex.handleRexEventLine(
+      JSON.stringify({
+        type: "session_event",
+        payload: {
+          session_id: blk.sessionId,
+          event: {
+            type: "block_event",
+            payload: {
+              block_id: blk.blockId,
+              name: "program_status_changed",
+              payload: { record: { state: "done", app: "codex" } },
+            },
+          },
+        },
+      }),
+    );
+    expect(store.getSession("enter-test")!.state).toBe("idle");
+    expect(store.getSession("enter-test")!.blocked_kind).toBeNull();
 
     dispatcher.stop();
     store.close();

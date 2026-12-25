@@ -1325,6 +1325,33 @@ export class NestStore {
     ).c;
   }
 
+  /**
+   * Pending/delivering deliveries that can actually drive forward progress in this group.
+   * Deliveries queued for a session stuck in a non-human block (quota/error/other) or passive/retired
+   * sessions cannot make progress right now and must NOT prevent Monitor from waking!
+   */
+  private countActionablePendingDeliveriesTx(groupId: string, excludeMonitorEvents = false): number {
+    const monFilter = excludeMonitorEvents ? `AND e.type != 'group.all_idle'` : "";
+    return (
+      this.db
+        .query(
+          `SELECT COUNT(*) AS c FROM deliveries d
+           JOIN events e ON e.seq = d.event_seq
+           JOIN sessions s ON s.id = d.target_session
+           WHERE d.status IN ('pending', 'delivering')
+             ${monFilter}
+             AND s.group_id = ?
+             AND s.state != 'retired'
+             AND s.transport != 'none'
+             AND NOT (
+               s.state = 'blocked'
+               AND (s.blocked_kind IS NULL OR s.blocked_kind NOT IN ('permission', 'question', 'auth'))
+             )`,
+        )
+        .get(groupId) as { c: number }
+    ).c;
+  }
+
   claimPendingBatch(targetSession: string, maxBatch = 10): DeliveryRecord[] {
     const claimed: DeliveryRecord[] = [];
     const tx = this.db.transaction(() => {
@@ -1387,17 +1414,7 @@ export class NestStore {
           const mg = this.getGroup(monGroupId);
           const progressing = this.countProgressingSessionsTx(monGroupId);
           const extWaits = this.countExternalWaitsTx(monGroupId);
-          const otherPending = (
-            this.db
-              .query(
-                `SELECT COUNT(*) AS c FROM deliveries d
-                 JOIN events e ON e.seq = d.event_seq
-                 WHERE d.status IN ('pending', 'delivering')
-                   AND e.type != 'group.all_idle'
-                   AND d.target_session IN (SELECT id FROM sessions WHERE group_id = ?)`,
-              )
-              .get(monGroupId) as { c: number }
-          ).c;
+          const otherPending = this.countActionablePendingDeliveriesTx(monGroupId, true);
           if (!mg || mg.stopped || !mg.monitor_enabled || progressing > 0 || extWaits > 0 || otherPending > 0) {
             stillStalled = false;
           }
@@ -1535,17 +1552,9 @@ export class NestStore {
         // or waiting on human approval/auth/question. Non-human stalls (quota/error/other) DO allow Monitor to fire!
         if (this.countProgressingSessionsTx(g.id) > 0) continue;
 
-        // Ensure there are zero pending/delivering deliveries in this group
-        const pendingDel = (
-          this.db
-            .query(
-              `SELECT COUNT(*) AS c FROM deliveries
-               WHERE status IN ('pending', 'delivering')
-                 AND target_session IN (SELECT id FROM sessions WHERE group_id = ?)`,
-            )
-            .get(g.id) as { c: number }
-        ).c;
-        if (pendingDel > 0) continue;
+        // Ensure there are zero actionable pending/delivering deliveries in this group
+        // (deliveries stuck targeting quota/error-blocked sessions must NOT block Monitor!)
+        if (this.countActionablePendingDeliveriesTx(g.id, false) > 0) continue;
 
         // Ensure no session in this group is waiting on an external process exit subscription
         if (this.countExternalWaitsTx(g.id) > 0) continue;
