@@ -1,3 +1,4 @@
+import { MentionEvents, mentionEvent, type Sender } from "./mcp-events.ts";
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -625,6 +626,7 @@ export interface NestMcpConfig {
   adminToken: string;
   mcpToken: string;
   paths: NestPaths;
+  mentionEvents?: { origin: string; send?: Sender };
   bindingStore?: McpBindingStore;
   requestTimeoutMs?: number;
 }
@@ -651,6 +653,7 @@ export class NestMcpBridge {
   private readonly bindings: McpBindingStore;
   private readonly ownsBindingStore: boolean;
   private readonly requestTimeoutMs: number;
+  readonly events?: MentionEvents;
   private readonly inflightRegistrations = new Map<string, Promise<ResolvedIdentity>>();
 
   constructor(cfg: NestMcpConfig) {
@@ -662,10 +665,14 @@ export class NestMcpBridge {
     this.paths = cfg.paths;
     this.ownsBindingStore = !cfg.bindingStore;
     this.bindings = cfg.bindingStore ?? new McpBindingStore(cfg.paths.mcpDbPath);
+    if (cfg.mentionEvents) {
+      this.events = new MentionEvents(cfg.paths, cfg.mentionEvents.origin, cfg.mentionEvents.send);
+    }
     this.requestTimeoutMs = cfg.requestTimeoutMs ?? 90_000;
   }
 
   close(): void {
+    this.events?.close();
     if (this.ownsBindingStore) {
       this.bindings.close();
     }
@@ -1201,6 +1208,7 @@ export class NestMcpBridge {
             protocolVersion,
             capabilities: {
               tools: { listChanged: false },
+              ...(this.events ? { events: {} } : {}),
             },
             serverInfo: {
               name: "nest",
@@ -1209,6 +1217,30 @@ export class NestMcpBridge {
           },
         },
       };
+    }
+
+    if (this.events && method === "events/list") {
+      return { httpStatus: 200, response: { jsonrpc: "2.0", id, result: { events: [mentionEvent] } } };
+    }
+
+    if (this.events && (method === "events/subscribe" || method === "events/unsubscribe")) {
+      const denied = { httpStatus: 200, response: { jsonrpc: "2.0", id,
+        error: { code: -32602, message: "An existing OpenAI session binding is required" } } };
+      const meta = this.extractCallerMeta(params, ctx);
+      const desc = this.computeBindingDescriptor(meta);
+      if (ctx.authKind !== "bridge" || desc?.kind !== "openai_session") return denied;
+      const binding = this.bindings.getByBindingKey(desc.bindingKey);
+      if (!binding || (binding.subject_hash && binding.subject_hash !== desc.subjectHash)) return denied;
+      try {
+        if (method === "events/subscribe") {
+          const existing = await this.lookupExistingIdentity(ctx, meta, binding.session_id);
+          if (!existing || existing.session.state === "retired") return denied;
+        }
+        const reply = await this.events.change(method === "events/subscribe", desc.bindingKey, binding.session_id, params);
+        return { httpStatus: 200, response: { jsonrpc: "2.0", id, ...reply } };
+      } catch {
+        return denied;
+      }
     }
 
     if (method === "ping") {
@@ -2153,7 +2185,9 @@ if (import.meta.main) {
       process.exit(1);
     });
   } else {
+    const origin = process.env.NEST_MCP_EVENTS_ORIGIN;
     const instance = createNestMcpServer({
+      mentionEvents: origin ? { origin } : undefined,
       host: opts.host,
       port: opts.port,
       nestUrl: opts.nestUrl,
