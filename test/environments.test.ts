@@ -1150,3 +1150,63 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
     }
   });
 });
+
+describe("daemon-owned permissions", () => {
+  test("one local policy on both hosts for start, native resume, last and recorded resume", () => {
+    const registry = new HarnessRegistry(join(import.meta.dir, "../examples/harnesses.json"));
+    const cfg = registry.get("codex")!;
+    const args = ["-a", "never", "-s", "workspace-write", "-c", "sandbox_workspace_write.network_access=true"];
+    for (const host of ["local", "macbook"]) {
+      const s = makeDummySession({ host });
+      expect(registry.buildCommand(cfg, s, "start")).toEqual(["codex", ...args]);
+      expect(registry.buildCommand(cfg, s, "resume")).toEqual(["codex", "resume", "--last", ...args]);
+      expect(registry.buildCommand(cfg, { ...s, native_id: "abc" }, "resume")).toEqual(["codex", "resume", "abc", ...args]);
+      const recorded = { ...s, resume_command: ["codex", "resume", "abc", "-s", "danger-full-access"] };
+      expect(registry.buildCommand(cfg, recorded, "resume")).toEqual(["codex", "resume", "abc", ...args]);
+      expect(registry.buildCommand(cfg, { ...recorded, trust_tier: "untrusted" }, "resume"))
+        .toEqual(["codex", "resume", "abc", "-s", "workspace-write"]);
+      expect(() => registry.buildCommand(cfg, { ...s, resume_command: ["codex", "resume", "--last"] }, "resume"))
+        .toThrow(/resume_unavailable/);
+    }
+    const cloud = new EnvironmentRegistry().resolve("cloud");
+    expect(registry.buildCommand(cfg, makeDummySession({environment:"cloud"}), "start", {envConfig:cloud}))
+      .toEqual(["codex", "--cloud"]);
+    expect(registry.listPublic().find(x => x.name === "codex")).not.toHaveProperty("permission_args");
+  });
+
+  test("no hidden approval override or agy environment switch", () => {
+    const previous = process.env.NEST_AGY_SKIP_PERMS;
+    try {
+      process.env.NEST_AGY_SKIP_PERMS = "1";
+      const reg = new HarnessRegistry(undefined, { agy: { permission_args: ["--example"] } });
+      expect(reg.buildCommand(reg.get("codex")!, makeDummySession({}), "start")).toEqual(["codex"]);
+      const agy = reg.get("agy")!;
+      expect(reg.buildCommand(agy, makeDummySession({harness:"agy"}), "start"))
+        .toEqual(["agy", "--no-server", "--mode", "auto", "--example"]);
+      expect(reg.buildCommand(agy, makeDummySession({harness:"agy", trust_tier:"untrusted"}), "start"))
+        .toEqual(["agy", "--no-server", "--mode", "auto", "--sandbox"]);
+    } finally {
+      if (previous === undefined) delete process.env.NEST_AGY_SKIP_PERMS;
+      else process.env.NEST_AGY_SKIP_PERMS = previous;
+    }
+  });
+});
+
+test("malformed policy cannot silently fall back to host permissions", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nest-policy-"));
+  cleanupDirs.push(dir);
+  const path = join(dir, "harnesses.json");
+  for (const raw of ["{", "[]", '{"codex":{"permission_args":"-a never"}}']) {
+    writeFileSync(path, raw);
+    expect(() => new HarnessRegistry(path)).toThrow(/Invalid harness configuration/);
+  }
+  const store = new NestStore(getNestPaths(dir).dbPath);
+  try {
+    expect(() => store.registerSession({
+      id: "invalid", harness: "codex", mode: "managed", transport: "rex",
+      trust_tier: "unknown" as SessionRecord["trust_tier"],
+    })).toThrow(/Invalid trust tier/);
+  } finally {
+    store.close();
+  }
+});

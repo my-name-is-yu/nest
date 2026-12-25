@@ -61,9 +61,9 @@ export const BUILTIN_HARNESSES: Record<string, HarnessConfig> = {
   codex: {
     name: "codex",
     provider: "openai",
-    start_cmd: ["codex", "-a", "never"],
-    resume_cmd: ["codex", "resume", "{{native_id}}", "-a", "never"],
-    resume_last_cmd: ["codex", "resume", "--last", "-a", "never"],
+    start_cmd: ["codex"],
+    resume_cmd: ["codex", "resume", "{{native_id}}"],
+    resume_last_cmd: ["codex", "resume", "--last"],
     model_args: ["-m", "{{model}}"],
     untrusted_args: ["-s", "workspace-write"],
     osc7501: true,
@@ -176,20 +176,6 @@ export class HarnessRegistry {
     for (const [k, v] of Object.entries(BUILTIN_HARNESSES)) {
       this.configs.set(k, { ...v });
     }
-    // Optional env override for agy skip-permissions (never applied to untrusted sessions)
-    if (process.env.NEST_AGY_SKIP_PERMS === "1") {
-      const agy = this.configs.get("agy")!;
-      if (!agy.start_cmd.includes("--dangerously-skip-permissions")) {
-        agy.start_cmd = [...agy.start_cmd, "--dangerously-skip-permissions"];
-      }
-      if (agy.resume_cmd && !agy.resume_cmd.includes("--dangerously-skip-permissions")) {
-        agy.resume_cmd = [...agy.resume_cmd, "--dangerously-skip-permissions"];
-      }
-      if (agy.resume_last_cmd && !agy.resume_last_cmd.includes("--dangerously-skip-permissions")) {
-        agy.resume_last_cmd = [...agy.resume_last_cmd, "--dangerously-skip-permissions"];
-      }
-    }
-
     if (this.configPath && existsSync(this.configPath)) {
       try {
         const raw = JSON.parse(readFileSync(this.configPath, "utf8")) as Record<
@@ -197,18 +183,23 @@ export class HarnessRegistry {
           Partial<HarnessConfig>
         >;
         this.merge(raw);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "invalid JSON";
-        console.error(`Warning: failed to load ${this.configPath}: ${msg}`);
+      } catch {
+        throw new Error(`Invalid harness configuration: ${this.configPath}. Check JSON and argument arrays.`);
       }
     }
     if (extra) this.merge(extra);
   }
 
   private merge(entries: Record<string, Partial<HarnessConfig>>): void {
+    if (!entries || typeof entries !== "object" || Array.isArray(entries)) throw new Error("Expected harness map");
     for (const [rawKey, patch] of Object.entries(entries)) {
       const name = rawKey.trim().toLowerCase();
-      if (!name || !patch || typeof patch !== "object") continue;
+      if (!name || !patch || typeof patch !== "object" || Array.isArray(patch)) throw new Error("Invalid harness");
+      for (const args of [patch.permission_args, patch.untrusted_args]) {
+        if (args !== undefined && (!Array.isArray(args) || args.some(a => typeof a !== "string"))) {
+          throw new Error("Expected permission argument array");
+        }
+      }
       const base = this.configs.get(name);
       if (base) {
         this.configs.set(name, { ...base, ...patch, name });
@@ -282,11 +273,25 @@ export class HarnessRegistry {
 
     let template: string[];
     let usedOsc7577Command = false;
+    let nativeId = session.native_id;
 
     if (mode === "resume") {
       if (session.resume_command && session.resume_command.length > 0 && this.isSafeResumeCommand(cfg, session.resume_command)) {
-        template = [...session.resume_command];
-        usedOsc7577Command = true;
+        const recorded = session.resume_command;
+        // Reuse identity, not stale privilege flags, when rebuilding a managed command.
+        if (!isNonLocalEnv && (cfg.name === "codex" || cfg.name === "agy")) {
+          const marker = cfg.name === "codex" ? "resume" : "-r";
+          const index = recorded.indexOf(marker, 1);
+          const id = index > 0 ? recorded[index + 1] : undefined;
+          if (id && !id.startsWith("-")) nativeId = id;
+          if (!nativeId || nativeId.startsWith("-") || !activeResume?.includes("{{native_id}}")) {
+            throw new ResumeUnavailableError("resume_unavailable: missing exact local resume identity");
+          }
+          template = [...activeResume];
+        } else {
+          template = [...recorded];
+          usedOsc7577Command = true;
+        }
       } else if (session.native_id && activeResume && activeResume.length > 0) {
         template = [...activeResume];
       } else if (isNonLocalEnv) {
@@ -318,19 +323,16 @@ export class HarnessRegistry {
       template.push(...activeModelArgs);
     }
 
+    if (!isNonLocalEnv) {
+      const args = session.trust_tier === "untrusted" ? cfg.untrusted_args : cfg.permission_args;
+      if (args?.length) template.push(...args);
+    }
+
     if (session.trust_tier === "untrusted") {
       // Never pass skip-permissions flags for untrusted sessions
       template = template.filter(
         (a) => a !== "--dangerously-skip-permissions" && a !== "--dangerously-bypass-approvals-and-sandbox",
       );
-      if (!isNonLocalEnv && cfg.untrusted_args && cfg.untrusted_args.length > 0) {
-        for (let i = 0; i < cfg.untrusted_args.length; i++) {
-          const arg = cfg.untrusted_args[i];
-          if (!template.includes(arg)) {
-            template.push(arg);
-          }
-        }
-      }
     }
 
     if (usedOsc7577Command) {
@@ -338,7 +340,7 @@ export class HarnessRegistry {
     }
 
     const vars: Record<string, string> = {
-      native_id: session.native_id || "",
+      native_id: nativeId || "",
       model: session.model || "",
       session_id: session.id,
       group_id: session.group_id,

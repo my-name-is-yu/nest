@@ -54,6 +54,26 @@ All files live under `~/.local/share/nest/` (or `$NEST_HOME`):
 }
 ```
 
+### Permissions for Nest-managed processes
+
+Edit `$NEST_HOME/harnesses.json` on the machine running nestd and restart that daemon
+when its sessions can be interrupted. The same `permission_args` apply on every Rex
+host for local execution, including native and last-session resumes. Leave them
+unset to inherit the harness defaults. Keep permissions out of command templates.
+The old Codex approval override and `NEST_AGY_SKIP_PERMS` switch are gone.
+Direct CLI launches are unaffected.
+
+[Example configuration](examples/harnesses.json) enables unattended Codex work with
+workspace writes and **general network access**, including the Nest endpoint.
+Merge the example into the controller file only if that access is appropriate.
+There is no need to edit the MacBook's Codex config or set NEST_HOME for a worker.
+Cloud and remote runtimes use their own environment settings. Local permission
+arguments never propagate to those runtimes.
+
+Session authentication and cross-tier approval still apply. Untrusted workers use
+`untrusted_args` instead of the normal permission arguments. A malformed file or
+invalid permission argument array stops startup so policy cannot silently disappear.
+
 ### `hosts.json` (Optional overrides on top of `rex hosts list`)
 
 ```json

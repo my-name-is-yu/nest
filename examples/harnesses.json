@@ -1,0 +1,5 @@
+{
+  "codex": {
+    "permission_args": ["-a", "never", "-s", "workspace-write", "-c", "sandbox_workspace_write.network_access=true"]
+  }
+}

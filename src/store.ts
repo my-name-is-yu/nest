@@ -496,6 +496,9 @@ export class NestStore {
     issue_token?: boolean;
   }): { session: SessionRecord; token?: string; created: boolean } {
     const id = validateHandle(input.id);
+    if (input.trust_tier !== undefined && !["human", "standard", "untrusted"].includes(input.trust_tier)) {
+      throw new HttpError(400, "Invalid trust tier");
+    }
     const groupId = (input.group_id || "default").trim();
     const host = (input.host || "local").trim().toLowerCase() || "local";
     const environment = (input.environment || "local").trim() || "local";

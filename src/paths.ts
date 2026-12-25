@@ -56,12 +56,14 @@ export function saveSessionToken(paths: NestPaths, sessionId: string, token: str
   return filePath;
 }
 
-export function loadLocalToken(paths: NestPaths, sessionId?: string): string | null {
+export function loadLocalToken(sessionId?: string): string | null {
   if (process.env.NEST_TOKEN) return process.env.NEST_TOKEN.trim();
   if (process.env.NEST_SESSION_TOKEN) return process.env.NEST_SESSION_TOKEN.trim();
   if (process.env.NEST_TOKEN_FILE && existsSync(process.env.NEST_TOKEN_FILE)) {
     return readFileSync(process.env.NEST_TOKEN_FILE, "utf8").trim();
   }
+  // A remote Rex client with an injected token needs no local state directory.
+  const paths = getNestPaths();
   if (sessionId) {
     const fp = join(paths.tokensDir, `${sessionId}.token`);
     if (existsSync(fp)) return readFileSync(fp, "utf8").trim();

@@ -92,8 +92,7 @@ function extractGlobalFlags(argv: string[]): { flags: GlobalFlags; rest: string[
     else if (a === "--json") json = true;
     else rest.push(a);
   }
-  const paths = getNestPaths();
-  if (!token) token = loadLocalToken(paths, as);
+  if (!token) token = loadLocalToken(as);
   return { flags: { url, token, as, json }, rest };
 }
 

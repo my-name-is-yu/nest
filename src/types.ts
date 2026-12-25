@@ -132,7 +132,9 @@ export interface HarnessConfig {
   allow_shared_cwd_resume_last?: boolean;
   /** Optional CLI flag for model selection (e.g. ["-m", "{{model}}"] or ["--model", "{{model}}"]). */
   model_args?: string[];
-  /** Extra args appended when session trust_tier === "untrusted". */
+  /** Local start and resume policy, independent of the Rex host. */
+  permission_args?: string[];
+  /** Replaces permission_args for untrusted local sessions. */
   untrusted_args?: string[];
   /** Optional extra environment variables for the launched command. */
   env?: Record<string, string>;
