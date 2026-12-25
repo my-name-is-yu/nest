@@ -855,33 +855,36 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       expect(store.getSession("cloud-rex-exit-ev")?.stop_outcome).toBe("stop_unconfirmed");
 
       // Case 1⑤: Stale pre-submit OSC "idle" while session.state === "working" MUST NOT be mistaken for confirmed stop!
-      const spStale = await fetch(`${base1}/api/sessions/spawn`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          id: "cloud-stale-idle",
-          group_id: "g-stale",
-          harness: "codex",
-          environment: "cloud:fast-timeout",
-          prompt: "cloud container still initializing",
-        }),
-      });
-      const spStaleData = (await spStale.json()) as { session: SessionRecord };
-      // Simulate OSC still showing stale pre-submit "idle" while Nest knows a turn is in flight
-      const staleBlk = runner.blocks.get(spStaleData.session.rex_block_id!)!;
-      staleBlk.oscState = "idle";
-      runner.ignoreInterrupts = true;
-      const staleStop = (await (
-        await fetch(`${base1}/api/groups/g-stale/stop`, {
+      for (const id of ["cloud-stale-idle", "cloud-undated-idle"]) {
+        const spStale = await fetch(`${base1}/api/sessions/spawn`, {
           method: "POST",
           headers,
-          body: JSON.stringify({ reason: "stale-idle-stop" }),
-        })
-      ).json()) as { stopped_sessions: string[]; unconfirmed_sessions: { session_id: string }[] };
-      expect(staleStop.stopped_sessions).toEqual([]);
-      expect(staleStop.unconfirmed_sessions.map((x) => x.session_id)).toEqual(["cloud-stale-idle"]);
-      runner.ignoreInterrupts = false;
-      runner.interruptStarted = false;
+          body: JSON.stringify({
+            id,
+            group_id: id,
+            harness: "codex",
+            environment: "cloud:fast-timeout",
+            prompt: "cloud container still initializing",
+          }),
+        });
+        const spStaleData = (await spStale.json()) as { session: SessionRecord };
+        // Simulate OSC still showing stale pre-submit "idle" while Nest knows a turn is in flight
+        const staleBlk = runner.blocks.get(spStaleData.session.rex_block_id!)!;
+        staleBlk.oscState = "idle";
+        if (id === "cloud-undated-idle") staleBlk.updatedAt = "";
+        runner.ignoreInterrupts = true;
+        const staleStop = (await (
+          await fetch(`${base1}/api/groups/${id}/stop`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ reason: "stale-idle-stop" }),
+          })
+        ).json()) as { stopped_sessions: string[]; unconfirmed_sessions: { session_id: string }[] };
+        expect(staleStop.stopped_sessions).toEqual([]);
+        expect(staleStop.unconfirmed_sessions.map((x) => x.session_id)).toEqual([id]);
+        runner.ignoreInterrupts = false;
+        runner.interruptStarted = false;
+      }
 
       // Case 1②: stop_unconfirmed and detached MUST stay preserved across re-running group stop, stop-all, AND Daemon restart!
       await fetch(`${base1}/api/sessions/spawn`, {

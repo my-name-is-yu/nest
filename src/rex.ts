@@ -1746,14 +1746,15 @@ export class RexRuntime {
 
     // A stale pre-submit "idle" OSC record while Nest knows a turn is in flight (`session.state === "working"`)
     // MUST NOT count as affirmative stop confirmation!
-    let staleIdleUpdatedAt: string | null = null;
+    // An absent timestamp cannot establish freshness. A working -> idle transition can.
+    let needsFreshIdle = session.state === "working";
     if (isNonLocalEnv && preSt) {
       if (this.isAffirmativelyIdleOsc(preSt)) {
         if (session.state !== "working") {
           remoteStopConfirmed = true;
-        } else {
-          staleIdleUpdatedAt = preSt.updatedAt;
         }
+      } else if (preSt.state === "working") {
+        needsFreshIdle = false;
       } else if (preSt.status === "not_found") {
         // Local Rex block already disappeared before we could inspect Cloud state
         return {
@@ -1796,10 +1797,10 @@ export class RexRuntime {
         while (Date.now() < deadline) {
           await Bun.sleep(250);
           const st = this.getBlockProgramStatus(session.rex_session_id, session.rex_block_id, hostName);
-          if (
-            this.isAffirmativelyIdleOsc(st) &&
-            (!staleIdleUpdatedAt || st.updatedAt !== staleIdleUpdatedAt)
-          ) {
+          if (st.state === "working") needsFreshIdle = false;
+          const newerRecord = preSt?.updatedAt && st.updatedAt &&
+            Date.parse(st.updatedAt) > Date.parse(preSt.updatedAt);
+          if (this.isAffirmativelyIdleOsc(st) && (!needsFreshIdle || newerRecord)) {
             remoteStopConfirmed = true;
             break;
           }
