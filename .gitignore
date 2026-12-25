@@ -1,10 +1,6 @@
-.nest/
 node_modules/
-*.sqlite*
-*.db
-*.db-*
-*.log
-.env
-.env.*
-*.pem
-*.key
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
+dist/

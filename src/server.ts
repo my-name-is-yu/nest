@@ -1,0 +1,605 @@
+import { canActAs, constantTimeHexEqual, hashToken } from "./auth.ts";
+import type { Dispatcher } from "./dispatcher.ts";
+import { saveSessionToken, type NestPaths } from "./paths.ts";
+import { HttpError, type NestStore } from "./store.ts";
+import type { AuthPrincipal, DeliveryStatus, EventRecord, TrustTier } from "./types.ts";
+
+export interface ServerConfig {
+  host: string;
+  port: number;
+  adminToken: string;
+  store: NestStore;
+  dispatcher: Dispatcher;
+  paths: NestPaths;
+}
+
+function jsonResp(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+  });
+}
+
+function escHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+async function readJsonBody(req: Request): Promise<Record<string, unknown>> {
+  const text = await req.text();
+  if (!text.trim()) return {};
+  try {
+    const parsed = JSON.parse(text);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new HttpError(400, "JSON body must be an object");
+    }
+    return parsed as Record<string, unknown>;
+  } catch (e) {
+    if (e instanceof HttpError) throw e;
+    throw new HttpError(400, "Invalid JSON body");
+  }
+}
+
+export function createNestServer(cfg: ServerConfig) {
+  const adminHash = hashToken(cfg.adminToken);
+
+  function authenticate(req: Request, url: URL): AuthPrincipal {
+    const authHeader = req.headers.get("authorization") || "";
+    let rawToken = "";
+    if (authHeader.toLowerCase().startsWith("bearer ")) {
+      rawToken = authHeader.slice(7).trim();
+    } else if (url.searchParams.get("token")) {
+      rawToken = url.searchParams.get("token")!.trim();
+    }
+    if (!rawToken) {
+      throw new HttpError(401, "Missing Bearer token");
+    }
+    const h = hashToken(rawToken);
+    if (constantTimeHexEqual(h, adminHash)) {
+      return { kind: "admin", trustTier: "human" };
+    }
+    const session = cfg.store.getSessionByToken(rawToken);
+    if (!session) {
+      throw new HttpError(401, "Invalid Bearer token");
+    }
+    return {
+      kind: "session",
+      sessionId: session.id,
+      trustTier: session.trust_tier,
+    };
+  }
+
+  function requireAdmin(p: AuthPrincipal): void {
+    if (p.kind !== "admin") {
+      throw new HttpError(403, "Admin token required for this operation");
+    }
+  }
+
+  function renderHtml(tokenParam: string): Response {
+    const sessions = cfg.store.listSessions({ include_retired: false });
+    const groups = cfg.store.listGroups();
+    const topics = cfg.store.listTopics(20);
+    const held = cfg.store.listDeliveries({ status: "held", limit: 30 });
+    const locks = cfg.store.listLocks();
+    const tokQ = tokenParam ? `?token=${encodeURIComponent(tokenParam)}` : "";
+
+    const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nest</title>
+<style>
+body{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;max-width:1040px;margin:24px auto;padding:0 16px;color:#111;background:#fafafa;font-size:13px;line-height:1.5}
+h1,h2{margin:18px 0 8px} table{width:100%;border-collapse:collapse;margin-bottom:14px;background:#fff}
+th,td{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top} th{background:#f2f2f2}
+.badge{display:inline-block;padding:1px 6px;border-radius:3px;font-size:11px;background:#eee}
+.working{background:#d4edda;color:#155724}.idle{background:#e2e8f0;color:#1e293b}.blocked{background:#fff3cd;color:#856404}.stopped{background:#f8d7da;color:#721c24}
+form{background:#fff;border:1px solid #ddd;padding:10px;margin:10px 0}
+input,textarea{font-family:inherit;font-size:13px;padding:5px;border:1px solid #ccc;width:100%;box-sizing:border-box;margin:4px 0}
+button{font-family:inherit;padding:5px 10px;cursor:pointer}
+.row{display:flex;gap:8px;align-items:center}
+</style></head><body>
+<h1>Nest — Shared Session Substrate</h1>
+<div class="row">
+  <span>Codex WS: <b>${cfg.dispatcher.codex.isAvailable() ? "connected" : "offline"}</b></span>
+  <span>Rex: <b>${cfg.dispatcher.rex.isAvailable() ? "connected" : "offline"}</b></span>
+  <a href="/${tokQ}">Refresh</a>
+</div>
+
+<h2>Sessions (${sessions.length})</h2>
+<table><tr><th>ID</th><th>Group</th><th>Harness / Mode / Transport</th><th>State</th><th>Native / Rex</th><th>Description</th></tr>
+${sessions
+  .map(
+    (s) =>
+      `<tr><td><b>${escHtml(s.id)}</b></td><td>${escHtml(s.group_id)}</td><td>${escHtml(s.harness)} / ${escHtml(s.mode)} / ${escHtml(s.transport)}</td><td><span class="badge ${escHtml(s.state)}">${escHtml(s.state)}</span></td><td>${escHtml(s.native_id || s.rex_block_id || "-")}</td><td>${escHtml(s.description)}</td></tr>`,
+  )
+  .join("")}
+</table>
+
+<h2>Groups & Budgets</h2>
+<table><tr><th>Group</th><th>Sessions/Depth</th><th>Deliveries</th><th>Tokens</th><th>Monitor</th><th>Stopped</th><th>Action</th></tr>
+${groups
+  .map(
+    (g) =>
+      `<tr><td><b>${escHtml(g.id)}</b></td><td>max ${g.max_sessions} / d${g.max_spawn_depth}</td><td>${g.deliveries_used}/${g.max_deliveries}</td><td>${g.tokens_used}${g.max_tokens ? "/" + g.max_tokens : ""}</td><td>${g.monitor_enabled ? escHtml(g.monitor_session_id || "-") : "off"}</td><td>${g.stopped ? "YES" : "no"}</td><td><form method="POST" action="/ui/group-toggle${tokQ}" style="border:0;padding:0;margin:0"><input type="hidden" name="group_id" value="${escHtml(g.id)}"><input type="hidden" name="action" value="${g.stopped ? "resume" : "stop"}"><button type="submit">${g.stopped ? "Resume" : "Stop"}</button></form></td></tr>`,
+  )
+  .join("")}
+</table>
+
+${
+  held.length
+    ? `<h2>Held Deliveries (${held.length})</h2><table><tr><th>ID</th><th>Target</th><th>Event</th><th>Action</th></tr>${held
+        .map(
+          (d) =>
+            `<tr><td>#${d.id}</td><td>${escHtml(d.target_session)}</td><td>${escHtml(JSON.stringify(d.event?.payload || {}))}</td><td><form method="POST" action="/ui/delivery${tokQ}" style="border:0;padding:0;margin:0"><input type="hidden" name="id" value="${d.id}"><button name="decision" value="approve">Approve</button> <button name="decision" value="reject">Reject</button></form></td></tr>`,
+        )
+        .join("")}</table>`
+    : ""
+}
+
+<h2>Post to Board (as human)</h2>
+<form method="POST" action="/ui/post${tokQ}">
+  <div class="row"><input name="topic_id" placeholder="Topic ID (leave blank for new topic)" style="max-width:240px"><input name="title" placeholder="Title (for new topic)"></div>
+  <textarea name="body" rows="3" placeholder="Message body (use @session to wake)"></textarea>
+  <button type="submit">Post</button>
+</form>
+
+<h2>Topics (${topics.length})</h2>
+<table><tr><th>#</th><th>Title</th><th>Author</th><th>Posts</th><th>Latest</th></tr>
+${topics
+  .map(
+    (t) =>
+      `<tr><td>#${t.id}</td><td><b>${escHtml(t.title)}</b></td><td>${escHtml(t.author)}</td><td>${t.post_count ?? 0}</td><td>${escHtml(t.latest_excerpt || "")}</td></tr>`,
+  )
+  .join("")}
+</table>
+
+<h2>Active Locks (${locks.length})</h2>
+<table><tr><th>Name</th><th>Owner</th><th>Expires</th><th>Note</th></tr>
+${locks
+  .map(
+    (l) =>
+      `<tr><td>${escHtml(l.name)}</td><td>${escHtml(l.owner)}</td><td>${escHtml(l.expires_at)}</td><td>${escHtml(l.note)}</td></tr>`,
+  )
+  .join("")}
+</table>
+</body></html>`;
+    return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } });
+  }
+
+  const server = Bun.serve({
+    hostname: cfg.host,
+    port: cfg.port,
+    idleTimeout: 120,
+    fetch: async (req: Request): Promise<Response> => {
+      const url = new URL(req.url);
+      const path = url.pathname;
+      const method = req.method;
+
+      try {
+        // Health endpoint (minimal, unauthenticated)
+        if (method === "GET" && path === "/api/health") {
+          return jsonResp({
+            ok: true,
+            codex_ws: cfg.dispatcher.codex.isAvailable(),
+            rex: cfg.dispatcher.rex.isAvailable(),
+          });
+        }
+
+        const principal = authenticate(req, url);
+
+        // Minimal HTML UI (admin only)
+        if (method === "GET" && path === "/") {
+          requireAdmin(principal);
+          return renderHtml(url.searchParams.get("token") || "");
+        }
+        if (method === "POST" && path === "/ui/post") {
+          requireAdmin(principal);
+          const form = await req.formData();
+          const body = String(form.get("body") || "");
+          const topicRaw = String(form.get("topic_id") || "").trim();
+          const title = String(form.get("title") || "").trim();
+          cfg.store.createPost({
+            author: "human",
+            author_trust_tier: "human",
+            body,
+            topic_id: topicRaw ? Number(topicRaw) : undefined,
+            title: title || undefined,
+          });
+          const tok = url.searchParams.get("token");
+          return Response.redirect(tok ? `/?token=${encodeURIComponent(tok)}` : "/", 303);
+        }
+        if (method === "POST" && path === "/ui/group-toggle") {
+          requireAdmin(principal);
+          const form = await req.formData();
+          const gid = String(form.get("group_id") || "");
+          const action = String(form.get("action") || "");
+          if (action === "stop") await cfg.dispatcher.stopGroup(gid, "ui");
+          else cfg.store.resumeGroup(gid);
+          const tok = url.searchParams.get("token");
+          return Response.redirect(tok ? `/?token=${encodeURIComponent(tok)}` : "/", 303);
+        }
+        if (method === "POST" && path === "/ui/delivery") {
+          requireAdmin(principal);
+          const form = await req.formData();
+          const id = Number(form.get("id"));
+          const dec = String(form.get("decision") || "");
+          if (dec === "approve") cfg.store.approveHeldDelivery(id);
+          else cfg.store.rejectHeldDelivery(id);
+          const tok = url.searchParams.get("token");
+          return Response.redirect(tok ? `/?token=${encodeURIComponent(tok)}` : "/", 303);
+        }
+
+        // ---- Sessions ----
+        if (method === "GET" && path === "/api/sessions") {
+          const groupId = url.searchParams.get("group") || undefined;
+          const includeRetired = url.searchParams.get("include_retired") === "1";
+          return jsonResp({
+            sessions: cfg.store.listSessions({
+              group_id: groupId,
+              include_retired: includeRetired,
+            }),
+          });
+        }
+
+        if (method === "POST" && path === "/api/sessions/register") {
+          const body = await readJsonBody(req);
+          const id = String(body.id || "");
+          if (!id) throw new HttpError(400, "id is required");
+          if (principal.kind === "session" && principal.sessionId !== id) {
+            throw new HttpError(403, "Session token cannot register/overwrite another session id");
+          }
+          const reg = cfg.store.registerSession({
+            id,
+            group_id: body.group_id ? String(body.group_id) : undefined,
+            harness: String(body.harness || "external"),
+            mode: (body.mode as "managed" | "attached" | "passive") || "passive",
+            transport: (body.transport as "codex_ws" | "rex_tui" | "agy_ephemeral" | "none") || "none",
+            native_id: body.native_id !== undefined ? (body.native_id ? String(body.native_id) : null) : undefined,
+            rex_session_id: body.rex_session_id !== undefined ? (body.rex_session_id ? String(body.rex_session_id) : null) : undefined,
+            rex_block_id: body.rex_block_id !== undefined ? (body.rex_block_id ? String(body.rex_block_id) : null) : undefined,
+            cwd: body.cwd ? String(body.cwd) : undefined,
+            model: body.model ? String(body.model) : undefined,
+            description: body.description ? String(body.description) : undefined,
+            state: body.state as "working" | "idle" | "blocked" | "stopped" | "retired" | undefined,
+            trust_tier:
+              principal.kind === "admin"
+                ? ((body.trust_tier as TrustTier | undefined) ?? "standard")
+                : principal.trustTier,
+            created_by: principal.sessionId || String(body.created_by || "human"),
+            issue_token: principal.kind === "admin" && body.issue_token !== false,
+          });
+          if (reg.token) saveSessionToken(cfg.paths, reg.session.id, reg.token);
+          return jsonResp(reg, reg.created ? 201 : 200);
+        }
+
+        if (method === "POST" && path === "/api/sessions/spawn") {
+          const body = await readJsonBody(req);
+          const prompt = String(body.prompt || "").trim();
+          if (!prompt) throw new HttpError(400, "prompt is required");
+          const harness = String(body.harness || "codex");
+          if (harness !== "codex" && harness !== "agy") {
+            throw new HttpError(400, `harness must be "codex" or "agy"`);
+          }
+          const res = await cfg.dispatcher.spawnSession(
+            {
+              id: body.id ? String(body.id) : undefined,
+              prompt,
+              harness,
+              transport: body.transport as "codex_ws" | "rex_tui" | "agy_ephemeral" | undefined,
+              group_id: body.group_id ? String(body.group_id) : undefined,
+              cwd: body.cwd ? String(body.cwd) : undefined,
+              model: body.model ? String(body.model) : undefined,
+              description: body.description ? String(body.description) : undefined,
+              trust_tier: body.trust_tier as TrustTier | undefined,
+              rex_session: body.rex_session ? String(body.rex_session) : undefined,
+              use_rex: Boolean(body.use_rex),
+            },
+            principal,
+          );
+          return jsonResp(res, 201);
+        }
+
+        const sessMatch = path.match(/^\/api\/sessions\/([^/]+)$/);
+        if (sessMatch) {
+          const id = decodeURIComponent(sessMatch[1]);
+          if (method === "GET") {
+            const s = cfg.store.getSession(id);
+            if (!s) throw new HttpError(404, `Session "${id}" not found`);
+            return jsonResp({ session: s });
+          }
+          if (method === "PATCH") {
+            if (!canActAs(principal, id)) {
+              throw new HttpError(403, `Cannot update session "${id}" as "${principal.sessionId}"`);
+            }
+            const body = await readJsonBody(req);
+            const updated = cfg.store.updateSession(
+              id,
+              {
+                description: body.description !== undefined ? String(body.description) : undefined,
+                state: body.state as "working" | "idle" | "blocked" | "stopped" | "retired" | undefined,
+                native_id: body.native_id !== undefined ? (body.native_id ? String(body.native_id) : null) : undefined,
+                rex_session_id: body.rex_session_id !== undefined ? (body.rex_session_id ? String(body.rex_session_id) : null) : undefined,
+                rex_block_id: body.rex_block_id !== undefined ? (body.rex_block_id ? String(body.rex_block_id) : null) : undefined,
+                cwd: body.cwd !== undefined ? String(body.cwd) : undefined,
+                group_id: principal.kind === "admin" && body.group_id ? String(body.group_id) : undefined,
+              },
+              principal.sessionId || "human",
+            );
+            return jsonResp({ session: updated });
+          }
+        }
+
+        const resumeMatch = path.match(/^\/api\/sessions\/([^/]+)\/resume$/);
+        if (method === "POST" && resumeMatch) {
+          const id = decodeURIComponent(resumeMatch[1]);
+          const body = await readJsonBody(req);
+          const s = await cfg.dispatcher.resumeSession(
+            id,
+            body.prompt ? String(body.prompt) : undefined,
+          );
+          return jsonResp({ session: s });
+        }
+
+        if (method === "POST" && path === "/api/sync") {
+          requireAdmin(principal);
+          const body = await readJsonBody(req);
+          const res = await cfg.dispatcher.syncAll({
+            importCodexRecent: body.import_codex_recent ? Number(body.import_codex_recent) : undefined,
+            importRex: body.import_rex !== false,
+            groupId: body.group_id ? String(body.group_id) : undefined,
+          });
+          return jsonResp(res);
+        }
+
+        // ---- Board (Topics & Posts) ----
+        if (method === "GET" && path === "/api/topics") {
+          const limit = Number(url.searchParams.get("limit") || "30");
+          return jsonResp({ topics: cfg.store.listTopics(limit) });
+        }
+
+        if (method === "GET" && path === "/api/posts") {
+          const topicId = url.searchParams.get("topic_id");
+          const sinceId = url.searchParams.get("since_id");
+          const unreadFor = url.searchParams.get("unread_for") || undefined;
+          const limit = url.searchParams.get("limit");
+          const maxBytes = url.searchParams.get("max_bytes");
+          if (unreadFor && !canActAs(principal, unreadFor)) {
+            throw new HttpError(403, `Cannot advance unread cursor for "${unreadFor}"`);
+          }
+          const res = cfg.store.readPosts({
+            topic_id: topicId ? Number(topicId) : undefined,
+            since_id: sinceId ? Number(sinceId) : undefined,
+            unread_for: unreadFor,
+            limit: limit ? Number(limit) : undefined,
+            max_bytes: maxBytes ? Number(maxBytes) : undefined,
+          });
+          return jsonResp(res);
+        }
+
+        if (method === "GET" && path === "/api/posts/search") {
+          const q = url.searchParams.get("q") || "";
+          const limit = Number(url.searchParams.get("limit") || "30");
+          return jsonResp({ posts: cfg.store.searchPosts(q, limit) });
+        }
+
+        if (method === "POST" && path === "/api/posts") {
+          const body = await readJsonBody(req);
+          const requestedAuthor = body.author ? String(body.author) : principal.sessionId || "human";
+          if (principal.kind === "session" && requestedAuthor !== principal.sessionId) {
+            throw new HttpError(403, `Session "${principal.sessionId}" cannot post as "${requestedAuthor}"`);
+          }
+          const authorSession = cfg.store.getSession(requestedAuthor);
+          const authorTier: TrustTier =
+            principal.kind === "admin"
+              ? (authorSession?.trust_tier ?? "human")
+              : principal.trustTier;
+
+          const res = cfg.store.createPost({
+            author: requestedAuthor,
+            author_trust_tier: authorTier,
+            body: String(body.body || ""),
+            topic_id: body.topic_id !== undefined ? Number(body.topic_id) : undefined,
+            title: body.title ? String(body.title) : undefined,
+            reply_to: body.reply_to !== undefined ? Number(body.reply_to) : null,
+          });
+          return jsonResp(res, 201);
+        }
+
+        // ---- Events, SSE, Subscriptions & Deliveries ----
+        if (method === "GET" && path === "/api/events") {
+          const since = Number(url.searchParams.get("since") || "0");
+          const limit = Number(url.searchParams.get("limit") || "100");
+          return jsonResp({ events: cfg.store.listEvents(since, limit) });
+        }
+
+        if (method === "GET" && path === "/api/events/stream") {
+          const since = Number(url.searchParams.get("since") || "0");
+          const encoder = new TextEncoder();
+          let unsub: (() => void) | null = null;
+          const stream = new ReadableStream({
+            start(controller) {
+              const send = (ev: EventRecord) => {
+                controller.enqueue(
+                  encoder.encode(`id: ${ev.seq}\nevent: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`),
+                );
+              };
+              for (const ev of cfg.store.listEvents(since, 200)) send(ev);
+              unsub = cfg.store.onEvent(send);
+            },
+            cancel() {
+              if (unsub) unsub();
+            },
+          });
+          return new Response(stream, {
+            headers: {
+              "Content-Type": "text/event-stream",
+              "Cache-Control": "no-cache",
+              Connection: "keep-alive",
+            },
+          });
+        }
+
+        if (method === "POST" && path === "/api/events/emit") {
+          const body = await readJsonBody(req);
+          const type = String(body.type || "").trim();
+          if (!type) throw new HttpError(400, "type is required");
+          const source = principal.sessionId || String(body.source || "human");
+          const res = cfg.store.emitTargetedEvent({
+            type,
+            source,
+            source_trust_tier: principal.trustTier,
+            target_session: body.target_session ? String(body.target_session) : undefined,
+            filter_key: body.filter_key !== undefined ? String(body.filter_key) : undefined,
+            payload: (body.payload as Record<string, unknown>) || {},
+          });
+          return jsonResp(res, 201);
+        }
+
+        if (method === "GET" && path === "/api/subscriptions") {
+          const sid = url.searchParams.get("session_id") || undefined;
+          return jsonResp({ subscriptions: cfg.store.listSubscriptions(sid) });
+        }
+
+        if (method === "POST" && path === "/api/subscriptions") {
+          const body = await readJsonBody(req);
+          const sid = String(body.session_id || principal.sessionId || "");
+          if (!sid) throw new HttpError(400, "session_id is required");
+          if (!canActAs(principal, sid)) throw new HttpError(403, "Cannot subscribe for another session");
+          const sub = cfg.store.addSubscription(
+            sid,
+            String(body.event_type || ""),
+            String(body.filter_key || ""),
+          );
+          return jsonResp({ subscription: sub }, 201);
+        }
+
+        if (method === "DELETE" && path === "/api/subscriptions") {
+          const body = await readJsonBody(req);
+          const sid = String(body.session_id || principal.sessionId || "");
+          if (!canActAs(principal, sid)) throw new HttpError(403, "Cannot unsubscribe for another session");
+          const removed = cfg.store.removeSubscription(
+            sid,
+            String(body.event_type || ""),
+            String(body.filter_key || ""),
+          );
+          return jsonResp({ removed });
+        }
+
+        if (method === "GET" && path === "/api/deliveries") {
+          const status = (url.searchParams.get("status") || undefined) as DeliveryStatus | undefined;
+          const target = url.searchParams.get("target") || undefined;
+          return jsonResp({ deliveries: cfg.store.listDeliveries({ status, target_session: target }) });
+        }
+
+        const delApprove = path.match(/^\/api\/deliveries\/(\d+)\/(approve|reject)$/);
+        if (method === "POST" && delApprove) {
+          requireAdmin(principal);
+          const id = Number(delApprove[1]);
+          if (delApprove[2] === "approve") {
+            return jsonResp({ delivery: cfg.store.approveHeldDelivery(id) });
+          }
+          cfg.store.rejectHeldDelivery(id);
+          return jsonResp({ rejected: id });
+        }
+
+        // ---- Locks ----
+        if (method === "GET" && path === "/api/locks") {
+          return jsonResp({ locks: cfg.store.listLocks() });
+        }
+
+        if (method === "POST" && path === "/api/locks/acquire") {
+          const body = await readJsonBody(req);
+          const owner = principal.sessionId || String(body.owner || "human");
+          if (principal.kind === "session" && body.owner && body.owner !== principal.sessionId) {
+            throw new HttpError(403, "Cannot acquire lock for another owner");
+          }
+          const lock = cfg.store.acquireLock({
+            name: String(body.name || ""),
+            owner,
+            ttl_seconds: body.ttl_seconds !== undefined ? Number(body.ttl_seconds) : undefined,
+            note: body.note ? String(body.note) : undefined,
+          });
+          return jsonResp({ lock });
+        }
+
+        if (method === "POST" && path === "/api/locks/release") {
+          const body = await readJsonBody(req);
+          const owner = principal.sessionId || String(body.owner || "human");
+          const released = cfg.store.releaseLock(
+            String(body.name || ""),
+            owner,
+            principal.kind === "admin" && Boolean(body.force),
+          );
+          return jsonResp({ released });
+        }
+
+        // ---- Groups, Budget & Monitor ----
+        if (method === "GET" && path === "/api/groups") {
+          return jsonResp({ groups: cfg.store.listGroups() });
+        }
+
+        const grpMatch = path.match(/^\/api\/groups\/([^/]+)$/);
+        if (grpMatch) {
+          const gid = decodeURIComponent(grpMatch[1]);
+          if (method === "GET") {
+            const g = cfg.store.getGroup(gid);
+            if (!g) throw new HttpError(404, `Group "${gid}" not found`);
+            return jsonResp({ group: g });
+          }
+          if (method === "PATCH") {
+            requireAdmin(principal);
+            const body = await readJsonBody(req);
+            const g = cfg.store.updateGroup(gid, {
+              max_sessions: body.max_sessions !== undefined ? Number(body.max_sessions) : undefined,
+              max_spawn_depth: body.max_spawn_depth !== undefined ? Number(body.max_spawn_depth) : undefined,
+              max_deliveries: body.max_deliveries !== undefined ? Number(body.max_deliveries) : undefined,
+              max_tokens: body.max_tokens !== undefined ? Number(body.max_tokens) : undefined,
+              monitor_session_id:
+                body.monitor_session_id !== undefined
+                  ? body.monitor_session_id
+                    ? String(body.monitor_session_id)
+                    : null
+                  : undefined,
+              monitor_enabled: body.monitor_enabled !== undefined ? Boolean(body.monitor_enabled) : undefined,
+              monitor_max_wakes: body.monitor_max_wakes !== undefined ? Number(body.monitor_max_wakes) : undefined,
+              reset_counters: Boolean(body.reset_counters),
+            });
+            cfg.dispatcher.scheduleDrain();
+            return jsonResp({ group: g });
+          }
+        }
+
+        const grpAction = path.match(/^\/api\/groups\/([^/]+)\/(stop|resume)$/);
+        if (method === "POST" && grpAction) {
+          requireAdmin(principal);
+          const gid = decodeURIComponent(grpAction[1]);
+          if (grpAction[2] === "stop") {
+            const body = await readJsonBody(req);
+            return jsonResp(await cfg.dispatcher.stopGroup(gid, String(body.reason || "manual")));
+          }
+          const body = await readJsonBody(req);
+          const g = cfg.store.resumeGroup(gid, Boolean(body.reset_counters));
+          cfg.dispatcher.scheduleDrain();
+          return jsonResp({ group: g });
+        }
+
+        if (method === "POST" && path === "/api/stop-all") {
+          requireAdmin(principal);
+          const body = await readJsonBody(req);
+          return jsonResp(await cfg.dispatcher.stopAll(String(body.reason || "stop-all")));
+        }
+
+        throw new HttpError(404, `Not found: ${method} ${path}`);
+      } catch (err) {
+        if (err instanceof HttpError) {
+          return jsonResp({ error: err.message, ...(err.details ?? {}) }, err.status);
+        }
+        return jsonResp({ error: String(err) }, 500);
+      }
+    },
+  });
+
+  return server;
+}
