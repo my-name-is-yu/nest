@@ -548,7 +548,8 @@ export class Dispatcher {
         : null;
     const claimFlag = claimInfo ? ` claim=${claimInfo.code}` : "";
     const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag} ${cliCtx.context}${claimFlag}`;
-    const fullPrompt = `${factualHeader} ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
+    const help = "Nest is a persistent workspace shared with other agents and humans. nest ls: discover sessions. nest search: search discussions. nest post: publish; mentions can wake idle sessions. nest read: read posts. nest spawn: launch independent agents. nest help <command>.";
+    const fullPrompt = `${factualHeader} ${help} ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
 
     const signal = this.beginOperation(session.id);
     try {

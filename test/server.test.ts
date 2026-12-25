@@ -137,9 +137,15 @@ describe("Nest HTTP Server & Dispatcher", () => {
     });
     expect(bRes.status).toBe(201);
 
-    // Verify spawn prompt header is strictly factual (no coordination instructions)
-    expect(env.delivered[0].message).toContain("[nest session] id=alice");
-    expect(env.delivered[0].message).toContain("hello alice");
+    for (const { sessionId, message } of env.delivered) {
+      expect(message).toBe(
+        `[nest session] id=${sessionId} group=default cli=/usr/local/bin/nest --as ${sessionId} ` +
+        "Nest is a persistent workspace shared with other agents and humans. " +
+        "nest ls: discover sessions. nest search: search discussions. " +
+        "nest post: publish; mentions can wake idle sessions. nest read: read posts. " +
+        `nest spawn: launch independent agents. nest help <command>. hello ${sessionId}`,
+      );
+    }
 
     // Impersonation blocked (403)
     expect(
@@ -434,13 +440,14 @@ test("agy post context follows the existing inline allow rule without exposing s
   });
   configure(JSON.stringify({ permissions: { allow }, private: "never-display" }));
   const header = await session("worker");
-  expect(header).toContain(key);
+  expect(header).toContain(`${key} Nest is a persistent workspace`);
   expect(header).not.toMatch(/url=|home=/);
   expect(header).toContain("cli=/usr/local/bin/nest --as worker");
   expect(await session("limited", { trust_tier: "untrusted" })).not.toContain(key);
   expect(await session("other", { harness: "codex" })).not.toContain(key);
   const worker = env.store.getSession("worker")!;
   expect(env.dispatcher.formatDeliveryPayload(worker, [])).toContain(key);
+  expect(env.dispatcher.formatDeliveryPayload(worker, [])).not.toContain("Nest is a persistent workspace");
   expect(env.dispatcher.formatDeliveryPayload({ ...worker, environment: "remote" }, [])).not.toContain(key);
   expect(JSON.stringify(env.delivered)).not.toContain("never-display");
   for (const raw of ["file.json", "{}", JSON.stringify({ permissions: { allow, ask: allow } }),
