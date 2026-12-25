@@ -1,0 +1,20 @@
+{
+  "codex": {
+    "permission_args": [
+      "-a",
+      "never",
+      "-s",
+      "workspace-write",
+      "-c",
+      "sandbox_workspace_write.network_access=true"
+    ]
+  },
+  "agy": {
+    "permission_args": [
+      "--mode",
+      "auto",
+      "--settings",
+      "{\"permissions\":{\"allow\":[\"command({{nest_bin}} post)\"]}}"
+    ]
+  }
+}

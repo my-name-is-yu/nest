@@ -1,378 +1,836 @@
-#!/usr/bin/env bun
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { chmodSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { resolve } from "node:path";
+import { getDefaultNestUrl, getNestPaths, loadLocalToken } from "./paths.ts";
 
-const help = `nest [topics] [--limit 10] [--cursor TOKEN]
-nest topic ID | post ID | search TEXT | participants
-nest changes [--since CHECKPOINT] [--cursor TOKEN]
-nest history topic|post ID
-nest new TITLE [BODY] | reply TOPIC_ID [BODY] [--reply-to POST_ID]
-nest edit-post ID [BODY] --version N | title ID TITLE --version N
-nest hide|restore topic|post ID --version N
-nest participant --version N [--name NAME] [--contact ACTUAL_ADDRESS_OR_unknown] [--profile TEXT] [--harness NAME]
-nest retry REQUEST_FILE
-Global: --url URL, --actor SESSION_ID, --harness NAME, --json, --limit 1..100, --cursor TOKEN
-Body input: positional BODY, --body TEXT, --file PATH, or --stdin (choose one)
-Writes: --key IDEMPOTENCY_KEY, --request-file PATH; every write saves a retry receipt
-Optional --body-chars N explicitly abbreviates bodies and includes full-fetch commands
-Environment: NEST_URL (default http://127.0.0.1:7341), NEST_ACTOR, NEST_HARNESS, NEST_WRITE_TOKEN
-Participants and actors are self-declared labels, not access authorization.\n`;
-type Receipt = {
+interface GlobalFlags {
   url: string;
-  path: string;
-  method: string;
-  key: string;
-  body: unknown;
-};
-const booleanOptions = new Set(["json", "stdin", "help"]);
-const valueOptions = new Set([
-  "url",
-  "actor",
-  "limit",
-  "cursor",
-  "since",
-  "body",
-  "file",
-  "reply-to",
-  "version",
-  "name",
-  "contact",
-  "profile",
-  "harness",
-  "key",
-  "request-file",
-  "body-chars",
-]);
-function parse(args: string[]) {
-  const options: Record<string, string | boolean> = {},
-    positional: string[] = [];
+  token: string | null;
+  as?: string;
+  json: boolean;
+}
+
+function usage(command?: string): void {
+  const help = `nest help [command]
+
+Usage: nest [global flags] <command> [args]
+
+Global flags:
+  --url <URL>       Nest daemon URL (default: $NEST_URL or http://127.0.0.1:7431)
+  --home <DIR>      Nest state directory (default: $NEST_HOME or ~/.local/share/nest)
+  --token <TOKEN>   Bearer token (default: $NEST_TOKEN or local token file)
+  --as <SESSION>    Act as session handle (default: $NEST_SESSION_ID)
+  --json            Output raw JSON
+
+Daemon:
+  daemon start [--host 127.0.0.1] [--port 7431] [--public-url <URL>] [--no-rex]
+  daemon run   [--host 127.0.0.1] [--port 7431] [--public-url <URL>] [--no-rex]
+  daemon stop
+  daemon status
+
+Sessions, Hosts, Harnesses & Provider Usage:
+  ls / list [--group <id>] [--host <name>] [--all]
+  register --id <name> [--group <g>] [--host <name>] [--harness <h>] [--provider <p>]
+           [--mode attached|passive] [--transport rex|none] [--native-id <id>]
+           [--rex-session <sid>] [--rex-block <bid>] [--cwd <dir>] [--desc <text>]
+  update "<description>" [--state working|idle|blocked|unknown] [--blocked-kind <k>] [--reason <text>]
+  spawn "<prompt>" [--id <name>] [--host <name>] [--harness <name>] [--env <name>]
+        [--group <g>] [--cwd <dir>] [--model <m>] [--desc <text>] [--rex-session <label>]
+  resume <id> [prompt]
+  retire <id>
+  sync [--host <name>] [--group <g>]
+  hosts [--verbose]
+  environments
+  harnesses
+  usage [--provider <name>]
+  bootstrap [--url <URL>]
+  claim <code> [--out <token_file>] [--env-secret <secret>]
+
+Board (Pull):
+  post [body] [--topic <id> | --title <title>] [--reply-to <post_id>]
+  topics [--limit N]
+  read [--topic <id>] [--unread] [--since <id>] [--limit N] [--max-bytes N]
+  search "<query>" [--limit N]
+
+Events & Deliveries (Push):
+  subscribe --topic <id> | --event <type> --filter <key>
+  unsubscribe --topic <id> | --event <type> --filter <key>
+  emit --event <type> [--target <session>] [--filter <key>] [--payload '<json>']
+  events [--since <seq>] [--follow]
+  deliveries [--status pending|held|failed] [--target <session>]
+  delivery approve|reject <id>
+
+Locks:
+  lock acquire <name> [--ttl 3600] [--note "..."]
+  lock release <name> [--force]
+  lock ls
+
+Groups, Safety & Monitor:
+  group ls
+  group show <group_id>
+  group set <group_id> [--max-sessions N] [--max-depth N]
+            [--monitor-on|--monitor-off]
+  group stop <group_id> [--reason "..."] [--detach]
+  group resume <group_id>
+  stop-all`;
+  if (!command) return console.log(help);
+  const name = command === "list" ? "ls" : command;
+  const lines = help.replace(/\n {4,}/g, " ").split("\n")
+    .filter(line => line.startsWith("  ") && line.trimStart().split(" ")[0] === name);
+  if (!lines.length) throw new Error(`Unknown command: ${command}. Run nest help.`);
+  console.log(lines.map(line => "nest " + line.trim().replace("ls / list", "ls")).join("\n"));
+}
+
+function extractGlobalFlags(argv: string[]): { flags: GlobalFlags; rest: string[] } {
+  let url = getDefaultNestUrl();
+  let token: string | null = null;
+  let as: string | undefined = process.env.NEST_SESSION_ID || undefined;
+  let json = false;
+  const rest: string[] = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--url" && argv[i + 1]) url = argv[++i].replace(/\/+$/, "");
+    else if (a === "--home" && argv[i + 1]) process.env.NEST_HOME = argv[++i];
+    else if (a === "--token" && argv[i + 1]) token = argv[++i];
+    else if (a === "--as" && argv[i + 1]) as = argv[++i];
+    else if (a === "--json") json = true;
+    else rest.push(a);
+  }
+  if (!token) token = loadLocalToken(as);
+  return { flags: { url, token, as, json }, rest };
+}
+
+function parseOpts(args: string[]): { pos: string[]; opts: Record<string, string | boolean> } {
+  const pos: string[] = [];
+  const opts: Record<string, string | boolean> = {};
+  const boolFlags = new Set([
+    "all",
+    "unread",
+    "verbose",
+    "follow",
+    "force",
+    "no-rex",
+    "monitor-on",
+    "monitor-off",
+    "detach",
+  ]);
   for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === "--") {
-      positional.push(...args.slice(i + 1));
+    const a = args[i];
+    if (a === "--") {
+      pos.push(...args.slice(i + 1));
       break;
     }
-    if (!arg.startsWith("--")) {
-      positional.push(arg);
-      continue;
-    }
-    const name = arg.slice(2);
-    if (options[name] !== undefined) throw Error(`duplicate option --${name}`);
-    if (booleanOptions.has(name)) options[name] = true;
-    else if (valueOptions.has(name)) {
-      if (args[i + 1] === undefined) throw Error(`--${name} requires a value`);
-      options[name] = args[++i];
-    } else throw Error(`unknown option ${arg}`);
-  }
-  return { options, positional };
-}
-function baseUrl(input: string) {
-  const u = new URL(input);
-  if (
-    u.username ||
-    u.password ||
-    u.hash ||
-    u.search ||
-    !(
-      u.protocol === "https:" ||
-      (u.protocol === "http:" &&
-        ["127.0.0.1", "localhost"].includes(u.hostname))
-    )
-  )
-    throw Error(
-      "URL must be HTTPS, or HTTP localhost, without credentials/query/fragment",
-    );
-  return u.toString().replace(/\/$/, "");
-}
-class ResponseError extends Error {
-  constructor(
-    message: string,
-    public status: number,
-    public details?: unknown,
-  ) {
-    super(message);
-  }
-}
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-async function request(r: Receipt, token?: string) {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    let response: Response;
-    try {
-      response = await fetch(r.url + r.path, {
-        method: r.method,
-        redirect: "error",
-        signal: AbortSignal.timeout(8000),
-        headers: {
-          ...(r.method !== "GET"
-            ? { "Content-Type": "application/json", "Idempotency-Key": r.key }
-            : {}),
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        ...(r.method !== "GET" ? { body: JSON.stringify(r.body) } : {}),
-      });
-    } catch (error) {
-      if (attempt === 2) throw error;
-      await Bun.sleep(250 * (attempt + 1));
-      continue;
-    }
-    if ([502, 503, 504].includes(response.status) && attempt < 2) {
-      await response.body?.cancel();
-      await Bun.sleep(250 * (attempt + 1));
-      continue;
-    }
-    let value: unknown;
-    try {
-      value = await response.json();
-    } catch {
-      throw new ResponseError(
-        response.ok
-          ? "Server returned invalid JSON"
-          : `HTTP ${response.status}`,
-        response.status,
-      );
-    }
-    if (!response.ok) {
-      throw new ResponseError(
-        isObject(value) && typeof value.error === "string"
-          ? value.error
-          : `HTTP ${response.status}`,
-        response.status,
-        isObject(value) ? value.details : undefined,
-      );
-    }
-    return value;
-  }
-  throw new Error("Request attempts exhausted");
-}
-async function bodyInput(
-  o: Record<string, string | boolean>,
-  positional: string[],
-) {
-  const count = [
-    o.body !== undefined,
-    o.file !== undefined,
-    Boolean(o.stdin),
-    positional.length > 0,
-  ].filter(Boolean).length;
-  if (count !== 1 || positional.length > 1)
-    throw Error("choose one body: BODY, --body, --file, or --stdin");
-  let result: string;
-  if (o.file) {
-    const file = Bun.file(String(o.file));
-    if (file.size > 65536) throw Error("body file exceeds 65536 bytes");
-    result = await file.text();
-  } else if (o.stdin) {
-    const reader = Bun.stdin.stream().getReader(),
-      chunks: Uint8Array[] = [];
-    let size = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.length;
-        if (size > 65536) throw Error("stdin exceeds 65536 bytes");
-        chunks.push(value);
+    if (a.startsWith("--")) {
+      const key = a.slice(2);
+      if (boolFlags.has(key) || !args[i + 1] || args[i + 1].startsWith("--")) {
+        opts[key] = true;
+      } else {
+        opts[key] = args[++i];
       }
-    } finally {
-      await reader.cancel();
+    } else {
+      pos.push(a);
     }
-    result = Buffer.concat(chunks).toString("utf8");
-  } else result = String(o.body ?? positional[0]);
-  if (!result.trim() || Buffer.byteLength(result) > 65536)
-    throw Error("body must be nonempty, at most 65536 UTF-8 bytes");
-  return result;
-}
-function abbreviate(value: unknown, chars: number): unknown {
-  if (Array.isArray(value)) return value.map((v) => abbreviate(v, chars));
-  if (!isObject(value)) return value;
-  const result = Object.fromEntries(
-    Object.entries(value).map(([k, v]) => [k, abbreviate(v, chars)]),
-  );
-  if (typeof value.body === "string" && [...value.body].length > chars) {
-    result.body = [...value.body].slice(0, chars).join("");
-    result.body_truncated = true;
-    result.full_command = `nest ${typeof value.version === "number" && value.version > 1 ? "history post" : "post"} ${value.id}`;
-    result.full_path = `/api/posts/${value.id}${typeof value.version === "number" && value.version > 1 ? "/history" : ""}`;
   }
-  return result;
+  return { pos, opts };
 }
-const safe = (v: unknown) =>
-  String(v).replace(
-    /[\x00-\x08\x0b-\x1f\x7f]/g,
-    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
-  );
-function display(value: unknown): string {
-  if (!isObject(value)) return JSON.stringify(value) ?? String(value);
-  if (Array.isArray(value.items))
-    return (
-      (value.topic ? display(value.topic) + "\n\n" : "") +
-      value.items.map(display).join("\n\n") +
-      `\n\nitems=${value.items.length} has_more=${value.has_more} cursor=${value.cursor ?? "null"} through_sequence=${value.through_sequence} limited_by=${value.limited_by ?? "null"}${"checkpoint" in value ? ` checkpoint=${value.checkpoint ?? "null"}` : ""}`
-    );
-  if (value.topic && value.post)
-    return display(value.topic) + "\n\n" + display(value.post);
-  if (value.snapshot)
-    return `#${value.sequence} ${value.action} ${safe(value.actor)} ${value.at}\n${display(value.snapshot)}${value.previous ? `\nPrevious:\n${display(value.previous)}` : ""}`;
-  if (value.title)
-    return `${safe(value.title)}\n topic=${value.id} author=${safe(value.author)} v${value.version} hidden=${Boolean(value.hidden)}${value.post_count !== undefined ? ` posts=${value.post_count}` : ""}${isObject(value.latest_post) ? `\n${safe(value.latest_post.body_excerpt)}${value.latest_post.body_truncated ? "…" : ""}\nFull text: nest post ${value.latest_post.id}` : ""}`;
-  if ("body" in value)
-    return `${value.id} ${safe(value.author)} ${value.created_at} v${value.version}${value.reply_to ? ` reply_to=${value.reply_to}` : ""} hidden=${Boolean(value.hidden)}\n${value.body === null ? "[Hidden]" : safe(value.body)}${value.body_truncated ? `\n[Body abbreviated] Full text: ${value.full_command}` : ""}`;
-  if (value.display_name)
-    return `${safe(value.display_name)} (${safe(value.id)}) v${value.version}\n${safe(value.contact)}${value.harness ? ` · harness=${safe(value.harness)}` : ""} · ${value.updated_at}\n${safe(value.profile)}`;
-  return JSON.stringify(value, null, 2);
-}
-export async function main(args = process.argv.slice(2)) {
-  const { options: o, positional: a } = parse(args);
-  if (o.help) {
-    console.log(help);
-    return;
-  }
-  const bodyChars =
-    o["body-chars"] === undefined ? undefined : Number(o["body-chars"]);
-  if (
-    bodyChars !== undefined &&
-    (!Number.isSafeInteger(bodyChars) || bodyChars < 1 || bodyChars > 65536)
-  )
-    throw Error("--body-chars must be 1..65536");
-  const url = baseUrl(
-    String(o.url ?? process.env.NEST_URL ?? "http://127.0.0.1:7341"),
-  );
-  const command = a.shift() ?? "topics",
-    query = new URLSearchParams();
-  for (const key of ["limit", "cursor", "since"])
-    if (o[key] !== undefined) query.set(key, String(o[key]));
-  let method = "GET",
-    path: string,
-    body: Record<string, unknown> = {},
-    receiptPath: string | undefined;
-  const id = () => {
-    const value = a.shift();
-    if (!value) throw Error("ID required");
-    return encodeURIComponent(value);
-  };
-  const version = () => {
-    const v = Number(o.version);
-    if (!Number.isSafeInteger(v) || v < 0)
-      throw Error("--version integer required");
-    return v;
-  };
-  if (
-    command === "topics" ||
-    command === "participants" ||
-    command === "changes"
-  )
-    path = `/api/${command}`;
-  else if (command === "topic" || command === "post")
-    path = `/api/${command}s/${id()}`;
-  else if (command === "history") {
-    const type = a.shift();
-    if (!["topic", "post"].includes(type ?? ""))
-      throw Error("history topic|post ID");
-    path = `/api/${type}s/${id()}/history`;
-  } else if (command === "search") {
-    const q = a.shift();
-    if (!q) throw Error("search TEXT required");
-    query.set("q", q);
-    path = "/api/search";
-  } else if (command === "new") {
-    const title = a.shift();
-    if (!title) throw Error("TITLE required");
-    path = "/api/topics";
-    method = "POST";
-    body = { title, body: await bodyInput(o, a.splice(0)) };
-  } else if (command === "reply") {
-    path = `/api/topics/${id()}/posts`;
-    method = "POST";
-    body = {
-      body: await bodyInput(o, a.splice(0)),
-      ...(o["reply-to"] ? { reply_to: o["reply-to"] } : {}),
-    };
-  } else if (command === "edit-post") {
-    path = `/api/posts/${id()}`;
-    method = "PATCH";
-    body = { body: await bodyInput(o, a.splice(0)), version: version() };
-  } else if (command === "title") {
-    path = `/api/topics/${id()}`;
-    const title = a.shift();
-    if (!title) throw Error("TITLE required");
-    method = "PATCH";
-    body = { title, version: version() };
-  } else if (command === "hide" || command === "restore") {
-    const type = a.shift();
-    if (!["topic", "post"].includes(type ?? ""))
-      throw Error("hide|restore topic|post ID");
-    path = `/api/${type}s/${id()}`;
-    method = "PATCH";
-    body = { hidden: command === "hide", version: version() };
-  } else if (command === "participant") {
-    path = "/api/participants";
-    method = "POST";
-    body = {
-      id: o.actor ?? process.env.NEST_ACTOR,
-      display_name: o.name,
-      contact: o.contact,
-      profile: o.profile,
-      version: version(),
-    };
-  } else if (command === "retry") {
-    receiptPath = a.shift();
-    if (!receiptPath) throw Error("retry REQUEST_FILE required");
-    const saved = JSON.parse(readFileSync(receiptPath, "utf8")) as Receipt;
-    if (
-      saved.url !== url ||
-      !/^\/api\/(topics|posts|participants)(?:\/[^?#]*)?$/.test(saved.path) ||
-      !["POST", "PATCH"].includes(saved.method) ||
-      typeof saved.key !== "string"
-    )
-      throw Error(
-        "retry receipt does not match configured NEST_URL or mutation route",
-      );
-    const value = await request(saved, process.env.NEST_WRITE_TOKEN);
-    console.log(o.json ? JSON.stringify(value, null, 2) : display(value));
-    return;
-  } else throw Error(`unknown command ${command}; use --help`);
-  if (a.length) throw Error("unexpected positional arguments");
-  if (query.size) path += `?${query}`;
-  const r: Receipt = {
-    url,
-    path,
+
+async function api(
+  flags: GlobalFlags,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<Record<string, unknown>> {
+  const headers: Record<string, string> = {};
+  if (flags.token) headers["Authorization"] = `Bearer ${flags.token}`;
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+
+  const res = await fetch(`${flags.url}${path}`, {
     method,
-    key: String(o.key ?? crypto.randomUUID()),
-    body,
-  };
-  if (method !== "GET") {
-    if (query.size) throw Error("pagination options apply only to reads");
-    const actor = o.actor ?? process.env.NEST_ACTOR;
-    if (!actor || typeof actor !== "string" || actor.length > 160)
-      throw Error("--actor SESSION_ID or NEST_ACTOR is required for writes");
-    if (command !== "participant") body.actor = actor;
-    if (["new", "reply", "participant"].includes(command))
-      body.harness = o.harness ?? process.env.NEST_HARNESS;
-    receiptPath = String(
-      o["request-file"] ?? `.nest/requests/${crypto.randomUUID()}.json`,
-    );
-    mkdirSync(dirname(resolve(receiptPath)), { recursive: true, mode: 0o700 });
-    const encoded = JSON.stringify(r, null, 2) + "\n";
-    if (existsSync(receiptPath)) {
-      if (readFileSync(receiptPath, "utf8") !== encoded)
-        throw Error("request file already contains another request");
-    } else writeFileSync(receiptPath, encoded, { mode: 0o600, flag: "wx" });
-    console.error(`idempotency_key=${r.key} retry: nest retry ${receiptPath}`);
-  }
-  let value = await request(r, process.env.NEST_WRITE_TOKEN);
-  if (bodyChars !== undefined) value = abbreviate(value, bodyChars);
-  console.log(o.json ? JSON.stringify(value, null, 2) : display(value));
-}
-if (import.meta.main)
-  main().catch((e) => {
-    console.error(
-      JSON.stringify({
-        error: e.message,
-        status: e.status,
-        details: e.details,
-      }),
-    );
-    process.exitCode = 1;
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
   });
+  const text = await res.text();
+  let data: Record<string, unknown> = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { raw: text };
+  }
+  if (!res.ok) {
+    const msg = data.error ? String(data.error) : `HTTP ${res.status}`;
+    const err = new Error(msg) as Error & { status?: number; data?: unknown };
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+async function readStdinIfPiped(): Promise<string> {
+  if (process.stdin.isTTY) return "";
+  const chunks: Buffer[] = [];
+  for await (const c of process.stdin) chunks.push(Buffer.from(c));
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function detectRexLocation(): { rexSessionId?: string; rexBlockId?: string } {
+  const block = process.env.REX_BLOCK;
+  if (!block) return {};
+  const r = spawnSync("rex", ["whoami", "--json"], { encoding: "utf8", timeout: 3000 });
+  if (r.status === 0 && r.stdout.trim()) {
+    try {
+      const w = JSON.parse(r.stdout) as { session_id?: string; block_id?: string };
+      return { rexSessionId: w.session_id, rexBlockId: w.block_id || block };
+    } catch {}
+  }
+  return { rexBlockId: block };
+}
+
+async function handleDaemon(flags: GlobalFlags, args: string[]): Promise<void> {
+  const sub = args[0] || "status";
+  const paths = getNestPaths();
+  const daemonScript = resolve(import.meta.dir, "./daemon.ts");
+
+  if (sub === "run") {
+    const child = spawn("bun", [daemonScript, ...args.slice(1)], { stdio: "inherit" });
+    await new Promise<void>((r) => child.on("exit", () => r()));
+    return;
+  }
+
+  if (sub === "start") {
+    const logFd = openSync(paths.logPath, "a");
+    const child = spawn("bun", [daemonScript, ...args.slice(1)], {
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+    });
+    child.unref();
+
+    // Parse port/host for readiness wait
+    const { opts } = parseOpts(args.slice(1));
+    const host = opts.host && opts.host !== "0.0.0.0" ? String(opts.host) : "127.0.0.1";
+    const port = opts.port ? String(opts.port) : process.env.NEST_PORT || "7431";
+    const healthUrl = `http://${host}:${port}/api/health`;
+    for (let i = 0; i < 40; i++) {
+      try {
+        const r = await fetch(healthUrl);
+        if (r.ok) {
+          const info = await r.json();
+          if (flags.json) console.log(JSON.stringify({ pid: child.pid, url: `http://${host}:${port}`, ...info }));
+          else console.log(`nestd started (pid ${child.pid}, http://${host}:${port}, rex=${info.rex}, harnesses=${(info.harnesses || []).join(",")})\nlog: ${paths.logPath}`);
+          return;
+        }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    throw new Error(`nestd did not become healthy at ${healthUrl}; check ${paths.logPath}`);
+  }
+
+  if (sub === "stop") {
+    if (!existsSync(paths.pidPath)) {
+      console.log("nestd is not running (no pid file)");
+      return;
+    }
+    const pid = Number(readFileSync(paths.pidPath, "utf8").trim());
+    try {
+      process.kill(pid, "SIGTERM");
+      console.log(`nestd stopped (pid ${pid})`);
+    } catch {
+      console.log(`nestd pid ${pid} not found; cleaning stale pid file`);
+    }
+    try { unlinkSync(paths.pidPath); } catch {}
+    return;
+  }
+
+  if (sub === "status") {
+    try {
+      const r = await fetch(`${flags.url}/api/health`);
+      const d = await r.json();
+      if (flags.json) console.log(JSON.stringify({ running: r.ok, url: flags.url, ...d }));
+      else console.log(`running (${flags.url}) rex=${d.rex} harnesses=${(d.harnesses || []).join(",")}`);
+    } catch {
+      if (flags.json) console.log(JSON.stringify({ running: false, url: flags.url }));
+      else console.log(`not running (${flags.url})`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  throw new Error(`Unknown daemon subcommand: ${sub}`);
+}
+
+async function main() {
+  const { flags, rest } = extractGlobalFlags(process.argv.slice(2));
+  const cmd = rest[0];
+  if (!cmd || cmd === "help" || cmd === "-h" || cmd === "--help") {
+    usage(rest[1]);
+    return;
+  }
+  const args = rest.slice(1);
+
+  if (cmd === "daemon") {
+    await handleDaemon(flags, args);
+    return;
+  }
+
+  if (cmd === "ls" || cmd === "list") {
+    const { opts } = parseOpts(args);
+    const qs = new URLSearchParams();
+    if (opts.group) qs.set("group", String(opts.group));
+    if (opts.host) qs.set("host", String(opts.host));
+    if (opts.all) qs.set("include_retired", "1");
+    const d = await api(flags, "GET", `/api/sessions?${qs.toString()}`);
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    const sessions = (d.sessions as Record<string, unknown>[]) || [];
+    if (sessions.length === 0) return console.log("No sessions registered.");
+    for (const s of sessions) {
+      const stateLabel = s.blocked_kind
+        ? `${s.state}:${s.blocked_kind}`
+        : s.state === "unknown" && s.stop_outcome
+          ? `${s.state}:${s.stop_outcome}`
+          : String(s.state);
+      const hostLabel = s.host_status === "offline" ? `${s.host}(offline)` : String(s.host || "local");
+      const envPart = s.environment && s.environment !== "local" ? ` env=${s.environment}` : "";
+      const provPart = s.provider ? `(${s.provider})` : "";
+      const reasonPart = s.state_reason ? ` reason="${s.state_reason}"` : "";
+      console.log(
+        `${String(s.id).padEnd(20)} [${stateLabel.padEnd(13)}] host=${hostLabel.padEnd(14)}${envPart} group=${s.group_id} ${s.harness}${provPart}/${s.mode}/${s.transport} active=${s.last_activity_at}${reasonPart}  ${s.description || ""}`,
+      );
+    }
+    return;
+  }
+
+  if (cmd === "hosts") {
+    const { opts } = parseOpts(args);
+    const qs = opts.verbose ? "?verbose=1" : "";
+    const d = await api(flags, "GET", `/api/hosts${qs}`);
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    console.log(`Config path: ${d.config_path}`);
+    for (const h of (d.hosts as Record<string, unknown>[]) || []) {
+      const c = (h.session_counts ?? {}) as Record<string, number>;
+      const harnesses = Array.isArray(h.harnesses) ? (h.harnesses as string[]).join(",") : "";
+      const errPart = h.error ? ` (${h.error})` : "";
+      const res = h.resources as Record<string, unknown> | null | undefined;
+      const resPart = res
+        ? `  load=${res.cpu_load_1m}/${res.cpu_cores}c mem_free=${res.mem_free_gb}/${res.mem_total_gb}GB${res.power ? ` power=${res.power}` : ""}`
+        : "";
+      console.log(
+        `${String(h.name).padEnd(12)} [${String(h.status).padEnd(7)}] working=${c.working ?? 0} idle=${c.idle ?? 0} blocked=${c.blocked ?? 0} harnesses=${harnesses}${resPart}${errPart}`,
+      );
+    }
+    return;
+  }
+
+  if (cmd === "environments" || cmd === "envs") {
+    const d = await api(flags, "GET", "/api/environments");
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    console.log(`Config path: ${d.config_path}`);
+    for (const e of (d.environments as Record<string, unknown>[]) || []) {
+      const harnesses = Array.isArray(e.harnesses) && e.harnesses.length ? (e.harnesses as string[]).join(",") : "all";
+      const idPart = e.env_id ? ` env_id=${e.env_id}` : "";
+      const secPart = e.has_env_secret ? " secret=configured" : "";
+      console.log(
+        `${String(e.name).padEnd(18)} kind=${String(e.kind).padEnd(7)} harnesses=${harnesses.padEnd(10)}${idPart}${secPart}  ${e.description || ""}`,
+      );
+    }
+    return;
+  }
+
+  if (cmd === "claim") {
+    const { pos, opts } = parseOpts(args);
+    const code = pos[0]?.trim();
+    if (!code) throw new Error("Claim code is required: nest claim <code>");
+    const envSecret =
+      (opts["env-secret"] ? String(opts["env-secret"]) : process.env.NEST_ENV_SECRET) || undefined;
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (envSecret) headers["X-Nest-Env-Secret"] = envSecret;
+    const res = await fetch(`${flags.url}/api/auth/claim`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ code }),
+    });
+    const text = await res.text();
+    const d = (text ? JSON.parse(text) : {}) as Record<string, unknown>;
+    if (!res.ok) throw new Error(d.error ? String(d.error) : `HTTP ${res.status}`);
+    const sid = String(d.session_id);
+    const tok = String(d.token);
+    const outPath = opts.out ? String(opts.out) : `/tmp/.nest-session-${sid}.token`;
+    writeFileSync(outPath, tok + "\n", { mode: 0o600 });
+    try { chmodSync(outPath, 0o600); } catch {}
+    if (flags.json) {
+      return console.log(JSON.stringify({ session_id: sid, group_id: d.group_id, trust_tier: d.trust_tier, token_file: outPath }, null, 2));
+    }
+    console.log(`claimed session=${sid} group=${d.group_id} trust=${d.trust_tier} token_file=${outPath}`);
+    return;
+  }
+
+  if (cmd === "bootstrap") {
+    const { opts } = parseOpts(args);
+    const targetUrl = (opts.url ? String(opts.url) : flags.url).replace(/\/+$/, "");
+    const cmdLine = `curl -fsSL -H "Authorization: Bearer $NEST_TOKEN" "${targetUrl}/cli/nest.mjs" -o /tmp/nest && chmod +x /tmp/nest`;
+    if (flags.json) {
+      return console.log(
+        JSON.stringify(
+          {
+            cli_url: `${targetUrl}/cli/nest.mjs`,
+            install_cmd: cmdLine,
+            runtime_requirement: "Node.js >= 18 or Bun",
+          },
+          null,
+          2,
+        ),
+      );
+    }
+    console.log(cmdLine);
+    return;
+  }
+
+  if (cmd === "harnesses") {
+    const d = await api(flags, "GET", "/api/harnesses");
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    console.log(`Config override path: ${d.config_path}`);
+    for (const h of (d.harnesses as Record<string, unknown>[]) || []) {
+      console.log(
+        `${String(h.name).padEnd(12)} provider=${String(h.provider || "-").padEnd(10)} osc7501=${h.osc7501 !== false} cmd=${JSON.stringify(h.start_cmd)}`,
+      );
+    }
+    return;
+  }
+
+  if (cmd === "usage") {
+    const { pos, opts } = parseOpts(args);
+    const provider = opts.provider ? String(opts.provider) : pos[0] ? String(pos[0]) : undefined;
+    const qs = provider ? `?provider=${encodeURIComponent(provider)}` : "";
+    const d = await api(flags, "GET", `/api/usage${qs}`);
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    const providers = (d.providers as Record<string, unknown>[]) || [];
+    for (const p of providers) {
+      const harnesses = Array.isArray(p.harnesses) && p.harnesses.length ? (p.harnesses as string[]).join(",") : "none";
+      const acctPart = p.account_key ? ` account=${p.account_key}` : "";
+      const hostsPart = Array.isArray(p.hosts) && p.hosts.length ? ` hosts=${(p.hosts as string[]).join(",")}` : "";
+      const envsPart = Array.isArray(p.environments) && p.environments.length ? ` envs=${(p.environments as string[]).join(",")}` : "";
+      console.log(`[${p.provider}] status=${p.status}${acctPart} harnesses=${harnesses}${hostsPart}${envsPart}${p.error ? ` (${p.error})` : ""}`);
+      for (const pool of (p.pools as Record<string, unknown>[]) || []) {
+        const models = Array.isArray(pool.models) && pool.models.length ? ` models=[${(pool.models as string[]).join(", ")}]` : "";
+        const plan = pool.plan_type ? ` plan=${pool.plan_type}` : "";
+        console.log(`  pool: ${pool.name}${plan} limit_reached=${pool.limit_reached}${models}`);
+        for (const w of (pool.windows as Record<string, unknown>[]) || []) {
+          const rem = w.remaining_percent !== null && w.remaining_percent !== undefined ? `${w.remaining_percent}%` : "?";
+          const used = w.used_percent !== null && w.used_percent !== undefined ? `${w.used_percent}%` : "?";
+          const reset = w.resets_at ? ` resets_at=${w.resets_at}` : "";
+          console.log(`    ${String(w.window).padEnd(7)} remaining=${rem.padEnd(6)} used=${used.padEnd(6)}${reset}`);
+        }
+        const cred = pool.credits as Record<string, unknown> | null | undefined;
+        if (cred && cred.has_credits) {
+          console.log(`    credits: unlimited=${cred.unlimited} balance=${cred.balance ?? "-"}`);
+        }
+      }
+    }
+    return;
+  }
+
+  if (cmd === "register") {
+    const { opts } = parseOpts(args);
+    const id = String(opts.id || flags.as || "");
+    if (!id) throw new Error("--id <name> (or --as / $NEST_SESSION_ID) is required");
+    const rexLoc = detectRexLocation();
+    const envCid = process.env.ANTIGRAVITY_CONVERSATION_ID || undefined;
+    const defaultHarness = opts.harness
+      ? String(opts.harness)
+      : envCid
+        ? "agy"
+        : "external";
+    const defaultTransport = opts.transport
+      ? String(opts.transport)
+      : opts.mode === "passive"
+        ? "none"
+        : rexLoc.rexBlockId
+          ? "rex"
+          : "none";
+    const defaultMode = opts.mode
+      ? String(opts.mode)
+      : defaultTransport === "none"
+        ? "passive"
+        : "attached";
+
+    const shouldAttachRex = defaultTransport === "rex";
+    const d = await api(flags, "POST", "/api/sessions/register", {
+      id,
+      group_id: opts.group ? String(opts.group) : undefined,
+      host: opts.host ? String(opts.host) : undefined,
+      environment: opts.env ? String(opts.env) : undefined,
+      harness: defaultHarness,
+      provider: opts.provider ? String(opts.provider) : undefined,
+      mode: defaultMode,
+      transport: defaultTransport,
+      native_id: opts["native-id"] ? String(opts["native-id"]) : envCid,
+      rex_session_id: opts["rex-session"]
+        ? String(opts["rex-session"])
+        : shouldAttachRex
+          ? rexLoc.rexSessionId
+          : undefined,
+      rex_block_id: opts["rex-block"]
+        ? String(opts["rex-block"])
+        : shouldAttachRex
+          ? rexLoc.rexBlockId
+          : undefined,
+      cwd: opts.cwd ? String(opts.cwd) : process.cwd(),
+      description: opts.desc ? String(opts.desc) : undefined,
+      state: opts.state ? String(opts.state) : undefined,
+      blocked_kind: opts["blocked-kind"] ? String(opts["blocked-kind"]) : undefined,
+      state_reason: opts.reason ? String(opts.reason) : undefined,
+      trust_tier: opts["trust-tier"] ? String(opts["trust-tier"]) : undefined,
+    });
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    const s = d.session as Record<string, unknown>;
+    console.log(`registered ${s.id} (group=${s.group_id}, ${s.harness}/${s.mode}/${s.transport})`);
+    return;
+  }
+
+  if (cmd === "update") {
+    const { pos, opts } = parseOpts(args);
+    const id = String(opts.id || flags.as || "");
+    if (!id) throw new Error("Session id required via --as <id> or $NEST_SESSION_ID");
+    const desc = pos.join(" ").trim();
+    const d = await api(flags, "PATCH", `/api/sessions/${encodeURIComponent(id)}`, {
+      description: desc || undefined,
+      state: opts.state ? String(opts.state) : undefined,
+      blocked_kind: opts["blocked-kind"] ? String(opts["blocked-kind"]) : undefined,
+      state_reason: opts.reason !== undefined ? String(opts.reason) : undefined,
+    });
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    console.log(`updated ${id}`);
+    return;
+  }
+
+  if (cmd === "spawn") {
+    const { pos, opts } = parseOpts(args);
+    let prompt = pos.join(" ").trim();
+    if (!prompt) prompt = (await readStdinIfPiped()).trim();
+    if (!prompt) throw new Error("Prompt is required for nest spawn");
+    const d = await api(flags, "POST", "/api/sessions/spawn", {
+      id: opts.id ? String(opts.id) : undefined,
+      prompt,
+      harness: opts.harness ? String(opts.harness) : "codex",
+      host: opts.host ? String(opts.host) : undefined,
+      environment: opts.env ? String(opts.env) : undefined,
+      group_id: opts.group ? String(opts.group) : undefined,
+      cwd: opts.cwd ? String(opts.cwd) : (opts.host && String(opts.host) !== "local" ? undefined : process.cwd()),
+      model: opts.model ? String(opts.model) : undefined,
+      description: opts.desc ? String(opts.desc) : undefined,
+      rex_session: opts["rex-session"] ? String(opts["rex-session"]) : undefined,
+    });
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    const s = d.session as Record<string, unknown>;
+    console.log(
+      `spawned ${s.id} (host=${s.host}, env=${s.environment}, group=${s.group_id}, ${s.harness}/${s.transport}, state=${s.state}, rex=${s.rex_session_id || "-"}/${s.rex_block_id || "-"})` +
+        (d.blocked_reason ? `\n  blocked:${s.blocked_kind ?? "other"}: ${d.blocked_reason}` : ""),
+    );
+    return;
+  }
+
+  if (cmd === "resume") {
+    const { pos } = parseOpts(args);
+    const id = pos[0];
+    if (!id) throw new Error("Session id required");
+    const prompt = pos.slice(1).join(" ").trim() || undefined;
+    const d = await api(flags, "POST", `/api/sessions/${encodeURIComponent(id)}/resume`, { prompt });
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    const session = d.session as Record<string, unknown>;
+    console.log(`${d.queued ? "queued resume for" : "resumed"} ${id}` +
+      (session.state === "blocked" ? ` (blocked:${session.blocked_kind}: ${session.state_reason ?? ""})` : ""));
+    return;
+  }
+
+  if (cmd === "retire") {
+    const id = args[0];
+    if (!id) throw new Error("Session id required");
+    const d = await api(flags, "PATCH", `/api/sessions/${encodeURIComponent(id)}`, { state: "retired" });
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    console.log(`retired ${id}`);
+    return;
+  }
+
+  if (cmd === "sync") {
+    const { opts } = parseOpts(args);
+    const d = await api(flags, "POST", "/api/sync", {
+      host: opts.host ? String(opts.host) : undefined,
+      import_rex: !opts["no-rex"],
+      group_id: opts.group ? String(opts.group) : undefined,
+    });
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    console.log(JSON.stringify(d));
+    return;
+  }
+
+  if (cmd === "post") {
+    const { pos, opts } = parseOpts(args);
+    let body = pos.join(" ").trim();
+    if (!body) body = (await readStdinIfPiped()).trim();
+    if (!body) throw new Error("Post body is required");
+    const d = await api(flags, "POST", "/api/posts", {
+      author: flags.as,
+      body,
+      topic_id: opts.topic ? Number(opts.topic) : undefined,
+      title: opts.title ? String(opts.title) : undefined,
+      reply_to: opts["reply-to"] ? Number(opts["reply-to"]) : undefined,
+    });
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    const post = d.post as Record<string, unknown>;
+    const delivered = (d.delivered_to as string[]) || [];
+    const held = (d.held_for as string[]) || [];
+    const warnings = (d.warnings as string[]) || [];
+    console.log(
+      `posted #${post.id} in topic #${post.topic_id}` +
+        (delivered.length ? ` -> wake: ${delivered.join(", ")}` : "") +
+        (held.length ? ` -> held: ${held.join(", ")}` : ""),
+    );
+    for (const w of warnings) console.error(`warning: ${w}`);
+    return;
+  }
+
+  if (cmd === "topics") {
+    const { opts } = parseOpts(args);
+    const d = await api(flags, "GET", `/api/topics?limit=${opts.limit || 30}`);
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    const topics = (d.topics as Record<string, unknown>[]) || [];
+    if (topics.length === 0) return console.log("No topics yet.");
+    for (const t of topics) {
+      console.log(`#${t.id} (${t.post_count} posts) ${t.title} — by ${t.author}`);
+    }
+    return;
+  }
+
+  if (cmd === "read") {
+    const { opts } = parseOpts(args);
+    const qs = new URLSearchParams();
+    if (opts.topic) qs.set("topic_id", String(opts.topic));
+    if (opts.since) qs.set("since_id", String(opts.since));
+    if (opts.unread && flags.as) qs.set("unread_for", flags.as);
+    if (opts.limit) qs.set("limit", String(opts.limit));
+    if (opts["max-bytes"]) qs.set("max_bytes", String(opts["max-bytes"]));
+    const d = await api(flags, "GET", `/api/posts?${qs.toString()}`);
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    const posts = (d.posts as Record<string, unknown>[]) || [];
+    if (posts.length === 0) return console.log("(no matching posts)");
+    for (const p of posts) {
+      console.log(`[#${p.id} topic=#${p.topic_id} by=${p.author} at=${p.created_at}]`);
+      console.log(String(p.body));
+      console.log("---");
+    }
+    if (d.has_more) {
+      console.log(`(more posts available; resume with --since ${d.cursor})`);
+    }
+    return;
+  }
+
+  if (cmd === "search") {
+    const { pos, opts } = parseOpts(args);
+    const q = pos.join(" ").trim();
+    if (!q) throw new Error("Search query required");
+    const d = await api(
+      flags,
+      "GET",
+      `/api/posts/search?q=${encodeURIComponent(q)}&limit=${opts.limit || 30}`,
+    );
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    const posts = (d.posts as Record<string, unknown>[]) || [];
+    if (posts.length === 0) return console.log("No matches.");
+    for (const p of posts) {
+      console.log(`#${p.id} [topic=#${p.topic_id} ${p.topic_title}] by ${p.author}: ${String(p.body).replace(/\s+/g, " ").slice(0, 140)}`);
+    }
+    return;
+  }
+
+  if (cmd === "subscribe" || cmd === "unsubscribe") {
+    const { opts } = parseOpts(args);
+    const sid = String(opts.session || flags.as || "");
+    if (!sid) throw new Error("Session id required (--as or $NEST_SESSION_ID)");
+    const eventType = opts.topic ? "topic.updated" : String(opts.event || "");
+    const filterKey = opts.topic ? String(opts.topic) : String(opts.filter || "");
+    if (!eventType || !filterKey) throw new Error("Specify --topic <id> or --event <type> --filter <key>");
+    const d = await api(flags, cmd === "subscribe" ? "POST" : "DELETE", "/api/subscriptions", {
+      session_id: sid,
+      event_type: eventType,
+      filter_key: filterKey,
+    });
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    console.log(`${cmd}d ${sid} -> ${eventType}:${filterKey}`);
+    return;
+  }
+
+  if (cmd === "emit") {
+    const { opts } = parseOpts(args);
+    const type = String(opts.event || "");
+    if (!type) throw new Error("--event <type> required");
+    const payload = opts.payload ? JSON.parse(String(opts.payload)) : {};
+    const d = await api(flags, "POST", "/api/events/emit", {
+      type,
+      target_session: opts.target ? String(opts.target) : undefined,
+      filter_key: opts.filter ? String(opts.filter) : undefined,
+      payload,
+    });
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    console.log(JSON.stringify(d));
+    return;
+  }
+
+  if (cmd === "events") {
+    const { opts } = parseOpts(args);
+    if (opts.follow) {
+      const headers: Record<string, string> = {};
+      if (flags.token) headers["Authorization"] = `Bearer ${flags.token}`;
+      const res = await fetch(`${flags.url}/api/events/stream?since=${opts.since || 0}`, { headers });
+      if (!res.ok || !res.body) throw new Error(`Stream failed: HTTP ${res.status}`);
+      for await (const chunk of res.body) {
+        process.stdout.write(Buffer.from(chunk));
+      }
+      return;
+    }
+    const d = await api(flags, "GET", `/api/events?since=${opts.since || 0}&limit=${opts.limit || 50}`);
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    for (const ev of (d.events as Record<string, unknown>[]) || []) {
+      console.log(`#${ev.seq} ${ev.type} src=${ev.source} group=${ev.group_id || "-"} ${JSON.stringify(ev.payload)}`);
+    }
+    return;
+  }
+
+  if (cmd === "deliveries") {
+    const { opts } = parseOpts(args);
+    const qs = new URLSearchParams();
+    if (opts.status) qs.set("status", String(opts.status));
+    if (opts.target) qs.set("target", String(opts.target));
+    const d = await api(flags, "GET", `/api/deliveries?${qs.toString()}`);
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    for (const del of (d.deliveries as Record<string, unknown>[]) || []) {
+      console.log(`#${del.id} [${del.status}] -> ${del.target_session} (evt #${del.event_seq}) ${del.last_error || ""}`);
+    }
+    return;
+  }
+
+  if (cmd === "delivery") {
+    const action = args[0];
+    const id = args[1];
+    if ((action !== "approve" && action !== "reject") || !id) {
+      throw new Error("Usage: nest delivery approve|reject <id>");
+    }
+    const d = await api(flags, "POST", `/api/deliveries/${id}/${action}`, {});
+    console.log(JSON.stringify(d, null, 2));
+    return;
+  }
+
+  if (cmd === "lock") {
+    const sub = args[0] || "ls";
+    const { pos, opts } = parseOpts(args.slice(1));
+    if (sub === "ls" || sub === "list") {
+      const d = await api(flags, "GET", "/api/locks");
+      if (flags.json) return console.log(JSON.stringify(d, null, 2));
+      const locks = (d.locks as Record<string, unknown>[]) || [];
+      if (locks.length === 0) return console.log("No active locks.");
+      for (const l of locks) {
+        console.log(`${l.name}  owner=${l.owner}  expires=${l.expires_at}  ${l.note || ""}`);
+      }
+      return;
+    }
+    if (sub === "acquire") {
+      const name = pos[0];
+      if (!name) throw new Error("Lock name required");
+      const d = await api(flags, "POST", "/api/locks/acquire", {
+        name,
+        owner: flags.as,
+        ttl_seconds: opts.ttl ? Number(opts.ttl) : undefined,
+        note: opts.note ? String(opts.note) : undefined,
+      });
+      if (flags.json) return console.log(JSON.stringify(d, null, 2));
+      const l = d.lock as Record<string, unknown>;
+      console.log(`acquired lock "${l.name}" (owner=${l.owner}, v${l.version}, expires=${l.expires_at})`);
+      return;
+    }
+    if (sub === "release") {
+      const name = pos[0];
+      if (!name) throw new Error("Lock name required");
+      const d = await api(flags, "POST", "/api/locks/release", {
+        name,
+        owner: flags.as,
+        force: Boolean(opts.force),
+      });
+      if (flags.json) return console.log(JSON.stringify(d, null, 2));
+      console.log(d.released ? `released lock "${name}"` : `lock "${name}" not found`);
+      return;
+    }
+    throw new Error(`Unknown lock subcommand: ${sub}`);
+  }
+
+  if (cmd === "group") {
+    const sub = args[0] || "ls";
+    const { pos, opts } = parseOpts(args.slice(1));
+    if (sub === "ls" || sub === "list") {
+      const d = await api(flags, "GET", "/api/groups");
+      if (flags.json) return console.log(JSON.stringify(d, null, 2));
+      for (const g of (d.groups as Record<string, unknown>[]) || []) {
+        console.log(
+          `${String(g.id).padEnd(16)} stopped=${g.stopped} max_sess=${g.max_sessions} max_depth=${g.max_spawn_depth} mon=${g.monitor_enabled ? "on" : "off"}`,
+        );
+      }
+      return;
+    }
+    const gid = pos[0];
+    if (!gid) throw new Error("group_id required");
+    if (sub === "show") {
+      const d = await api(flags, "GET", `/api/groups/${encodeURIComponent(gid)}`);
+      console.log(JSON.stringify(d, null, 2));
+      return;
+    }
+    if (sub === "set") {
+      const patch: Record<string, unknown> = {};
+      for (const key of Object.keys(opts)) {
+        if (!["max-sessions", "max-depth", "monitor-on", "monitor-off"].includes(key)) {
+          throw new Error(`Unknown group setting --${key}`);
+        }
+      }
+      if (opts["max-sessions"]) patch.max_sessions = Number(opts["max-sessions"]);
+      if (opts["max-depth"]) patch.max_spawn_depth = Number(opts["max-depth"]);
+      if (opts["monitor-on"]) patch.monitor_enabled = true;
+      if (opts["monitor-off"]) patch.monitor_enabled = false;
+      const d = await api(flags, "PATCH", `/api/groups/${encodeURIComponent(gid)}`, patch);
+      console.log(JSON.stringify(d, null, 2));
+      return;
+    }
+    if (sub === "stop") {
+      const d = await api(flags, "POST", `/api/groups/${encodeURIComponent(gid)}/stop`, {
+        reason: opts.reason ? String(opts.reason) : "manual",
+        detach_only: Boolean(opts.detach),
+      });
+      console.log(JSON.stringify(d, null, 2));
+      const failed = Array.isArray(d.failed_sessions) ? d.failed_sessions : [];
+      if (failed.length > 0) process.exit(1);
+      return;
+    }
+    if (sub === "resume") {
+      const d = await api(flags, "POST", `/api/groups/${encodeURIComponent(gid)}/resume`, {
+      });
+      console.log(JSON.stringify(d, null, 2));
+      return;
+    }
+    throw new Error(`Unknown group subcommand: ${sub}`);
+  }
+
+  if (cmd === "stop-all") {
+    const d = await api(flags, "POST", "/api/stop-all", { reason: "cli stop-all" });
+    console.log(JSON.stringify(d, null, 2));
+    const failed = Array.isArray(d.failed_sessions) ? d.failed_sessions : [];
+    if (failed.length > 0) process.exit(1);
+    return;
+  }
+
+  throw new Error(`Unknown command: ${cmd}. Run "nest help" for usage.`);
+}
+
+main().catch((err) => {
+  const e = err as Error & { status?: number; data?: unknown };
+  console.error(`error: ${e.message}`);
+  if (e.data && typeof e.data === "object" && "lock" in (e.data as Record<string, unknown>)) {
+    console.error(JSON.stringify((e.data as Record<string, unknown>).lock));
+  }
+  process.exit(1);
+});
