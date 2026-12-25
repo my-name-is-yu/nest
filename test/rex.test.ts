@@ -903,6 +903,83 @@ describe("quota and runtime capacity", () => {
     return { d, mock, store, spawn, status, close };
   }
 
+  test("duplicate spawn preserves the original block, group and token", async () => {
+    const { d, mock, store, spawn, close } = await fixture();
+    try {
+      const original = await spawn("worker");
+      await expect(d.spawnSession({
+        id: " Worker ", group_id: "other", harness: "codex", prompt: "collision",
+      }, admin)).rejects.toMatchObject({ status: 409 });
+      store.updateGroup("q", { max_sessions: 1 });
+      await expect(spawn("worker")).rejects.toMatchObject({ status: 409 });
+      expect(store.getSessionByToken(original.token)).toEqual(original.session);
+      expect(mock.getSpawnCount()).toBe(1);
+      await d.stopGroup("q");
+      expect(mock.blocks.size).toBe(0);
+    } finally { close(); }
+  });
+
+  test("late OSC from a closed block cannot revive a stopped worker", async () => {
+    const { d, mock, store, spawn, status, close } = await fixture();
+    try {
+      const { session } = await spawn("worker");
+      const old = mock.blocks.get(session.rex_block_id!)!;
+      await d.stopGroup("q");
+      store.resumeGroup("q");
+      status(old, "working");
+      expect(store.getSession("worker")).toMatchObject({ state: "stopped", stop_outcome: "stopped" });
+    } finally { close(); }
+  });
+
+  for (const mode of ["spawn", "resume", "queued"] as const) {
+    test("stop wins during submit verification: " + mode, async () => {
+      const { d, mock, store, spawn, close } = await fixture();
+      try {
+        if (mode !== "spawn") {
+          const { session } = await spawn("worker");
+          mock.blocks.delete(session.rex_block_id!);
+          store.updateSession("worker", { state: "stopped", stop_outcome: "stopped", native_id: "thread-1" });
+        }
+        Object.assign(d.rex, { verifySubmitDelayMs: 400 });
+        let submitted!: () => void;
+        const entered = new Promise<void>(resolve => { submitted = resolve; });
+        mock.setOnSendKey((_, key) => { if (key === "enter") submitted(); });
+        if (mode === "queued") {
+          store.createPost({ author: "human", author_trust_tier: "human", body: "@worker wake" });
+        }
+        const operation = mode === "spawn" ? spawn("worker")
+          : mode === "resume" ? d.resumeSession("worker", admin) : d.drainOnce();
+        const result = operation.then(() => 200, err => err.status);
+        await entered;
+        if (mode === "resume") await d.stopAll();
+        else await d.stopGroup("q");
+        store.resumeGroup("q");
+        const code = await result;
+        expect(store.getSession("worker")).toMatchObject({ state: "stopped", stop_outcome: "stopped" });
+        expect(mock.blocks.size).toBe(0);
+        expect(code).toBe(mode === "queued" ? 200 : 409);
+        if (mode === "queued") {
+          expect(store.listDeliveries({ target_session: "worker" }).map(x => x.status)).toEqual(["cancelled"]);
+        }
+      } finally { close(); }
+    });
+  }
+
+  for (const outcome of ["detached", "stop_unconfirmed"] as const) {
+    test("late launch cannot overwrite " + outcome, async () => {
+      const { d, store, spawn, close } = await fixture();
+      try {
+        d.rex.stopSession = async () => ({ ok: true, outcome });
+        const result = spawn("worker").then(() => 200, err => err.status);
+        await d.stopGroup("q");
+        await result;
+        expect(store.getSession("worker")).toMatchObject({
+          state: "unknown", stop_outcome: outcome, rex_block_id: null, rex_session_id: null,
+        });
+      } finally { close(); }
+    });
+  }
+
   for (const emit of [true, false]) {
     test("10ms quota after submit retains reason and wakes Monitor once, event=" + emit, async () => {
       const { d, mock, store, spawn, status, close } = await fixture();

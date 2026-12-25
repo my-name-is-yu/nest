@@ -577,6 +577,8 @@ export class RexRuntime {
           ? (eventData.records[0] as Record<string, unknown> | undefined)
           : undefined);
       const session = this.store.getSessionByRexBlock(blockId, hostName) ?? this.store.getSessionByRexBlock(blockId);
+      // A reopened worker gets a new block mapping before accepting status events.
+      if (session?.state === "stopped" && session.stop_outcome === "stopped") return;
       if (session && session.state !== "retired" && rec) {
         const rawSt = String(rec.state ?? "");
         const recMsg = rec.msg ? String(rec.msg) : null;
@@ -969,6 +971,7 @@ export class RexRuntime {
       verifyOscSubmit?: boolean;
       preStatusEpoch?: number;
       preStatusUpdatedAt?: string | null;
+      signal?: AbortSignal;
       onBeforeSubmit?: () => void;
       onSubmitFailed?: () => void;
     },
@@ -984,6 +987,7 @@ export class RexRuntime {
     const preEpoch = opts?.preStatusEpoch ?? (this.blockStatusEpoch.get(rexBlockId) ?? 0);
     const preUpdatedAt = opts?.preStatusUpdatedAt ?? null;
 
+    opts?.signal?.throwIfAborted();
     // Pipe via stdin so prompts with leading dashes or long text never collide with CLI flags
     const sRes = this.execHost(hostName, ["send", "-s", rexSessionId, "-b", rexBlockId], {
       timeout: 5000,
@@ -995,6 +999,7 @@ export class RexRuntime {
       // wait long enough that submitKey is treated as Submit rather than an embedded newline.
       const waitMs = singleLine.length > 80 ? Math.max(this.submitDelayMs, 450) : this.submitDelayMs;
       await Bun.sleep(waitMs);
+      opts?.signal?.throwIfAborted();
     }
 
     // Mark working RIGHT BEFORE submitKey so any fast (<500ms) working -> done event
@@ -1022,6 +1027,7 @@ export class RexRuntime {
     // NEVER resend Enter if ANY OSC 7501 event arrived or updated_at moved (even if the turn
     // already finished and returned to done/idle within 500ms!).
     await Bun.sleep(this.verifySubmitDelayMs);
+    opts?.signal?.throwIfAborted();
     const curEpoch = this.blockStatusEpoch.get(rexBlockId) ?? 0;
     const postSt = this.getBlockProgramStatus(rexSessionId, rexBlockId, hostName);
     const statusMoved =
@@ -1213,6 +1219,7 @@ export class RexRuntime {
     cfg: HarnessConfig,
     initialPrompt: string,
     opts?: {
+      signal?: AbortSignal;
       rexSessionLabel?: string;
       existingRexSessionId?: string | null;
       mode?: "start" | "resume";
@@ -1282,6 +1289,7 @@ export class RexRuntime {
       let readyUpdatedAt: string | null = null;
 
       while (Date.now() < deadline) {
+        opts?.signal?.throwIfAborted();
         const proc = this.getBlockProcess(sessionId, blockId, hostName);
         if (proc.status === "exited" || proc.status === "not_found") {
           throw new Error(`Process exited during startup in Rex block ${blockId} on host "${hostName}"`);
@@ -1329,6 +1337,7 @@ export class RexRuntime {
       if (!oscReady && !sawOsc) {
         if (this.submitDelayMs > 0) await Bun.sleep(this.submitDelayMs);
         const sRes = await this.sendLine(sessionId, blockId, initialPrompt, {
+          signal: opts?.signal,
           hostName,
           submitKey: cfg.submit_key || "enter",
           verifyOscSubmit: false,
@@ -1345,6 +1354,7 @@ export class RexRuntime {
       const preEpoch = this.blockStatusEpoch.get(blockId) ?? 0;
       const submitStartedSec = Math.floor(Date.now() / 1000);
       const sRes = await this.sendLine(sessionId, blockId, initialPrompt, {
+        signal: opts?.signal,
         hostName,
         submitKey: cfg.submit_key || "enter",
         verifyOscSubmit: true,
@@ -1403,6 +1413,7 @@ export class RexRuntime {
 
     // Non-OSC-7501 harness
     await Bun.sleep(cfg.startup_delay_ms ?? 1500);
+    opts?.signal?.throwIfAborted();
     const proc = this.getBlockProcess(sessionId, blockId, hostName);
     if (proc.status === "exited" || proc.status === "not_found") {
       throw new Error(`Non-OSC harness exited during startup in Rex block ${blockId}`);
@@ -1421,6 +1432,7 @@ export class RexRuntime {
       };
     }
     const sRes = await this.sendLine(sessionId, blockId, initialPrompt, {
+      signal: opts?.signal,
       hostName,
       submitKey: cfg.submit_key || "enter",
       verifyOscSubmit: false,
@@ -1433,7 +1445,7 @@ export class RexRuntime {
     return { submitted: true, rex_session_id: sessionId, rex_block_id: blockId, state: "unknown" };
   }
 
-  async deliver(session: SessionRecord, line: string, retryQuota = false): Promise<DeliverResult> {
+  async deliver(session: SessionRecord, line: string, retryQuota = false, signal?: AbortSignal): Promise<DeliverResult> {
     if (session.state === "blocked" && session.blocked_kind === "quota" && !retryQuota) {
       return { status: "deferred", reason: "Waiting for quota recovery" };
     }
@@ -1482,9 +1494,11 @@ export class RexRuntime {
         try {
           const reopened = await this.spawn(session, cfg, line, {
             mode: "resume",
+            signal,
             existingRexSessionId: session.rex_session_id,
             peerCountInSameCwd: peerCount,
           });
+          signal?.throwIfAborted();
           this.store.updateSession(
             session.id,
             {
@@ -1598,6 +1612,7 @@ export class RexRuntime {
     const prevBlockedKind = session.blocked_kind;
     const prevStateReason = session.state_reason;
     const sRes = await this.sendLine(rsid, rbid, line, {
+      signal,
       hostName,
       submitKey,
       verifyOscSubmit: usesOsc,

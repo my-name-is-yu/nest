@@ -7,7 +7,7 @@ import { HarnessRegistry } from "./harnesses.ts";
 import { HostRegistry } from "./hosts.ts";
 import { saveSessionToken, type NestPaths } from "./paths.ts";
 import { UncertainSubmitError, RexRuntime, type RexRunner } from "./rex.ts";
-import { HttpError, NestStore } from "./store.ts";
+import { HttpError, NestStore, validateHandle } from "./store.ts";
 import { UsageService, type UsageProbeRunner } from "./usage.ts";
 import {
   MONITOR_REVALUATION_PROMPT,
@@ -50,7 +50,7 @@ export class Dispatcher {
   public publicNestUrl: string | null;
 
   private readonly quotaRetries = new Set<string>();
-  private readonly busySessions = new Set<string>();
+  private readonly busySessions = new Map<string, AbortController>();
   private draining = false;
   private drainScheduled = false;
   private drainAgain = false;
@@ -211,6 +211,12 @@ export class Dispatcher {
     this.rex.stop();
   }
 
+  private beginOperation(id: string): AbortSignal {
+    const controller = new AbortController();
+    this.busySessions.set(id, controller);
+    return controller.signal;
+  }
+
   private scheduleRetry(delayMs = 2000): void {
     if (this.stopped || this.retryTimer) return;
     this.retryTimer = setTimeout(() => {
@@ -284,12 +290,12 @@ export class Dispatcher {
       const text = this.formatDeliveryPayload(session, batch);
 
       let result: DeliverResult;
-      this.busySessions.add(targetId);
+      const signal = this.beginOperation(targetId);
       try {
         if (this.customHandler) {
           result = await this.customHandler.deliver(session, text, batch);
         } else if (session.transport === "rex") {
-          result = await this.rex.deliver(session, text, retryQuota);
+          result = await this.rex.deliver(session, text, retryQuota, signal);
         } else {
           result = {
             status: "failed",
@@ -304,6 +310,10 @@ export class Dispatcher {
       }
       if (this.stopped) return false;
 
+      if (signal.aborted) {
+        this.store.cancelDeliveries(ids, "Group stopped during delivery");
+        continue;
+      }
       const parked = this.store.getSession(targetId)?.blocked_kind === "quota";
       if (result.status === "delivered") {
         this.store.completeDeliveries(ids, session.group_id);
@@ -460,12 +470,13 @@ export class Dispatcher {
     const groupId = req.group_id || parent?.group_id || "default";
     const parentDepth = parent ? parent.spawn_depth : -1;
 
+    const id = validateHandle(req.id || `${harnessCfg.name}-${randomBytes(3).toString("hex")}`);
+    // Report conflicts even at capacity. The insert transaction also enforces uniqueness.
+    if (this.store.getSession(id)) throw new HttpError(409, `Session "${id}" already exists`);
     const gate = this.store.checkCanSpawn(groupId, parentDepth);
     if (!gate.allowed) {
       throw new HttpError(429, gate.reason || "Spawn blocked by group budget/state");
     }
-
-    const id = req.id || `${harnessCfg.name}-${randomBytes(3).toString("hex")}`;
 
     // Enforce trust boundary: lower-trust sessions cannot spawn higher-trust sessions
     const requestedTier = req.trust_tier || (principal.trustTier === "untrusted" ? "untrusted" : "standard");
@@ -497,6 +508,7 @@ export class Dispatcher {
       created_by: creator,
       spawn_depth: Math.max(0, parentDepth + 1),
       issue_token: true,
+      create_only: true,
     });
 
     if (token) saveSessionToken(this.paths, session.id, token);
@@ -513,16 +525,18 @@ export class Dispatcher {
     const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag} ${cliCtx.context}${claimFlag}`;
     const fullPrompt = `${factualHeader} ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
 
-    this.busySessions.add(session.id);
+    const signal = this.beginOperation(session.id);
     try {
       const spawnRes = this.customHandler?.spawn
         ? await this.customHandler.spawn(session, fullPrompt)
         : await this.rex.spawn(session, harnessCfg, fullPrompt, {
+            signal,
             rexSessionLabel: req.rex_session,
             mode: "start",
             token,
           });
 
+      signal.throwIfAborted();
       const updated = this.store.updateSession(
         session.id,
         {
@@ -556,6 +570,7 @@ export class Dispatcher {
         ...(spawnRes.blocked_reason ? { blocked_reason: spawnRes.blocked_reason } : {}),
       };
     } catch (err) {
+      signal.throwIfAborted();
       // Once a block exists, a failed launch RPC does not prove that the process exited.
       const current = this.store.getSession(session.id);
       if (current && current.state !== "retired" && current.state !== "stopped") {
@@ -624,16 +639,17 @@ export class Dispatcher {
 
     const msg = prompt || `[nest event] resumed ${s.id} ${this.resolveSessionCliContext(s).context}`;
 
-    this.busySessions.add(s.id);
+    const signal = this.beginOperation(s.id);
     let res: DeliverResult;
     try {
       res = this.customHandler
         ? await this.customHandler.deliver(s, msg, [])
-        : await this.rex.deliver(s, msg, quota);
+        : await this.rex.deliver(s, msg, quota, signal);
     } finally {
       this.busySessions.delete(s.id);
       this.scheduleDrain();
     }
+    signal.throwIfAborted();
     if (res.pendingInit) {
       this.store.emitTargetedEvent({
         type: "session.init", source: "human", source_trust_tier: "human",
@@ -668,6 +684,11 @@ export class Dispatcher {
     stop_results: SessionStopResult[];
   }> {
     const sessions = this.store.listSessions({ group_id: groupId });
+    // Invalidate the whole group before awaiting the first stop, even if it resumes immediately.
+    for (const s of sessions) {
+      this.quotaRetries.delete(s.id);
+      this.busySessions.get(s.id)?.abort(new HttpError(409, "Group stopped during operation"));
+    }
     const stopped: string[] = [];
     const detached: string[] = [];
     const unconfirmed: { session_id: string; reason: string }[] = [];
@@ -829,8 +850,10 @@ export class Dispatcher {
     const unconfirmed: { group_id: string; session_id: string; reason: string }[] = [];
     const statusUnavailable: { group_id: string; session_id: string; reason: string }[] = [];
     const failed: { group_id: string; session_id: string; error: string }[] = [];
-    for (const g of groups) {
-      const r = await this.stopGroup(g.id, reason);
+    // Start every stop before waiting for slow hosts in any one group.
+    const results = await Promise.all(groups.map(g => this.stopGroup(g.id, reason)));
+    for (const [i, g] of groups.entries()) {
+      const r = results[i];
       stopped.push(g.id);
       for (const sid of r.detached_sessions) detached.push({ group_id: g.id, session_id: sid });
       for (const u of r.unconfirmed_sessions) unconfirmed.push({ group_id: g.id, ...u });

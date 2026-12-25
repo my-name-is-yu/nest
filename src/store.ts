@@ -494,6 +494,7 @@ export class NestStore {
     created_by?: string;
     spawn_depth?: number;
     issue_token?: boolean;
+    create_only?: boolean;
   }): { session: SessionRecord; token?: string; created: boolean } {
     const id = validateHandle(input.id);
     if (input.trust_tier !== undefined && !["human", "standard", "untrusted"].includes(input.trust_tier)) {
@@ -511,6 +512,7 @@ export class NestStore {
       this.ensureGroup(groupId);
       const existing = this.getSession(id);
       if (existing) {
+        if (input.create_only) throw new HttpError(409, `Session "${id}" already exists`);
         this.db
           .query(
             `UPDATE sessions SET
