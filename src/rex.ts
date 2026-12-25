@@ -1,7 +1,9 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { dirname } from "node:path";
+import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import type { EnvironmentRegistry } from "./environments.ts";
-import type { HarnessRegistry } from "./harnesses.ts";
+import { ResumeUnavailableError, type HarnessRegistry } from "./harnesses.ts";
 import { collectLocalResources, type HostRegistry } from "./hosts.ts";
 import type { NestStore } from "./store.ts";
 import type {
@@ -95,6 +97,60 @@ const defaultRunner: RexRunner = {
  * non-destructive delivery, approval/input-conflict guards, host disconnect/reconcile,
  * resume, and stop uniformly across local and remote (`rex -S <host>`) Rex servers.
  */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Extract the exact persistent Codex thread UUID written to `$CODEX_HOME/history.jsonl`
+ * for a given Nest session prompt. Scans bottom-up and verifies timestamp + exact session identity.
+ */
+export function parseCodexHistoryForNativeId(
+  jsonlText: string,
+  sessionId: string,
+  expectedPrompt: string,
+  sinceEpochSec: number,
+): string | null {
+  const lines = jsonlText.split(/\r?\n/);
+  const normPrompt = expectedPrompt.trim();
+  const idPrefix = `[nest session] id=${sessionId} `;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const raw = lines[i]?.trim();
+    if (!raw || !raw.startsWith("{")) continue;
+    try {
+      const entry = JSON.parse(raw) as Record<string, unknown>;
+      const sid = typeof entry.session_id === "string" ? entry.session_id.trim() : "";
+      if (!UUID_RE.test(sid)) continue;
+      const ts = typeof entry.ts === "number" ? entry.ts : null;
+      if (ts !== null && ts < sinceEpochSec - 5) continue;
+      const text = typeof entry.text === "string" ? entry.text.trim() : "";
+      if (!text) continue;
+      if (text === normPrompt || text.startsWith(idPrefix)) {
+        return sid;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function readTailUtf8(filePath: string, maxBytes = 131072): string | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    const st = statSync(filePath);
+    const size = st.size;
+    if (size <= 0) return "";
+    const toRead = Math.min(size, maxBytes);
+    const buf = Buffer.alloc(toRead);
+    const fd = openSync(filePath, "r");
+    try {
+      readSync(fd, buf, 0, toRead, size - toRead);
+    } finally {
+      closeSync(fd);
+    }
+    return buf.toString("utf8");
+  } catch {
+    return null;
+  }
+}
+
 export class RexRuntime {
   private available = false;
   private globalEventsProcs = new Map<string, ChildProcess>();
@@ -102,6 +158,11 @@ export class RexRuntime {
   private reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private lastSentAt = new Map<string, number>();
   private blockStatusEpoch = new Map<string, number>();
+  private pendingCloudHistory = new Map<
+    string,
+    { hostName: string; prompt: string; sinceSec: number }
+  >();
+  private cloudCaptureTimers = new Set<ReturnType<typeof setTimeout>>();
   private stopped = false;
 
   constructor(
@@ -119,6 +180,7 @@ export class RexRuntime {
     private verifySubmitDelayMs = 500,
     private publicNestUrl?: string | null,
     private readSessionToken?: (sessionId: string) => string | null,
+    private codexHistoryPath?: string,
   ) {}
 
   isAvailable(): boolean {
@@ -217,6 +279,9 @@ export class RexRuntime {
 
   stop(): void {
     this.stopped = true;
+    for (const t of this.cloudCaptureTimers) clearTimeout(t);
+    this.cloudCaptureTimers.clear();
+    this.pendingCloudHistory.clear();
     for (const [, timer] of this.reconnectTimers) clearTimeout(timer);
     this.reconnectTimers.clear();
     for (const [, proc] of this.globalEventsProcs) {
@@ -392,6 +457,67 @@ export class RexRuntime {
   }
 
   /** Public for unit testing Rex JSON event ingestion directly. */
+  private resolveLocalCodexHistoryPath(): string {
+    if (this.codexHistoryPath) return this.codexHistoryPath;
+    if (process.env.CODEX_HOME) return join(process.env.CODEX_HOME, "history.jsonl");
+    return join(homedir(), ".codex", "history.jsonl");
+  }
+
+  /**
+   * Attempt to capture the persistent Codex Cloud thread UUID from `$CODEX_HOME/history.jsonl`
+   * (locally or via zero-window Rex probe on a remote host).
+   */
+  async tryCaptureCodexCloudNativeId(sessionId: string): Promise<string | null> {
+    const pending = this.pendingCloudHistory.get(sessionId);
+    if (!pending) return null;
+    const cur = this.store.getSession(sessionId);
+    if (!cur || cur.native_id) {
+      this.pendingCloudHistory.delete(sessionId);
+      return cur?.native_id ?? null;
+    }
+
+    let tailText: string | null = null;
+    const hostCfg = this.resolveHostStrict(pending.hostName);
+    if (!hostCfg) return null;
+
+    if (hostCfg.endpoint === null) {
+      tailText = readTailUtf8(this.resolveLocalCodexHistoryPath());
+    } else {
+      const probe = await this.runEphemeralProbe(
+        pending.hostName,
+        `H="\${CODEX_HOME:-\$HOME/.codex}/history.jsonl"; [ -f "$H" ] && tail -n 80 "$H" || true`,
+        6000,
+      );
+      if (probe.ok) tailText = probe.output;
+    }
+
+    if (!tailText) return null;
+    const found = parseCodexHistoryForNativeId(tailText, sessionId, pending.prompt, pending.sinceSec);
+    if (found) {
+      this.pendingCloudHistory.delete(sessionId);
+      this.cb.onNativeId(sessionId, found);
+      return found;
+    }
+    return null;
+  }
+
+  private scheduleCodexCloudIdCapture(
+    sessionId: string,
+    hostName: string,
+    prompt: string,
+    sinceSec: number,
+  ): void {
+    this.pendingCloudHistory.set(sessionId, { hostName, prompt, sinceSec });
+    for (const delayMs of [1200, 3500, 8000, 16000]) {
+      const t = setTimeout(() => {
+        this.cloudCaptureTimers.delete(t);
+        if (this.stopped || !this.pendingCloudHistory.has(sessionId)) return;
+        void this.tryCaptureCodexCloudNativeId(sessionId);
+      }, delayMs);
+      this.cloudCaptureTimers.add(t);
+    }
+  }
+
   handleRexEventLine(line: string, hostName = "local"): void {
     let raw: Record<string, unknown>;
     try {
@@ -486,6 +612,9 @@ export class RexRuntime {
                 blockedKind: null,
                 stateReason: errReason,
               });
+              if (this.pendingCloudHistory.has(session.id)) {
+                void this.tryCaptureCodexCloudNativeId(session.id);
+              }
               this.cb.onActivityReady();
             }
           } else {
@@ -1102,6 +1231,7 @@ export class RexRuntime {
 
       if (this.submitDelayMs > 0) await Bun.sleep(this.submitDelayMs);
       const preEpoch = this.blockStatusEpoch.get(blockId) ?? 0;
+      const submitStartedSec = Math.floor(Date.now() / 1000);
       const sRes = await this.sendLine(sessionId, blockId, initialPrompt, {
         hostName,
         submitKey: cfg.submit_key || "enter",
@@ -1120,9 +1250,21 @@ export class RexRuntime {
       }
       this.lastSentAt.set(session.id, Date.now());
 
+      let capturedNativeId: string | undefined;
+      if (mode === "start" && cfg.name === "codex" && envConfig?.kind === "cloud") {
+        this.scheduleCodexCloudIdCapture(session.id, hostName, initialPrompt, submitStartedSec);
+        const immediate = await this.tryCaptureCodexCloudNativeId(session.id);
+        if (immediate) capturedNativeId = immediate;
+      }
+
       const liveAfter = this.store.getSession(session.id);
       if (liveAfter && (this.blockStatusEpoch.get(blockId) ?? 0) > preEpoch) {
-        return { rex_session_id: sessionId, rex_block_id: blockId, state: liveAfter.state };
+        return {
+          ...(capturedNativeId ? { native_id: capturedNativeId } : {}),
+          rex_session_id: sessionId,
+          rex_block_id: blockId,
+          state: liveAfter.state,
+        };
       }
       if (sRes.statusMoved && sRes.postStatus?.state && sRes.postStatus.state !== "working") {
         if (sRes.postStatus.state === "idle") {
@@ -1131,9 +1273,19 @@ export class RexRuntime {
             stateReason: null,
           });
         }
-        return { rex_session_id: sessionId, rex_block_id: blockId, state: sRes.postStatus.state };
+        return {
+          ...(capturedNativeId ? { native_id: capturedNativeId } : {}),
+          rex_session_id: sessionId,
+          rex_block_id: blockId,
+          state: sRes.postStatus.state,
+        };
       }
-      return { rex_session_id: sessionId, rex_block_id: blockId, state: "working" };
+      return {
+        ...(capturedNativeId ? { native_id: capturedNativeId } : {}),
+        rex_session_id: sessionId,
+        rex_block_id: blockId,
+        state: "working",
+      };
     }
 
     // Non-OSC-7501 harness
@@ -1208,7 +1360,6 @@ export class RexRuntime {
           session.harness,
           session.cwd,
           hostName,
-          session.environment || "local",
         ).length;
         try {
           const reopened = await this.spawn(session, cfg, line, {
@@ -1237,8 +1388,11 @@ export class RexRuntime {
           }
           return { status: "delivered" };
         } catch (err) {
-          const msg = String(err);
-          const permanent = msg.includes("Refusing unsafe resume_last_cmd");
+          const msg = err instanceof Error ? err.message : String(err);
+          const permanent =
+            err instanceof ResumeUnavailableError ||
+            msg.includes("resume_unavailable") ||
+            msg.includes("Refusing unsafe resume_last_cmd");
           return { status: "failed", reason: `Rex reopen failed: ${msg}`, permanent };
         }
       }
@@ -1401,6 +1555,9 @@ export class RexRuntime {
     const resumeCmd = this.getBlockResumeCommand(session.rex_session_id, session.rex_block_id, hostName);
     if (resumeCmd) {
       this.cb.onResumeCommand(session.id, resumeCmd);
+    }
+    if (this.pendingCloudHistory.has(session.id)) {
+      await this.tryCaptureCodexCloudNativeId(session.id);
     }
 
     const cfg = this.harnesses.get(session.harness);

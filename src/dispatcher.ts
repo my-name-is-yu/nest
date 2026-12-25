@@ -69,6 +69,7 @@ export class Dispatcher {
       extraEnvironments?: Record<string, Partial<EnvironmentConfig>>;
       publicNestUrl?: string | null;
       customHandler?: CustomTransportHandler;
+      codexHistoryPath?: string;
     },
   ) {
     this.customHandler = opts?.customHandler ?? null;
@@ -150,6 +151,7 @@ export class Dispatcher {
       500,
       this.publicNestUrl,
       readSavedToken,
+      opts?.codexHistoryPath,
     );
 
     this.usage = new UsageService(this.harnesses, opts?.usageRunner, 12000, this.hosts, {
@@ -578,6 +580,9 @@ export class Dispatcher {
       : await this.rex.deliver(s, msg);
 
     if (res.status === "failed") {
+      if (res.reason?.includes("resume_unavailable")) {
+        throw new HttpError(409, res.reason);
+      }
       throw new HttpError(502, `Resume failed: ${res.reason}`);
     }
     if (res.status === "deferred") {

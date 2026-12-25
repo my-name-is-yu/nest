@@ -269,26 +269,26 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       harnesses.buildCommand(codexCfg, researchSess, "start", { envConfig: envs.resolve("cloud:research") }),
     ).toEqual(["codex", "--cloud", "--env", "env_res_1", "-m", "gpt-5.4"]);
 
-    // Resume with explicit native_id vs --last
-    const withId = makeDummySession({ environment: "cloud", native_id: "task_123" });
+    // Resume with explicit native_id succeeds; Cloud resume WITHOUT native_id MUST fail with resume_unavailable (NEVER --last!)
+    const withId = makeDummySession({ environment: "cloud", native_id: "6b2e0265-089c-83ec-8a9e-9572ad67e0af" });
     expect(harnesses.buildCommand(codexCfg, withId, "resume", { envConfig: envs.resolve("cloud") })).toEqual([
       "codex",
       "resume",
       "--cloud",
-      "task_123",
+      "6b2e0265-089c-83ec-8a9e-9572ad67e0af",
     ]);
-    expect(
+    expect(() =>
       harnesses.buildCommand(codexCfg, cloudSess, "resume", {
         peerCountInSameCwd: 0,
         envConfig: envs.resolve("cloud"),
       }),
-    ).toEqual(["codex", "resume", "--cloud", "--last"]);
+    ).toThrow(/resume_unavailable/);
     expect(() =>
-      harnesses.buildCommand(codexCfg, cloudSess, "resume", {
-        peerCountInSameCwd: 1,
-        envConfig: envs.resolve("cloud"),
+      harnesses.buildCommand(codexCfg, researchSess, "resume", {
+        peerCountInSameCwd: 0,
+        envConfig: envs.resolve("cloud:research"),
       }),
-    ).toThrow(/Refusing unsafe resume_last_cmd/);
+    ).toThrow(/resume_unavailable/);
 
     // agy remote environment
     const remoteSess = makeDummySession({ harness: "agy", environment: "remote:proj-alpha" });
@@ -305,41 +305,31 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
     ).toThrow(/does not support environment/);
   });
 
-  test("Store scopes shared-cwd peer check by (harness, host, environment, cwd) so local peer never blocks cloud resume", () => {
+  test("Store shared-cwd peer check does NOT weaken guard across different environments on same host", () => {
     const dir = mkdtempSync(join(tmpdir(), "nest-env-store-"));
     cleanupDirs.push(dir);
     const store = new NestStore(join(dir, "nest.db"));
     try {
       store.registerSession({
-        id: "local-a",
+        id: "cloud-env-a",
         harness: "codex",
         host: "local",
-        environment: "local",
+        environment: "cloud:a",
         mode: "managed",
         transport: "rex",
         cwd: "/tmp/repo",
       });
       store.registerSession({
-        id: "cloud-a",
+        id: "cloud-env-b",
         harness: "codex",
         host: "local",
-        environment: "cloud",
+        environment: "cloud:b",
         mode: "managed",
         transport: "rex",
         cwd: "/tmp/repo",
       });
-      expect(store.listPeersInSameCwd("cloud-a", "codex", "/tmp/repo", "local", "cloud").length).toBe(0);
-
-      store.registerSession({
-        id: "cloud-b",
-        harness: "codex",
-        host: "local",
-        environment: "cloud",
-        mode: "managed",
-        transport: "rex",
-        cwd: "/tmp/repo",
-      });
-      expect(store.listPeersInSameCwd("cloud-a", "codex", "/tmp/repo", "local", "cloud").length).toBe(1);
+      // Different environments in the same cwd MUST still see each other as peers!
+      expect(store.listPeersInSameCwd("cloud-env-a", "codex", "/tmp/repo", "local").length).toBe(1);
     } finally {
       store.close();
     }
@@ -353,8 +343,10 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
     const store = new NestStore(paths.dbPath);
     const runner = new CloudMockRexRunner();
 
+    const codexHistory = join(dir, "codex-history.jsonl");
     const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:0", "/usr/local/bin/nest", {
       rexRunner: runner,
+      codexHistoryPath: codexHistory,
       extraEnvironments: {
         "cloud:research": {
           kind: "cloud",
@@ -429,7 +421,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       expect(runner.sentInputs[0].text).toContain("url=https://mac-mini.tail940ec4.ts.net:8445");
       expect(runner.sentInputs[0].text).toContain("cli=/tmp/nest");
 
-      // 4. Stopping a cloud session sends double escape + ctrl+c, polls until Cloud turn reports done, then closes Rex block
+      // 4. Stopping a cloud session BEFORE native_id is captured -> resume MUST return HTTP 409 resume_unavailable (NEVER --last!)
       const stopResp = await fetch(`${baseUrl}/api/groups/g-cloud/stop`, {
         method: "POST",
         headers,
@@ -447,12 +439,34 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       expect(runner.statusPollsAfterInterrupt).toBeGreaterThanOrEqual(2);
       expect(runner.closedBlocks.length).toBe(1);
 
-      // 5. Resuming group + cloud session reopens with `codex resume --cloud --last` and cloud URL/CLI (never loopback)
       await fetch(`${baseUrl}/api/groups/g-cloud/resume`, {
         method: "POST",
         headers,
         body: JSON.stringify({}),
       });
+      const refusedResume = await fetch(`${baseUrl}/api/sessions/cloud-1/resume`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({}),
+      });
+      expect(refusedResume.status).toBe(409);
+      expect(await refusedResume.text()).toContain("resume_unavailable");
+
+      // 5. When Codex records its persistent Cloud thread UUID in history.jsonl, Nest captures exact native_id
+      //    and resumes with `codex resume --cloud <exact-uuid>` (zero --last ambiguity)!
+      const exactUuid = "6b2e0265-089c-83ec-8a9e-9572ad67e0af";
+      writeFileSync(
+        codexHistory,
+        JSON.stringify({
+          session_id: exactUuid,
+          ts: Math.floor(Date.now() / 1000),
+          text: runner.sentInputs[0].text,
+        }) + "\n",
+      );
+      const captured = await dispatcher.rex.tryCaptureCodexCloudNativeId("cloud-1");
+      expect(captured).toBe(exactUuid);
+      expect(store.getSession("cloud-1")?.native_id).toBe(exactUuid);
+
       const resResp = await fetch(`${baseUrl}/api/sessions/cloud-1/resume`, {
         method: "POST",
         headers,
@@ -460,7 +474,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       });
       expect(resResp.status).toBe(200);
       const reopened = [...runner.blocks.values()][0];
-      expect(reopened.cmd.slice(-4)).toEqual(["codex", "resume", "--cloud", "--last"]);
+      expect(reopened.cmd.slice(-4)).toEqual(["codex", "resume", "--cloud", exactUuid]);
       const resumeMsg = runner.sentInputs[runner.sentInputs.length - 1].text;
       expect(resumeMsg).toContain("url=https://mac-mini.tail940ec4.ts.net:8445");
       expect(resumeMsg).toContain("cli=/tmp/nest");

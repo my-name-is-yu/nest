@@ -663,23 +663,24 @@ export class NestStore {
     return rows.map((r) => this.mapSession(r));
   }
 
+  /**
+   * Check whether other non-retired sessions of the same harness on the same host share `cwd`.
+   * Intentionally NOT partitioned by `environment` so two different environments sharing a `cwd`
+   * can never bypass the `--last` collision guard.
+   */
   listPeersInSameCwd(
     sessionId: string,
     harness: string,
     cwd: string,
     host = "local",
-    environment = "local",
   ): SessionRecord[] {
     const target = cwd ? resolve(cwd) : "";
     if (!target) return [];
     const rows = this.db
       .query(
-        `SELECT * FROM sessions WHERE id != ? AND harness = ? AND host = ? AND environment = ? AND state != 'retired'`,
+        `SELECT * FROM sessions WHERE id != ? AND harness = ? AND host = ? AND state != 'retired'`,
       )
-      .all(sessionId, harness, host.trim().toLowerCase(), environment.trim() || "local") as Record<
-      string,
-      unknown
-    >[];
+      .all(sessionId, harness, host.trim().toLowerCase()) as Record<string, unknown>[];
     return rows
       .map((r) => this.mapSession(r))
       .filter((s) => s.cwd && resolve(s.cwd) === target);

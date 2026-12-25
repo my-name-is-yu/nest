@@ -2,6 +2,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import type { EnvironmentConfig, HarnessConfig, SessionRecord } from "./types.ts";
 
+export class ResumeUnavailableError extends Error {
+  readonly code = "resume_unavailable";
+  constructor(message: string) {
+    super(message);
+    this.name = "ResumeUnavailableError";
+  }
+}
+
 /**
  * Built-in declarative harness specs.
  * Users can override any field or register entirely new Coding Agents by editing
@@ -41,7 +49,6 @@ export const BUILTIN_HARNESSES: Record<string, HarnessConfig> = {
       cloud: {
         start_cmd: ["codex", "--cloud"],
         resume_cmd: ["codex", "resume", "--cloud", "{{native_id}}"],
-        resume_last_cmd: ["codex", "resume", "--cloud", "--last"],
         env_id_args: ["--env", "{{env_id}}"],
         model_args: ["-m", "{{model}}"],
         startup_timeout_ms: 30000,
@@ -81,7 +88,6 @@ export const BUILTIN_HARNESSES: Record<string, HarnessConfig> = {
       remote: {
         start_cmd: ["agy", "--no-server", "--mode", "auto", "--remote-agent"],
         resume_cmd: ["agy", "--no-server", "--mode", "auto", "--remote-agent", "-r", "{{native_id}}"],
-        resume_last_cmd: ["agy", "--no-server", "--mode", "auto", "--remote-agent", "--continue"],
         env_id_args: ["--project", "{{env_id}}"],
         model_args: ["--model", "{{model}}"],
         startup_timeout_ms: 30000,
@@ -234,10 +240,16 @@ export class HarnessRegistry {
         usedOsc7577Command = true;
       } else if (session.native_id && activeResume && activeResume.length > 0) {
         template = [...activeResume];
+      } else if (isNonLocalEnv) {
+        // Cloud/remote sessions MUST NEVER guess via --last or open a brand-new unrelated thread on resume
+        // unless exact identity (OSC 7577 resume_command or persistent native_id) is recorded.
+        throw new ResumeUnavailableError(
+          `resume_unavailable: Cannot safely resume ${cfg.name} session "${session.id}" in environment "${envCfg!.name}" without a recorded persistent native_id or OSC 7577 resume_command`,
+        );
       } else if (activeResumeLast && activeResumeLast.length > 0) {
         const peers = opts?.peerCountInSameCwd ?? 0;
         if (peers > 0 && !cfg.allow_shared_cwd_resume_last) {
-          throw new Error(
+          throw new ResumeUnavailableError(
             `Refusing unsafe resume_last_cmd for "${session.id}": ${peers} other ${session.harness} session(s) share cwd "${session.cwd}" and no OSC 7577 resume_command or native_id is recorded`,
           );
         }
