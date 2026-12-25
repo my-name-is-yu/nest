@@ -255,6 +255,9 @@ export class NestStore {
     const cols = new Set(
       (this.db.query(`PRAGMA table_info(sessions)`).all() as { name: string }[]).map((c) => c.name),
     );
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('posts') WHERE name='author_trust_tier'").get()) {
+      this.db.exec("ALTER TABLE posts ADD COLUMN author_trust_tier TEXT");
+    }
     if (!cols.has("wake_turn")) this.db.exec(`ALTER TABLE sessions ADD COLUMN wake_turn INTEGER NOT NULL DEFAULT 0`);
     if (!cols.has("host")) this.db.exec(`ALTER TABLE sessions ADD COLUMN host TEXT NOT NULL DEFAULT 'local'`);
     if (!cols.has("environment")) this.db.exec(`ALTER TABLE sessions ADD COLUMN environment TEXT NOT NULL DEFAULT 'local'`);
@@ -1015,8 +1018,8 @@ export class NestStore {
 
       const pres = this.db
         .query(
-          `INSERT INTO posts (topic_id, author, body, reply_to, mentions_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO posts (topic_id, author, body, reply_to, mentions_json, created_at, author_trust_tier)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           topicId,
@@ -1025,6 +1028,7 @@ export class NestStore {
           input.reply_to ?? null,
           JSON.stringify(resolvedMentions),
           now,
+          input.author_trust_tier,
         );
       postId = Number(pres.lastInsertRowid);
 

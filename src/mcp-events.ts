@@ -1,3 +1,5 @@
+import { shouldHoldDelivery } from "./auth.ts";
+import type { TrustTier } from "./types.ts";
 import { Database } from "bun:sqlite";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { resolve4 } from "node:dns/promises";
@@ -65,7 +67,7 @@ export class MentionEvents {
   private board: Database;
   private timer: ReturnType<typeof setInterval>;
   private pending = new Map<string, symbol>();
-  private running = false;
+  private running = new Set<string>();
   private closed = false;
 
   constructor(paths: NestPaths, private origin: string, private send: Sender = sendWebhook) {
@@ -148,19 +150,22 @@ export class MentionEvents {
   private allowed(r: Route) {
     const binding = this.state.query("SELECT native_id FROM mcp_bindings WHERE binding_key=? AND session_id=?")
       .get(r.owner, r.session) as {native_id:string} | null;
-    return binding && this.board.query(`SELECT 1 FROM sessions WHERE id=? AND native_id=?
-      AND state!='retired' AND mode='passive' AND transport='none'`).get(r.session, binding.native_id);
+    return binding && this.board.query(`SELECT trust_tier FROM sessions WHERE id=? AND native_id=?
+      AND state!='retired' AND mode='passive' AND transport='none'`).get(r.session, binding.native_id) as { trust_tier: TrustTier } | null;
   }
 
   async tick() {
-    if (this.running || this.closed) return;
-    this.running = true;
-    try {
-      const rows = this.state.query("SELECT route FROM mention_routes").all() as {route:string}[];
-      await Promise.all(rows.map(row => this.deliver(JSON.parse(row.route))));
-    } finally {
-      this.running = false;
-    }
+    if (this.closed) return;
+    const rows = this.state.query("SELECT id, route FROM mention_routes").all() as {id:string; route:string}[];
+    await Promise.all(rows.map(async ({ id, route }) => {
+      if (this.running.has(id)) return;
+      this.running.add(id);
+      try {
+        await this.deliver(JSON.parse(route));
+      } finally {
+        this.running.delete(id);
+      }
+    }));
   }
 
   private async deliver(route: Route) {
@@ -169,15 +174,19 @@ export class MentionEvents {
       this.remove(id);
       return;
     }
-    const rows = this.board.query("SELECT id, topic_id, author, mentions_json, created_at FROM posts WHERE id>? ORDER BY id LIMIT 100")
-      .all(route.after) as {id:number; topic_id:number; author:string; mentions_json:string; created_at:string}[];
+    const rows = this.board.query("SELECT id, topic_id, author, author_trust_tier, mentions_json, created_at FROM posts WHERE id>? ORDER BY id LIMIT 100")
+      .all(route.after) as {id:number; topic_id:number; author:string; author_trust_tier:TrustTier | null; mentions_json:string; created_at:string}[];
     for (const row of rows) {
-      if (row.author !== session && JSON.parse(row.mentions_json).includes(session)) {
+      if (row.author_trust_tier && row.author !== session && JSON.parse(row.mentions_json).includes(session)) {
         const eventId = `${id}-${row.id}`;
         for (let attempt = 0; attempt < 3; attempt++) {
           if (attempt) await Bun.sleep(1000 * attempt);
           const current = this.current(id);
-          if (!current || current.expires <= Date.now() || !this.allowed(current) || current.after !== route.after) return;
+          if (!current || current.expires <= Date.now() || current.after !== route.after) return;
+          const target = this.allowed(current);
+          if (!target) return;
+          // Passive targets have no approval queue. Keep upward mentions pull-only.
+          if (shouldHoldDelivery(row.author_trust_tier, target.trust_tier)) break;
           const { status } = await post(this.send, current, eventId, { eventId, name, timestamp: row.created_at,
             data: { topic_id: row.topic_id, post_id: row.id }, cursor: null }).catch(() => ({ status: 0 }));
           if (this.closed || this.current(id)?.verified !== current.verified) return;

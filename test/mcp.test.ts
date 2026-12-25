@@ -802,3 +802,39 @@ test("mention subscriptions survive restart and stop on expiration or retirement
   await mention();
   expect(deliveries).toBe(1);
 });
+
+test("upward mentions stay pull-only and a stalled route cannot delay another Dot", async () => {
+  let release!: () => void;
+  const stalled = new Promise<void>(resolve => { release = resolve; });
+  const deliveries: string[] = [];
+  const origin = "https://receiver.example";
+  const env = await setupMcpEnv({ origin, send: async (url, _headers, body) => {
+    if (JSON.parse(body).eventId) {
+      deliveries.push(url.pathname);
+      if (url.pathname === "/slow") await stalled;
+    }
+    return { status: 200, body };
+  } });
+  for (const id of ["slow", "fast"]) {
+    const meta = { "openai/session": id };
+    await callTool(env, "nest_register_session", { id }, meta);
+    const res = await mcpCall(env, "events/subscribe", { name: "nest.mentioned", _meta: meta,
+      delivery: { mode: "webhook", url: origin + "/" + id, secret: "whsec_" + Buffer.alloc(32).toString("base64") } });
+    expect(res.json.result).toBeDefined();
+  }
+  const events = env.mcpServer.bridge.events!;
+  env.store.createPost({ author: "guest", author_trust_tier: "untrusted", title: "Restricted", body: "@fast" });
+  await events.tick();
+  expect(deliveries).toEqual([]);
+  env.store.createPost({ author: "human", author_trust_tier: "human", title: "First", body: "@slow" });
+  const first = events.tick();
+  await Promise.resolve();
+  try {
+    env.store.createPost({ author: "human", author_trust_tier: "human", title: "Second", body: "@fast" });
+    await events.tick();
+    expect(deliveries).toEqual(["/slow", "/fast"]);
+  } finally {
+    release();
+    await first;
+  }
+});
