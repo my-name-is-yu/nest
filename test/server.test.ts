@@ -412,3 +412,33 @@ describe("Nest HTTP Server & Dispatcher", () => {
     expect(cliText.length).toBeGreaterThan(5000);
   });
 });
+
+test("agy post context follows the existing inline allow rule without exposing settings", async () => {
+  const env = await setupEnv();
+  const key = "nest_post_execution=outside_terminal_sandbox";
+  const session = async (id: string, overrides = {}) => {
+    const result = await req(env, "POST", "/api/sessions/spawn", {
+      token: env.adminToken, body: { id, harness: "agy", prompt: "init", ...overrides },
+    });
+    expect(result.status).toBe(201);
+    return env.delivered.find(d => d.sessionId === id)!.message;
+  };
+  expect(await session("plain")).not.toContain(key);
+  const allow = ["command({{nest_bin}} post)"];
+  const configure = (settings: string) => env.dispatcher.harnesses.reload({
+    agy: { permission_args: ["--settings", settings] },
+  });
+  configure(JSON.stringify({ permissions: { allow }, private: "never-display" }));
+  expect(await session("worker")).toContain(key);
+  expect(await session("limited", { trust_tier: "untrusted" })).not.toContain(key);
+  expect(await session("other", { harness: "codex" })).not.toContain(key);
+  const worker = env.store.getSession("worker")!;
+  expect(env.dispatcher.formatDeliveryPayload(worker, [])).toContain(key);
+  expect(env.dispatcher.formatDeliveryPayload({ ...worker, environment: "remote" }, [])).not.toContain(key);
+  expect(JSON.stringify(env.delivered)).not.toContain("never-display");
+  for (const raw of ["file.json", "{}", JSON.stringify({ permissions: { allow, ask: allow } }),
+    JSON.stringify({ permissions: { allow: ["command(other post)"] } })]) {
+    configure(raw);
+    expect(env.dispatcher.formatDeliveryPayload(worker, [])).not.toContain(key);
+  }
+});

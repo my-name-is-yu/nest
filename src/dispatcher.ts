@@ -328,6 +328,7 @@ export class Dispatcher {
     callbackReachable: boolean;
     callbackNote?: string;
     effectiveCli: string;
+    postContext: string;
     isRemoteHost: boolean;
     isNonLocalEnv: boolean;
   } {
@@ -349,6 +350,9 @@ export class Dispatcher {
       callbackReachable: urlInfo.callbackReachable,
       callbackNote: urlInfo.note,
       effectiveCli,
+      postContext: !isNonLocalEnv && this.harnesses.hasAgyPostRule(session)
+        ? " nest_post_execution=outside_terminal_sandbox (agy --settings allows the exact nest post command for private network access)"
+        : "",
       isRemoteHost,
       isNonLocalEnv,
     };
@@ -359,7 +363,7 @@ export class Dispatcher {
    * with the single explicit Monitor exception for `group.all_idle`.
    */
   formatDeliveryPayload(session: SessionRecord, batch: DeliveryRecord[]): string {
-    const { effectiveUrl, effectiveCli, isRemoteHost, isNonLocalEnv } =
+    const { effectiveUrl, effectiveCli, postContext, isRemoteHost, isNonLocalEnv } =
       this.resolveSessionCliContext(session);
     const homePart =
       !isRemoteHost && !isNonLocalEnv && process.env.NEST_HOME ? `, home=${this.paths.home}` : "";
@@ -369,7 +373,7 @@ export class Dispatcher {
 
     if (mon && nonMon.length === 0) {
       const p = mon.event!.payload;
-      return `[nest monitor] group=${p.group_id} epoch=${p.epoch_seq} (as=${session.id}, cli=${effectiveCli}${urlPart}${homePart}): ${MONITOR_REVALUATION_PROMPT}`;
+      return `[nest monitor] group=${p.group_id} epoch=${p.epoch_seq} (as=${session.id}, cli=${effectiveCli}${urlPart}${homePart}${postContext}): ${MONITOR_REVALUATION_PROMPT}`;
     }
 
     if (nonMon.length === 1 && nonMon[0].event?.type === "session.init" && !mon) {
@@ -392,7 +396,7 @@ export class Dispatcher {
     });
 
     const summary = parts.join(" | ");
-    const base = `[nest event] ${summary} (session=${session.id}${urlPart}, cli=${effectiveCli}${homePart})`;
+    const base = `[nest event] ${summary} (session=${session.id}${urlPart}, cli=${effectiveCli}${homePart}${postContext})`;
     if (mon) {
       const p = mon.event!.payload;
       return `${base} | [nest monitor] group=${p.group_id} epoch=${p.epoch_seq}: ${MONITOR_REVALUATION_PROMPT}`;
@@ -505,7 +509,7 @@ export class Dispatcher {
         ? this.store.createSessionClaim(session.id, { envSecret: envCfg.env_secret })
         : null;
     const claimFlag = claimInfo ? ` claim=${claimInfo.code}` : "";
-    const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag}${urlFlag} cli=${cliCtx.effectiveCli}${claimFlag}${homeFlag}`;
+    const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag}${urlFlag} cli=${cliCtx.effectiveCli}${claimFlag}${homeFlag}${cliCtx.postContext}`;
     const fullPrompt = `${factualHeader} ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
 
     try {
@@ -594,14 +598,14 @@ export class Dispatcher {
       return { session: this.store.getSession(s.id)!, queued: true };
     }
 
-    const { effectiveUrl, effectiveCli, isRemoteHost, isNonLocalEnv } =
+    const { effectiveUrl, effectiveCli, postContext, isRemoteHost, isNonLocalEnv } =
       this.resolveSessionCliContext(s);
     const homePart =
       !isRemoteHost && !isNonLocalEnv && process.env.NEST_HOME ? `, home=${this.paths.home}` : "";
     const urlPart = effectiveUrl ? ` url=${effectiveUrl}` : "";
     const msg =
       prompt ||
-      `[nest event] resumed session=${s.id}${urlPart} cli=${effectiveCli}${homePart}`;
+      `[nest event] resumed session=${s.id}${urlPart} cli=${effectiveCli}${homePart}${postContext}`;
 
     const res = this.customHandler
       ? await this.customHandler.deliver(s, msg, [])

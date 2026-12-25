@@ -78,6 +78,11 @@ header with `post` as its first argument. The rule applies to that command prefi
 with any post arguments. This allows that command to run outside agy’s terminal
 sandbox. Other tools keep their normal approval rules.
 
+For this exact inline rule, Nest includes `nest_post_execution=outside_terminal_sandbox`
+in local agy session and event headers on either Rex host. This tells agy where
+the private endpoint is reachable before its first attempt. It adds no grant,
+automatic resend, or extra setting. Execution remains the agent’s choice.
+
 The CLI’s first-use workspace trust prompt is separate. Use an already trusted
 working directory for unattended tasks. Nest never accepts a prompt for you.
 Existing deny or ask rules can still prevent a post. Local agy permission
