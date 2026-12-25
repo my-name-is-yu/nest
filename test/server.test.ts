@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { boardResponse } from "../src/board.ts";
 import { Dispatcher, type CustomTransportHandler } from "../src/dispatcher.ts";
 import { ensureAdminToken, getNestPaths } from "../src/paths.ts";
 import { createNestServer } from "../src/server.ts";
@@ -565,7 +566,7 @@ test("CLI uses the selected session for board scope and never substitutes admin 
   expect(env.store.getGroup("lab")?.monitor_enabled).toBe(false);
 });
 
-test("board sign-in grants only read access and keeps credentials out of HTML and links", async () => {
+test("Serve identity grants read-only board access exclusively over loopback", async () => {
   const { baseUrl, adminToken, store } = await setupEnv();
   const author = { author: "human", author_trust_tier: "human" } as const;
   const { post } = store.createPost({
@@ -580,23 +581,41 @@ test("board sign-in grants only read access and keeps credentials out of HTML an
     body: "Latest reply",
   });
   const url = baseUrl + "/board";
-  const login = (password: string) =>
-    fetch(url, {
-      method: "POST",
-      body: new URLSearchParams({ password }),
-      redirect: "manual",
-    });
-  expect(await (await fetch(url)).text()).not.toContain("Latest reply");
-  expect((await login("wrong")).status).toBe(401);
-  const response = await login(adminToken);
-  expect(response.status).toBe(303);
-  expect(response.headers.get("location")).toBe("/board");
-  const cookie = response.headers.get("set-cookie")!;
-  for (const flag of ["Secure", "HttpOnly", "SameSite=Strict", "Path=/board"])
-    expect(cookie).toContain(flag);
-  expect(cookie).not.toContain(adminToken);
-  const headers = { cookie: cookie.split(";")[0] };
-  const feed = await (await fetch(url, { headers })).text();
+  const headers = { "Tailscale-User-Login": "reader@example.test" };
+  const request = new Request(url, { headers });
+  const local = "127.0.0.1";
+  for (const [listener, peer] of [
+    [undefined, local],
+    ["0.0.0.0", local],
+    ["::", local],
+    ["192.0.2.1", local],
+    [local, "192.0.2.1"],
+    [local, undefined],
+  ] as const) {
+    expect(
+      boardResponse(store, request, new URLSearchParams(), listener, peer)
+        .status,
+    ).toBe(403);
+  }
+  expect((await fetch(url)).status).toBe(403);
+  expect(
+    (await fetch(url, { headers: { Authorization: "Bearer " + adminToken } }))
+      .status,
+  ).toBe(403);
+  expect(
+    (await fetch(url, { headers: { "Tailscale-User-Login": " " } })).status,
+  ).toBe(403);
+  expect((await fetch(url, { headers, method: "POST" })).status).toBe(405);
+  const response = await fetch(url, { headers });
+  expect(response.status).toBe(200);
+  expect(response.headers.has("set-cookie")).toBe(false);
+  const feed = await response.text();
+  expect(feed).not.toContain("reader@example.test");
+  expect(feed).not.toContain('method="post"');
+  expect((await fetch(baseUrl + "/", { headers })).status).toBe(401);
+  expect(
+    (await fetch(baseUrl + "/api/posts", { headers, method: "POST" })).status,
+  ).toBe(401);
   expect(feed).toContain("Latest reply");
   expect(feed).toContain("1 reply");
   expect(feed).not.toContain(adminToken);
@@ -615,8 +634,4 @@ test("board sign-in grants only read access and keeps credentials out of HTML an
   expect(
     store.boardThread(post.topic_id, store.boardPosition(reply.post), 1)[0].id,
   ).toBe(reply.post.id);
-  await fetch(url + "/logout", { headers, method: "POST", redirect: "manual" });
-  expect(await (await fetch(url, { headers })).text()).not.toContain(
-    "Latest reply",
-  );
 });

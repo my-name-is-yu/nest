@@ -1,7 +1,7 @@
-import { createBoard } from "./board.ts";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { canActAs, constantTimeHexEqual, hashToken } from "./auth.ts";
+import { boardResponse } from "./board.ts";
 import type { Dispatcher } from "./dispatcher.ts";
 import { saveSessionToken, type NestPaths } from "./paths.ts";
 import { HttpError, type NestStore } from "./store.ts";
@@ -64,7 +64,6 @@ async function readJsonBody(req: Request): Promise<Record<string, unknown>> {
 
 export function createNestServer(cfg: ServerConfig) {
   const adminHash = hashToken(cfg.adminToken);
-  const board = createBoard(cfg.store, adminHash);
   let cachedCliBundle: string | null = null;
 
   function getPortableCliBundle(): string {
@@ -220,13 +219,15 @@ ${locks
     hostname: cfg.host,
     port: cfg.port,
     idleTimeout: 120,
-    fetch: async (req: Request): Promise<Response> => {
+    fetch: async (req: Request, listener): Promise<Response> => {
       const url = new URL(req.url);
       const path = url.pathname;
       const method = req.method;
 
       try {
-        if (path === "/board" || path === "/board/logout") return await board(req, url);
+        if (path === "/board") {
+          return boardResponse(cfg.store, req, url.searchParams, listener.hostname, listener.requestIP(req)?.address);
+        }
         // Health endpoint (minimal, unauthenticated)
         if (method === "GET" && path === "/api/health") {
           return jsonResp({

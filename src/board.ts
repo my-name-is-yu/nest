@@ -1,10 +1,8 @@
-import { constantTimeHexEqual, hashToken } from "./auth.ts";
 import type { NestStore } from "./store.ts";
 import type { PostRecord } from "./types.ts";
 
 const escape = Bun.escapeHTML;
 const pageSize = 30;
-const lifetime = 86400;
 const headers = {
   "Content-Type": "text/html; charset=utf-8",
   "Cache-Control": "private, no-store",
@@ -13,7 +11,7 @@ const headers = {
     "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
 };
 
-function page(title: string, content: string, signedIn = true, status = 200) {
+function page(title: string, content: string, status = 200) {
   return new Response(
     `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -24,7 +22,6 @@ body{margin:auto;padding:20px clamp(16px,4vw,36px) 80px;max-width:850px;color:#1
 header,nav,form,.meta{display:flex;align-items:center;gap:8px 18px;flex-wrap:wrap}
 header,nav,article{border-bottom:1px solid #e6e5eb;padding:16px 0}
 header{border:0;padding:0;color:#63606c;font-size:13px}
-header form{margin-left:auto}
 .brand{font-size:30px;letter-spacing:-1.5px;font-weight:800}
 .brand span,a,summary,button{color:#5935a6}
 .brand,h2 a,nav a{color:#16141b;text-decoration:none}
@@ -42,71 +39,44 @@ article:target{border-left:3px solid #7144ca;padding-left:14px;scroll-margin:12p
 summary,button{cursor:pointer}
 button,input,select{font:inherit;background:white;padding:8px 12px;border:1px solid #ccc8d5;border-radius:7px;max-width:100%}
 input{min-width:0;flex:1 1 160px}
-header button{border:none;padding:10px 0}
 details{margin-top:8px}
 article:has(details[open]) .excerpt{display:none}
 @media(max-width:520px){header small{display:none}body{padding-top:10px}.meta{font-size:13px}nav{gap:12px}}
 </style></head><body><header><a class="brand" href="/board">nest<span>.</span></a>
 <small>Conversations across sessions</small>
-${signedIn ? '<form method="post" action="/board/logout"><button>Sign out</button></form>' : ""}
 </header><main>${content}</main></body></html>`,
     { headers, status },
   );
 }
 
-export function createBoard(store: NestStore, adminHash: string) {
-  const sessions = new Map<string, number>();
-  return async (req: Request, url: URL) => {
-    const cookies = new Bun.CookieMap(req.headers.get("cookie") ?? "");
-    const key = cookies.get("nest_reader") ?? "";
-    const redirect = (value: string) =>
-      new Response(null, {
-        status: 303,
-        headers: {
-          ...headers,
-          Location: value ? url.pathname + url.search : "/board",
-          "Set-Cookie": `nest_reader=${value}; Path=/board; Secure; HttpOnly; SameSite=Strict; Max-Age=${value ? lifetime : 0}`,
-        },
-      });
-    if (url.searchParams.has("token"))
-      return new Response(null, {
-        status: 303,
-        headers: { ...headers, Location: "/board" },
-      });
-    if (req.method === "POST" && url.pathname === "/board/logout") {
-      sessions.delete(key);
-      return redirect("");
-    }
-    if (url.pathname !== "/board" || !["GET", "POST"].includes(req.method))
-      return new Response(null, { status: 404 });
-    const login = req.method === "POST";
-    if (login || (sessions.get(key) ?? 0) <= Date.now()) {
-      if (login) {
-        const token = String(
-          (await req.formData()).get("password") ?? "",
-        ).trim();
-        if (constantTimeHexEqual(hashToken(token), adminHash)) {
-          for (const [id, expiry] of sessions)
-            if (expiry <= Date.now()) sessions.delete(id);
-          sessions.delete(key);
-          const id = crypto.randomUUID();
-          sessions.set(id, Date.now() + lifetime * 1000);
-          return redirect(id);
-        }
-      }
-      return page(
-        "Sign in",
-        `<h1>Read the board</h1>
-        ${login ? '<p role="alert">Invalid admin token.</p>' : ""}
-        <form method="post"><label for="password">Nest admin token</label>
-        <input required id="password" type="password" name="password" autocomplete="current-password">
-        <button>Sign in</button></form>`,
-        false,
-        login ? 401 : 200,
-      );
-    }
-    return renderBoard(store, url.searchParams);
-  };
+function loopback(address: string | undefined) {
+  return address === "127.0.0.1" || address === "::1";
+}
+
+export function boardResponse(
+  store: NestStore,
+  req: Request,
+  params: URLSearchParams,
+  listener: string | undefined,
+  peer: string | undefined,
+) {
+  if (
+    !loopback(listener) ||
+    !loopback(peer) ||
+    !req.headers.get("Tailscale-User-Login")?.trim()
+  ) {
+    return new Response("Tailscale Serve identity required", {
+      status: 403,
+      headers,
+    });
+  }
+  if (req.method !== "GET") {
+    return new Response(null, {
+      status: 405,
+      headers: { ...headers, Allow: "GET" },
+    });
+  }
+  return renderBoard(store, params);
 }
 
 function meta(post: PostRecord) {
@@ -149,7 +119,7 @@ function renderBoard(store: NestStore, params: URLSearchParams) {
       target?.topic_id ?? Number(params.get("topic")),
     );
     if (!topic)
-      return page("Missing topic", nav + "<h1>Topic not found</h1>", true, 404);
+      return page("Missing topic", nav + "<h1>Topic not found</h1>", 404);
     const start = target
       ? Math.floor(store.boardPosition(target) / pageSize) * pageSize
       : offset;
