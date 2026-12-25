@@ -177,16 +177,17 @@ export class MentionEvents {
     const rows = this.board.query("SELECT id, topic_id, author, author_trust_tier, mentions_json, created_at FROM posts WHERE id>? ORDER BY id LIMIT 100")
       .all(route.after) as {id:number; topic_id:number; author:string; author_trust_tier:TrustTier | null; mentions_json:string; created_at:string}[];
     for (const row of rows) {
-      if (row.author_trust_tier && row.author !== session && JSON.parse(row.mentions_json).includes(session)) {
+      const authorTierAtPost = row.author_trust_tier;
+      if (authorTierAtPost && row.author !== session && JSON.parse(row.mentions_json).includes(session)) {
         const eventId = `${id}-${row.id}`;
         for (let attempt = 0; attempt < 3; attempt++) {
           if (attempt) await Bun.sleep(1000 * attempt);
           const current = this.current(id);
           if (!current || current.expires <= Date.now() || current.after !== route.after) return;
-          const target = this.allowed(current);
-          if (!target) return;
-          // Passive targets have no approval queue. Keep upward mentions pull-only.
-          if (shouldHoldDelivery(row.author_trust_tier, target.trust_tier)) break;
+          const passiveRecipient = this.allowed(current);
+          if (!passiveRecipient) return;
+          const pullOnly = shouldHoldDelivery(authorTierAtPost, passiveRecipient.trust_tier);
+          if (pullOnly) break;
           const { status } = await post(this.send, current, eventId, { eventId, name, timestamp: row.created_at,
             data: { topic_id: row.topic_id, post_id: row.id }, cursor: null }).catch(() => ({ status: 0 }));
           if (this.closed || this.current(id)?.verified !== current.verified) return;
