@@ -250,6 +250,13 @@ ${locks
           });
         }
 
+        if (method === "GET" && path === "/api/environments") {
+          return jsonResp({
+            config_path: cfg.paths.environmentsPath,
+            environments: cfg.dispatcher.environments.list(),
+          });
+        }
+
         if (method === "GET" && path === "/api/usage") {
           const provider = url.searchParams.get("provider") || undefined;
           const report = await cfg.dispatcher.usage.query(provider);

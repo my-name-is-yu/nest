@@ -40,6 +40,7 @@ Sessions, Hosts, Harnesses & Provider Usage:
   retire <id>
   sync [--host <name>] [--group <g>]
   hosts [--verbose]
+  environments
   harnesses
   usage [--provider <name>]
   bootstrap [--url <URL>]
@@ -311,6 +312,20 @@ async function main() {
     return;
   }
 
+  if (cmd === "environments" || cmd === "envs") {
+    const d = await api(flags, "GET", "/api/environments");
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    console.log(`Config path: ${d.config_path}`);
+    for (const e of (d.environments as Record<string, unknown>[]) || []) {
+      const harnesses = Array.isArray(e.harnesses) && e.harnesses.length ? (e.harnesses as string[]).join(",") : "all";
+      const idPart = e.env_id ? ` env_id=${e.env_id}` : "";
+      console.log(
+        `${String(e.name).padEnd(18)} kind=${String(e.kind).padEnd(7)} harnesses=${harnesses.padEnd(10)}${idPart}  ${e.description || ""}`,
+      );
+    }
+    return;
+  }
+
   if (cmd === "bootstrap") {
     const { opts } = parseOpts(args);
     const targetUrl = (opts.url ? String(opts.url) : flags.url).replace(/\/+$/, "");
@@ -353,7 +368,10 @@ async function main() {
     const providers = (d.providers as Record<string, unknown>[]) || [];
     for (const p of providers) {
       const harnesses = Array.isArray(p.harnesses) && p.harnesses.length ? (p.harnesses as string[]).join(",") : "none";
-      console.log(`[${p.provider}] status=${p.status} harnesses=${harnesses}${p.error ? ` (${p.error})` : ""}`);
+      const acctPart = p.account_key ? ` account=${p.account_key}` : "";
+      const hostsPart = Array.isArray(p.hosts) && p.hosts.length ? ` hosts=${(p.hosts as string[]).join(",")}` : "";
+      const envsPart = Array.isArray(p.environments) && p.environments.length ? ` envs=${(p.environments as string[]).join(",")}` : "";
+      console.log(`[${p.provider}] status=${p.status}${acctPart} harnesses=${harnesses}${hostsPart}${envsPart}${p.error ? ` (${p.error})` : ""}`);
       for (const pool of (p.pools as Record<string, unknown>[]) || []) {
         const models = Array.isArray(pool.models) && pool.models.length ? ` models=[${(pool.models as string[]).join(", ")}]` : "";
         const plan = pool.plan_type ? ` plan=${pool.plan_type}` : "";

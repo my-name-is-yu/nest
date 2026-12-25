@@ -1,6 +1,13 @@
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import type { HarnessRegistry } from "./harnesses.ts";
+import type { HostRegistry } from "./hosts.ts";
 import type { ProviderUsageReport, UsagePool, UsageResponse, UsageWindow } from "./types.ts";
+
+function hashAccountId(rawId: unknown): string | null {
+  if (typeof rawId !== "string" || !rawId.trim()) return null;
+  return createHash("sha256").update(rawId.trim()).digest("hex").slice(0, 8);
+}
 
 export interface UsageProbeRunner {
   queryOpenAI(timeoutMs: number): Promise<Record<string, unknown>>;
@@ -184,7 +191,10 @@ const defaultUsageRunner: UsageProbeRunner = {
   },
 };
 
-export function parseOpenAIUsage(raw: Record<string, unknown>): { pools: UsagePool[] } {
+export function parseOpenAIUsage(raw: Record<string, unknown>): {
+  account_key: string | null;
+  pools: UsagePool[];
+} {
   const ordinaryAllowed =
     typeof raw.ordinaryUsageAllowed === "boolean" ? raw.ordinaryUsageAllowed : null;
   const byId = raw.rateLimitsByLimitId as Record<string, Record<string, unknown>> | undefined;
@@ -258,7 +268,10 @@ export function parseOpenAIUsage(raw: Record<string, unknown>): { pools: UsagePo
     };
   });
 
-  return { pools };
+  return {
+    account_key: hashAccountId(raw.accountId),
+    pools,
+  };
 }
 
 export function parseGoogleUsage(raw: Record<string, unknown>): {
@@ -312,6 +325,38 @@ export function parseGoogleUsage(raw: Record<string, unknown>): {
 }
 
 /**
+ * Deduplicate provider usage reports that share the same underlying account across multiple hosts,
+ * merging their `hosts` and `environments` lists so shared quotas are never double-counted.
+ */
+export function deduplicateUsageReports(reports: ProviderUsageReport[]): ProviderUsageReport[] {
+  const byKey = new Map<string, ProviderUsageReport>();
+  const out: ProviderUsageReport[] = [];
+
+  for (const r of reports) {
+    if (r.status !== "ok" || !r.account_key) {
+      out.push(r);
+      continue;
+    }
+    const key = `${r.provider}::${r.account_key}`;
+    const existing = byKey.get(key);
+    if (!existing) {
+      const copy: ProviderUsageReport = {
+        ...r,
+        hosts: r.hosts ? [...new Set(r.hosts)] : [],
+        environments: r.environments ? [...new Set(r.environments)] : [],
+      };
+      byKey.set(key, copy);
+      out.push(copy);
+    } else {
+      existing.hosts = [...new Set([...(existing.hosts ?? []), ...(r.hosts ?? [])])];
+      existing.environments = [...new Set([...(existing.environments ?? []), ...(r.environments ?? [])])];
+      existing.harnesses = [...new Set([...existing.harnesses, ...r.harnesses])];
+    }
+  }
+  return out;
+}
+
+/**
  * Pull-only Provider Usage Service.
  * Queries account-wide provider capacity on demand. Never polls, never caches stale quotas,
  * never injects usage into wake events, never modifies billing/overage settings.
@@ -321,6 +366,7 @@ export class UsageService {
     private harnesses: HarnessRegistry,
     private runner: UsageProbeRunner = defaultUsageRunner,
     private timeoutMs = 10000,
+    private hosts?: HostRegistry,
   ) {}
 
   private harnessesForProvider(provider: string): string[] {
@@ -329,6 +375,30 @@ export class UsageService {
       .list()
       .filter((h) => (h.provider ?? "").toLowerCase() === p)
       .map((h) => h.name);
+  }
+
+  private environmentsForProvider(provider: string): string[] {
+    const p = provider.trim().toLowerCase();
+    const envs = new Set<string>(["local"]);
+    for (const h of this.harnesses.list()) {
+      if ((h.provider ?? "").toLowerCase() !== p) continue;
+      if (h.env_modes) {
+        for (const kind of Object.keys(h.env_modes)) envs.add(kind);
+      }
+    }
+    return [...envs];
+  }
+
+  private hostsForProvider(provider: string): string[] {
+    if (!this.hosts) return ["local"];
+    const provHarnesses = new Set(this.harnessesForProvider(provider));
+    const list: string[] = [];
+    for (const h of this.hosts.list()) {
+      if (!h.harnesses || h.harnesses.length === 0 || h.harnesses.some((hn) => provHarnesses.has(hn))) {
+        list.push(h.name);
+      }
+    }
+    return list.length > 0 ? list : ["local"];
   }
 
   /** Known default providers plus any providers referenced in configured harnesses. */
@@ -349,12 +419,14 @@ export class UsageService {
       : ["openai", "google"];
 
     const reports = await Promise.all(targets.map((p) => this.queryOne(p)));
-    return { fetched_at: fetchedAt, providers: reports };
+    return { fetched_at: fetchedAt, providers: deduplicateUsageReports(reports) };
   }
 
   async queryOne(provider: string): Promise<ProviderUsageReport> {
     const p = provider.trim().toLowerCase();
     const harnesses = this.harnessesForProvider(p);
+    const hosts = this.hostsForProvider(p);
+    const environments = this.environmentsForProvider(p);
     const fetchedAt = new Date().toISOString();
 
     if (p === "openai") {
@@ -363,7 +435,10 @@ export class UsageService {
         const parsed = parseOpenAIUsage(raw);
         return {
           provider: "openai",
+          account_key: parsed.account_key,
           harnesses,
+          hosts,
+          environments,
           status: "ok",
           fetched_at: fetchedAt,
           source: "codex app-server account/rateLimits/read",
@@ -372,7 +447,10 @@ export class UsageService {
       } catch (err) {
         return {
           provider: "openai",
+          account_key: null,
           harnesses,
+          hosts,
+          environments,
           status: "error",
           fetched_at: fetchedAt,
           source: "codex app-server account/rateLimits/read",
@@ -388,7 +466,10 @@ export class UsageService {
         const parsed = parseGoogleUsage(raw);
         return {
           provider: "google",
+          account_key: null,
           harnesses,
+          hosts,
+          environments,
           status: "ok",
           fetched_at: fetchedAt,
           source: "agy usage --json",
@@ -398,7 +479,10 @@ export class UsageService {
       } catch (err) {
         return {
           provider: "google",
+          account_key: null,
           harnesses,
+          hosts,
+          environments,
           status: "error",
           fetched_at: fetchedAt,
           source: "agy usage --json",
@@ -410,7 +494,10 @@ export class UsageService {
 
     return {
       provider: p,
+      account_key: null,
       harnesses,
+      hosts,
+      environments,
       status: "unavailable",
       fetched_at: fetchedAt,
       pools: [],

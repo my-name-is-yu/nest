@@ -668,12 +668,18 @@ export class NestStore {
     harness: string,
     cwd: string,
     host = "local",
+    environment = "local",
   ): SessionRecord[] {
     const target = cwd ? resolve(cwd) : "";
     if (!target) return [];
     const rows = this.db
-      .query(`SELECT * FROM sessions WHERE id != ? AND harness = ? AND host = ? AND state != 'retired'`)
-      .all(sessionId, harness, host.trim().toLowerCase()) as Record<string, unknown>[];
+      .query(
+        `SELECT * FROM sessions WHERE id != ? AND harness = ? AND host = ? AND environment = ? AND state != 'retired'`,
+      )
+      .all(sessionId, harness, host.trim().toLowerCase(), environment.trim() || "local") as Record<
+      string,
+      unknown
+    >[];
     return rows
       .map((r) => this.mapSession(r))
       .filter((s) => s.cwd && resolve(s.cwd) === target);

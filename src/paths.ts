@@ -8,6 +8,7 @@ export interface NestPaths {
   dbPath: string;
   harnessesPath: string;
   hostsPath: string;
+  environmentsPath: string;
   adminTokenPath: string;
   tokensDir: string;
   pidPath: string;
@@ -28,6 +29,7 @@ export function getNestPaths(customHome?: string): NestPaths {
     dbPath: process.env.NEST_DB || join(home, "nest.sqlite"),
     harnessesPath: process.env.NEST_HARNESSES || join(home, "harnesses.json"),
     hostsPath: process.env.NEST_HOSTS || join(home, "hosts.json"),
+    environmentsPath: process.env.NEST_ENVIRONMENTS || join(home, "environments.json"),
     adminTokenPath: join(home, "admin.token"),
     tokensDir,
     pidPath: join(home, "nestd.pid"),

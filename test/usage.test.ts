@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { HarnessRegistry } from "../src/harnesses.ts";
-import { parseGoogleUsage, parseOpenAIUsage, UsageService, type UsageProbeRunner } from "../src/usage.ts";
+import { HostRegistry } from "../src/hosts.ts";
+import {
+  deduplicateUsageReports,
+  parseGoogleUsage,
+  parseOpenAIUsage,
+  UsageService,
+  type UsageProbeRunner,
+} from "../src/usage.ts";
 
 describe("Pull-only Provider Usage (OpenAI, Google, Harness/Provider Independence)", () => {
   test("parseOpenAIUsage normalizes Codex app-server account/rateLimits/read payload", () => {
@@ -53,7 +60,8 @@ describe("Pull-only Provider Usage (OpenAI, Google, Harness/Provider Independenc
     expect(pool.windows[1].window).toBe("5h");
     expect(pool.windows[1].remaining_percent).toBe(0);
     expect(pool.credits?.balance).toBe("7163.5661035000");
-    // Private accountId is not leaked
+    // Private accountId is hashed into an 8-char account_key and raw ID is never leaked
+    expect(parsed.account_key).toMatch(/^[0-9a-f]{8}$/);
     expect(JSON.stringify(parsed)).not.toContain("should-not-be-returned");
   });
 
@@ -191,5 +199,106 @@ describe("Pull-only Provider Usage (OpenAI, Google, Harness/Provider Independenc
     expect(ant.providers.length).toBe(1);
     expect(ant.providers[0].status).toBe("unavailable");
     expect(ant.providers[0].harnesses).toEqual(["claude"]);
+  });
+
+  test("Multi-host & Cloud account-aware usage reports hosts/environments and deduplicates shared accounts without double-counting", async () => {
+    const harnesses = new HarnessRegistry();
+    const hosts = new HostRegistry(undefined, {
+      macbook: {
+        endpoint: "https://macbook.example.ts.net",
+        harnesses: ["codex", "agy"],
+      },
+    });
+    const runner: UsageProbeRunner = {
+      async queryOpenAI() {
+        return {
+          ordinaryUsageAllowed: true,
+          accountId: "acct-shared-openai-1",
+          rateLimits: {
+            limitId: "codex",
+            primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 1798591819 },
+            secondary: null,
+          },
+        };
+      },
+      async queryGoogle() {
+        return {
+          command: {
+            data: {
+              groups: [
+                {
+                  name: "Gemini Models",
+                  buckets: [{ id: "g-5h", name: "5h", window: "5h", remaining_fraction: 0.9 }],
+                },
+              ],
+            },
+          },
+        };
+      },
+    };
+
+    const svc = new UsageService(harnesses, runner, 10000, hosts);
+    const res = await svc.query();
+    const oai = res.providers.find((p) => p.provider === "openai")!;
+    const ggl = res.providers.find((p) => p.provider === "google")!;
+
+    expect(oai.account_key).toMatch(/^[0-9a-f]{8}$/);
+    expect(oai.hosts).toEqual(["local", "macbook"]);
+    expect(oai.environments).toEqual(["local", "cloud"]);
+    expect(ggl.hosts).toEqual(["local", "macbook"]);
+    expect(ggl.environments).toEqual(["local", "remote"]);
+
+    // Deduplicate same account across hosts while preserving distinct accounts separately
+    const merged = deduplicateUsageReports([
+      {
+        provider: "openai",
+        account_key: "aaaa1111",
+        harnesses: ["codex"],
+        hosts: ["local"],
+        environments: ["local"],
+        status: "ok",
+        fetched_at: "2026-12-25T00:00:00Z",
+        pools: [],
+      },
+      {
+        provider: "openai",
+        account_key: "aaaa1111",
+        harnesses: ["codex"],
+        hosts: ["macbook"],
+        environments: ["local", "cloud"],
+        status: "ok",
+        fetched_at: "2026-12-25T00:00:00Z",
+        pools: [],
+      },
+      {
+        provider: "google",
+        account_key: "bbbb2222",
+        harnesses: ["agy"],
+        hosts: ["local"],
+        environments: ["local"],
+        status: "ok",
+        fetched_at: "2026-12-25T00:00:00Z",
+        pools: [],
+      },
+      {
+        provider: "google",
+        account_key: "cccc3333",
+        harnesses: ["agy"],
+        hosts: ["macbook"],
+        environments: ["local"],
+        status: "ok",
+        fetched_at: "2026-12-25T00:00:00Z",
+        pools: [],
+      },
+    ]);
+
+    expect(merged.length).toBe(3);
+    const oaiMerged = merged.find((p) => p.provider === "openai")!;
+    expect(oaiMerged.hosts).toEqual(["local", "macbook"]);
+    expect(oaiMerged.environments).toEqual(["local", "cloud"]);
+    expect(merged.filter((p) => p.provider === "google").map((p) => p.account_key)).toEqual([
+      "bbbb2222",
+      "cccc3333",
+    ]);
   });
 });

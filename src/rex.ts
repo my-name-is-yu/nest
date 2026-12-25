@@ -1,11 +1,13 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { dirname } from "node:path";
+import type { EnvironmentRegistry } from "./environments.ts";
 import type { HarnessRegistry } from "./harnesses.ts";
 import { collectLocalResources, type HostRegistry } from "./hosts.ts";
 import type { NestStore } from "./store.ts";
 import type {
   BlockedKind,
   DeliverResult,
+  EnvironmentConfig,
   HarnessConfig,
   HostConfig,
   HostReport,
@@ -105,6 +107,7 @@ export class RexRuntime {
     private store: NestStore,
     private harnesses: HarnessRegistry,
     private hosts: HostRegistry,
+    private environments: EnvironmentRegistry,
     private cb: RexCallbacks,
     private nestUrl: string,
     private nestBin: string,
@@ -885,9 +888,11 @@ export class RexRuntime {
     hostCfg: HostConfig,
     argv: string[],
     token?: string | null,
+    envConfig?: EnvironmentConfig | null,
   ): string[] {
     const isRemote = hostCfg.endpoint !== null;
-    const effectiveUrl = this.hosts.resolveNestUrl(hostCfg, this.nestUrl, this.publicNestUrl);
+    const effectiveUrl =
+      envConfig?.nest_url || this.hosts.resolveNestUrl(hostCfg, this.nestUrl, this.publicNestUrl);
 
     if (!isRemote) {
       const binDir = dirname(this.nestBin);
@@ -966,11 +971,13 @@ export class RexRuntime {
     const cwd = session.cwd || (isRemote ? (hostCfg.default_cwd || "") : process.cwd());
     const label = opts?.rexSessionLabel || `nest-${session.group_id}`;
     const mode = opts?.mode ?? "start";
+    const envConfig = this.environments.resolve(session.environment);
     const argv = this.harnesses.buildCommand(cfg, session, mode, {
       peerCountInSameCwd: opts?.peerCountInSameCwd,
+      envConfig,
     });
     const tok = opts?.token ?? this.readSessionToken?.(session.id) ?? null;
-    const cmd = this.buildLaunchCommand(session, cfg, hostCfg, argv, tok);
+    const cmd = this.buildLaunchCommand(session, cfg, hostCfg, argv, tok, envConfig);
 
     const { sessionId, blockId } = this.openBlockInSession(
       hostName,
@@ -995,8 +1002,12 @@ export class RexRuntime {
     });
 
     const usesOsc = cfg.osc7501 !== false;
+    const envStartupTimeout =
+      envConfig && envConfig.kind !== "local"
+        ? (cfg.env_modes?.[envConfig.kind]?.startup_timeout_ms ?? Math.max(cfg.startup_timeout_ms ?? 15000, 30000))
+        : (cfg.startup_timeout_ms ?? 15000);
     if (usesOsc) {
-      const deadline = Date.now() + (cfg.startup_timeout_ms ?? 15000);
+      const deadline = Date.now() + envStartupTimeout;
       let oscReady = false;
       let lastBlockedMsg: string | null = null;
       let lastBlockedKind: string | null = null;
@@ -1159,6 +1170,7 @@ export class RexRuntime {
           session.harness,
           session.cwd,
           hostName,
+          session.environment || "local",
         ).length;
         try {
           const reopened = await this.spawn(session, cfg, line, {
@@ -1348,7 +1360,11 @@ export class RexRuntime {
     }
 
     const cfg = this.harnesses.get(session.harness);
-    const keys = cfg?.interrupt_keys ?? ["escape", "ctrl+c"];
+    const envConfig = this.environments.resolve(session.environment);
+    const isNonLocalEnv = Boolean(envConfig && envConfig.kind !== "local");
+    const keys = isNonLocalEnv
+      ? ["escape", "escape", ...(cfg?.interrupt_keys ?? ["ctrl+c"]).filter((k) => k !== "escape")]
+      : (cfg?.interrupt_keys ?? ["escape", "ctrl+c"]);
     for (const k of keys) {
       this.execHost(
         hostName,
@@ -1356,7 +1372,23 @@ export class RexRuntime {
         { timeout: 3000 },
       );
     }
-    await Bun.sleep(150);
+
+    // For cloud/remote environments, give the active turn a short grace window to receive the
+    // cancel signal before closing the local Rex TUI block (so remote execution isn't orphaned).
+    if (isNonLocalEnv) {
+      const waitLimit = envConfig?.interrupt_wait_ms ?? 2500;
+      const deadline = Date.now() + waitLimit;
+      while (Date.now() < deadline) {
+        await Bun.sleep(250);
+        const st = this.getBlockProgramStatus(session.rex_session_id, session.rex_block_id, hostName);
+        if (!st.exists || st.state === "idle" || st.rawState === "done" || st.rawState === "error") {
+          break;
+        }
+      }
+    } else {
+      await Bun.sleep(150);
+    }
+
     const closeRes = this.execHost(
       hostName,
       ["block", "close", session.rex_block_id, "-s", session.rex_session_id],

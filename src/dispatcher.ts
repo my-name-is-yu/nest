@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { canActAs, shouldHoldDelivery } from "./auth.ts";
+import { EnvironmentRegistry } from "./environments.ts";
 import { HarnessRegistry } from "./harnesses.ts";
 import { HostRegistry } from "./hosts.ts";
 import { saveSessionToken, type NestPaths } from "./paths.ts";
@@ -14,6 +15,7 @@ import {
   type BlockedKind,
   type DeliveryRecord,
   type DeliverResult,
+  type EnvironmentConfig,
   type HarnessConfig,
   type HostConfig,
   type SessionRecord,
@@ -39,6 +41,7 @@ export interface CustomTransportHandler {
 export class Dispatcher {
   public harnesses: HarnessRegistry;
   public hosts: HostRegistry;
+  public environments: EnvironmentRegistry;
   public rex: RexRuntime;
   public usage: UsageService;
   public publicNestUrl: string | null;
@@ -63,6 +66,7 @@ export class Dispatcher {
       usageRunner?: UsageProbeRunner;
       extraHarnesses?: Record<string, Partial<HarnessConfig>>;
       extraHosts?: Record<string, Partial<HostConfig>>;
+      extraEnvironments?: Record<string, Partial<EnvironmentConfig>>;
       publicNestUrl?: string | null;
       customHandler?: CustomTransportHandler;
     },
@@ -71,7 +75,8 @@ export class Dispatcher {
     this.publicNestUrl = opts?.publicNestUrl ?? process.env.NEST_PUBLIC_URL ?? null;
     this.harnesses = new HarnessRegistry(paths.harnessesPath, opts?.extraHarnesses);
     this.hosts = new HostRegistry(paths.hostsPath, opts?.extraHosts);
-    this.usage = new UsageService(this.harnesses, opts?.usageRunner);
+    this.environments = new EnvironmentRegistry(paths.environmentsPath, opts?.extraEnvironments);
+    this.usage = new UsageService(this.harnesses, opts?.usageRunner, 10000, this.hosts);
 
     const readSavedToken = (sessionId: string): string | null => {
       try {
@@ -86,6 +91,7 @@ export class Dispatcher {
       store,
       this.harnesses,
       this.hosts,
+      this.environments,
       {
         onStateChange: (sessionId, state, source, meta) => {
           try {
@@ -305,16 +311,35 @@ export class Dispatcher {
     return needsRetry;
   }
 
+  private resolveSessionCliContext(session: SessionRecord): {
+    effectiveUrl: string;
+    effectiveCli: string;
+    isRemoteHost: boolean;
+    isNonLocalEnv: boolean;
+  } {
+    const hostCfg = this.hosts.get(session.host) ?? { name: "local", endpoint: null };
+    const envCfg = this.environments.resolve(session.environment);
+    const isRemoteHost = hostCfg.endpoint !== null;
+    const isNonLocalEnv = Boolean(envCfg && envCfg.kind !== "local");
+    const effectiveUrl =
+      envCfg?.nest_url || this.hosts.resolveNestUrl(hostCfg, this.nestUrl, this.publicNestUrl);
+    const effectiveCli = isNonLocalEnv
+      ? (envCfg?.nest_bin || "nest")
+      : isRemoteHost
+        ? (hostCfg.nest_bin || "nest")
+        : this.nestBin;
+    return { effectiveUrl, effectiveCli, isRemoteHost, isNonLocalEnv };
+  }
+
   /**
    * Formats event notifications strictly as facts (NO behavioral instructions),
    * with the single explicit Monitor exception for `group.all_idle`.
    */
   formatDeliveryPayload(session: SessionRecord, batch: DeliveryRecord[]): string {
-    const hostCfg = this.hosts.get(session.host) ?? { name: "local", endpoint: null };
-    const isRemote = hostCfg.endpoint !== null;
-    const effectiveUrl = this.hosts.resolveNestUrl(hostCfg, this.nestUrl, this.publicNestUrl);
-    const effectiveCli = isRemote ? (hostCfg.nest_bin || "nest") : this.nestBin;
-    const homePart = !isRemote && process.env.NEST_HOME ? `, home=${this.paths.home}` : "";
+    const { effectiveUrl, effectiveCli, isRemoteHost, isNonLocalEnv } =
+      this.resolveSessionCliContext(session);
+    const homePart =
+      !isRemoteHost && !isNonLocalEnv && process.env.NEST_HOME ? `, home=${this.paths.home}` : "";
     const mon = batch.find((d) => d.event?.type === "group.all_idle");
     const nonMon = batch.filter((d) => d.event?.type !== "group.all_idle");
 
@@ -374,7 +399,22 @@ export class Dispatcher {
       );
     }
     const isRemote = hostCfg.endpoint !== null;
-    const environment = (req.environment || "local").trim() || "local";
+    const envCfg = this.environments.resolve(req.environment);
+    if (!envCfg) {
+      const availableEnvs = this.environments.list().map((e) => e.name).join(", ");
+      throw new HttpError(
+        400,
+        `Unknown environment "${req.environment}". Configured environments: ${availableEnvs} (or cloud:<env_id> / remote:<project>; edit ${this.paths.environmentsPath} to add aliases).`,
+      );
+    }
+    if (!this.harnesses.supportsEnvironment(harnessCfg, envCfg)) {
+      throw new HttpError(
+        400,
+        `Harness "${harnessCfg.name}" does not support environment "${envCfg.name}" (kind=${envCfg.kind}).`,
+      );
+    }
+    const environment = envCfg.name;
+    const isNonLocalEnv = envCfg.kind !== "local";
 
     const creator = principal.sessionId || "human";
     const parent = principal.sessionId ? this.store.getSession(principal.sessionId) : null;
@@ -423,9 +463,15 @@ export class Dispatcher {
     if (token) saveSessionToken(this.paths, session.id, token);
 
     // Purely factual identity header (NO workflow/coordination instructions!)
-    const effectiveUrl = this.hosts.resolveNestUrl(hostCfg, this.nestUrl, this.publicNestUrl);
-    const effectiveCli = isRemote ? (hostCfg.nest_bin || "nest") : this.nestBin;
-    const homeFlag = !isRemote && process.env.NEST_HOME ? ` home=${this.paths.home}` : "";
+    const effectiveUrl =
+      envCfg.nest_url || this.hosts.resolveNestUrl(hostCfg, this.nestUrl, this.publicNestUrl);
+    const effectiveCli = isNonLocalEnv
+      ? (envCfg.nest_bin || "nest")
+      : isRemote
+        ? (hostCfg.nest_bin || "nest")
+        : this.nestBin;
+    const homeFlag =
+      !isRemote && !isNonLocalEnv && process.env.NEST_HOME ? ` home=${this.paths.home}` : "";
     const hostFlag = hostCfg.name !== "local" ? ` host=${hostCfg.name}` : "";
     const envFlag = environment !== "local" ? ` env=${environment}` : "";
     const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag} url=${effectiveUrl} cli=${effectiveCli}${homeFlag}`;
@@ -514,10 +560,13 @@ export class Dispatcher {
       return { session: this.store.getSession(s.id)!, queued: true };
     }
 
-    const homePart = process.env.NEST_HOME ? `, home=${this.paths.home}` : "";
+    const { effectiveUrl, effectiveCli, isRemoteHost, isNonLocalEnv } =
+      this.resolveSessionCliContext(s);
+    const homePart =
+      !isRemoteHost && !isNonLocalEnv && process.env.NEST_HOME ? `, home=${this.paths.home}` : "";
     const msg =
       prompt ||
-      `[nest event] resumed session=${s.id} url=${this.nestUrl} cli=${this.nestBin}${homePart}`;
+      `[nest event] resumed session=${s.id} url=${effectiveUrl} cli=${effectiveCli}${homePart}`;
 
     const res = this.customHandler
       ? await this.customHandler.deliver(s, msg, [])

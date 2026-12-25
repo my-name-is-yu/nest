@@ -3,7 +3,33 @@ export type SessionTransport = "rex" | "none";
 export type SessionState = "working" | "idle" | "blocked" | "unknown" | "stopped" | "retired";
 export type BlockedKind = "permission" | "question" | "auth" | "quota" | "error" | "other";
 export type HostStatus = "online" | "offline";
+export type EnvironmentKind = "local" | "cloud" | "remote";
 export type TrustTier = "human" | "standard" | "untrusted";
+
+export interface EnvironmentConfig {
+  name: string;
+  kind: EnvironmentKind;
+  /** Optional provider/harness-specific environment or project ID (e.g. Codex Cloud ENV_ID or agy remote project). */
+  env_id?: string | null;
+  /** Optional harnesses compatible with this environment (empty/omitted = all harnesses supporting `kind`). */
+  harnesses?: string[];
+  /** Optional Nest API URL reachable from inside this environment (e.g. Tailscale Serve HTTPS URL). */
+  nest_url?: string;
+  /** Optional CLI command/path inside this environment (e.g. "/tmp/nest"). */
+  nest_bin?: string;
+  /** Grace period (ms) to wait after sending interrupt keys before closing a Rex block (cloud/remote). */
+  interrupt_wait_ms?: number;
+  description?: string;
+}
+
+export interface HarnessEnvMode {
+  start_cmd: string[];
+  resume_cmd?: string[];
+  resume_last_cmd?: string[];
+  env_id_args?: string[];
+  model_args?: string[];
+  startup_timeout_ms?: number;
+}
 
 export interface HostConfig {
   name: string;
@@ -87,6 +113,8 @@ export interface HarnessConfig {
   blocked_patterns?: string[];
   /** Regexes matching provider quota/rate-limit halt messages in OSC status msg or `rex capture`. */
   quota_patterns?: string[];
+  /** Optional declarative overrides per non-local EnvironmentKind (e.g. `cloud` for codex --cloud, `remote` for agy --remote-agent). */
+  env_modes?: Record<string, HarnessEnvMode>;
 }
 
 export interface SessionRecord {
@@ -161,7 +189,10 @@ export interface UsagePool {
 
 export interface ProviderUsageReport {
   provider: string;
+  account_key?: string | null;
   harnesses: string[];
+  hosts?: string[];
+  environments?: string[];
   status: "ok" | "unavailable" | "error";
   fetched_at: string;
   source?: string;

@@ -1,0 +1,473 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Dispatcher } from "../src/dispatcher.ts";
+import { EnvironmentRegistry } from "../src/environments.ts";
+import { HarnessRegistry } from "../src/harnesses.ts";
+import { ensureAdminToken, getNestPaths } from "../src/paths.ts";
+import type { RexExecResult, RexRunner } from "../src/rex.ts";
+import { createNestServer } from "../src/server.ts";
+import { NestStore } from "../src/store.ts";
+import type { SessionRecord } from "../src/types.ts";
+
+const cleanupDirs: string[] = [];
+
+function makeFakeProc(): ChildProcess {
+  const ee = new EventEmitter() as unknown as ChildProcess;
+  (ee as unknown as Record<string, unknown>).stdout = new EventEmitter();
+  (ee as unknown as Record<string, unknown>).stderr = new EventEmitter();
+  (ee as unknown as Record<string, unknown>).kill = () => {
+    ee.emit("exit", 0, "SIGTERM");
+    return true;
+  };
+  return ee;
+}
+
+function makeDummySession(overrides: Partial<SessionRecord>): SessionRecord {
+  const now = new Date().toISOString();
+  return {
+    id: "cloud-worker",
+    group_id: "g1",
+    host: "local",
+    host_status: "online",
+    environment: "local",
+    harness: "codex",
+    provider: "openai",
+    mode: "managed",
+    transport: "rex",
+    native_id: null,
+    resume_command: null,
+    rex_session_id: null,
+    rex_block_id: null,
+    cwd: "/tmp/shared-repo",
+    model: null,
+    description: "test",
+    state: "idle",
+    blocked_kind: null,
+    state_reason: null,
+    trust_tier: "standard",
+    created_by: "human",
+    spawn_depth: 0,
+    last_read_seq: 0,
+    last_activity_at: now,
+    created_at: now,
+    updated_at: now,
+    ...overrides,
+  };
+}
+
+class CloudMockRexRunner implements RexRunner {
+  sessions = new Map<string, { id: string; label: string; blockIds: string[] }>();
+  blocks = new Map<
+    string,
+    { id: string; sessionId: string; cmd: string[]; oscState: string; updatedAt: string; alive: boolean }
+  >();
+  sentInputs: { blockId: string; text: string }[] = [];
+  sentKeys: { blockId: string; key: string; at: number }[] = [];
+  closedBlocks: { blockId: string; at: number }[] = [];
+  statusPollsAfterInterrupt = 0;
+  interruptStarted = false;
+  seq = 0;
+
+  execSync(args: string[], opts?: { timeout?: number; input?: string }): RexExecResult {
+    const cmd = args[0];
+    if (cmd === "whoami") {
+      return { status: 0, stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
+    }
+    if (cmd === "hosts" && args[1] === "list") {
+      return { status: 0, stdout: JSON.stringify({ hosts: [] }), stderr: "" };
+    }
+    if (cmd === "ls") {
+      const list = [...this.sessions.values()].map((s) => ({ session_id: s.id, label: s.label }));
+      return { status: 0, stdout: JSON.stringify({ sessions: list }), stderr: "" };
+    }
+    if (cmd === "new") {
+      const label = args[1];
+      const dd = args.indexOf("--");
+      const launchCmd = dd >= 0 ? args.slice(dd + 1) : [];
+      const sid = `session:cloud-${++this.seq}`;
+      const bid = `block:cloud-${++this.seq}`;
+      this.sessions.set(sid, { id: sid, label, blockIds: [bid] });
+      this.blocks.set(bid, {
+        id: bid,
+        sessionId: sid,
+        cmd: launchCmd,
+        oscState: "idle",
+        updatedAt: new Date().toISOString(),
+        alive: true,
+      });
+      return { status: 0, stdout: JSON.stringify({ session_id: sid }), stderr: "" };
+    }
+    if (cmd === "window" && args[1] === "new") {
+      const sid = args[args.indexOf("-s") + 1];
+      const dd = args.indexOf("--");
+      const launchCmd = dd >= 0 ? args.slice(dd + 1) : [];
+      const bid = `block:cloud-${++this.seq}`;
+      this.sessions.get(sid)?.blockIds.push(bid);
+      this.blocks.set(bid, {
+        id: bid,
+        sessionId: sid,
+        cmd: launchCmd,
+        oscState: "idle",
+        updatedAt: new Date().toISOString(),
+        alive: true,
+      });
+      return { status: 0, stdout: JSON.stringify({ session_id: sid, block_id: bid }), stderr: "" };
+    }
+    if (cmd === "block" && args[1] === "ls") {
+      const sid = args[args.indexOf("-s") + 1];
+      const s = this.sessions.get(sid);
+      const list = (s?.blockIds ?? []).filter((b) => this.blocks.has(b)).map((b) => ({ block_id: b }));
+      return { status: 0, stdout: JSON.stringify({ blocks: list }), stderr: "" };
+    }
+    if (cmd === "block" && args[1] === "call") {
+      const bid = args[args.indexOf("-b") + 1];
+      const method = args[args.indexOf("-b") + 2];
+      const blk = this.blocks.get(bid);
+      if (!blk) return { status: 3, stdout: "", stderr: `Error: block target "${bid}" not found` };
+      if (method === "program_status") {
+        if (this.interruptStarted) {
+          this.statusPollsAfterInterrupt++;
+          // Simulate Cloud turn taking 2 poll ticks (~500ms) after Escape+Ctrl-C to finish cancelling
+          if (this.statusPollsAfterInterrupt >= 2) {
+            blk.oscState = "done";
+          }
+        }
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            records: [{ state: blk.oscState, app: "codex", updated_at: blk.updatedAt }],
+          }),
+          stderr: "",
+        };
+      }
+      if (method === "program_resume_records") {
+        return { status: 0, stdout: JSON.stringify({ records: [] }), stderr: "" };
+      }
+      if (method === "process") {
+        return {
+          status: 0,
+          stdout: JSON.stringify({
+            last_exit: blk.alive ? null : { code: 0 },
+            foreground: { name: "codex", cwd: "/tmp/repo" },
+          }),
+          stderr: "",
+        };
+      }
+    }
+    if (cmd === "block" && args[1] === "close") {
+      const bid = args[2];
+      this.closedBlocks.push({ blockId: bid, at: Date.now() });
+      this.blocks.delete(bid);
+      return { status: 0, stdout: "", stderr: "" };
+    }
+    if (cmd === "block" && args[1] === "rename") {
+      return { status: 0, stdout: "", stderr: "" };
+    }
+    if (cmd === "capture") {
+      return { status: 0, stdout: "› Ask Codex to do anything\n", stderr: "" };
+    }
+    if (cmd === "send") {
+      const bid = args[args.indexOf("-b") + 1];
+      this.sentInputs.push({ blockId: bid, text: opts?.input ?? "" });
+      return { status: 0, stdout: "", stderr: "" };
+    }
+    if (cmd === "send-key") {
+      const bid = args[args.indexOf("-b") + 1];
+      const key = args[args.length - 1];
+      this.sentKeys.push({ blockId: bid, key, at: Date.now() });
+      const blk = this.blocks.get(bid);
+      if (key === "enter" && blk) {
+        blk.oscState = "working";
+        blk.updatedAt = new Date().toISOString();
+      } else if (key === "escape" || key === "ctrl+c") {
+        this.interruptStarted = true;
+      }
+      return { status: 0, stdout: "", stderr: "" };
+    }
+    return { status: 0, stdout: "{}", stderr: "" };
+  }
+
+  spawnEvents() {
+    return makeFakeProc();
+  }
+}
+
+afterEach(() => {
+  while (cleanupDirs.length > 0) {
+    const d = cleanupDirs.pop()!;
+    try {
+      rmSync(d, { recursive: true, force: true });
+    } catch {}
+  }
+});
+
+describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separation", () => {
+  test("EnvironmentRegistry resolves built-ins, parameterized cloud:<env_id>/remote:<project>, and custom environments.json aliases", () => {
+    const dir = mkdtempSync(join(tmpdir(), "nest-env-reg-"));
+    cleanupDirs.push(dir);
+    const cfgPath = join(dir, "environments.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        "cloud:research": {
+          kind: "cloud",
+          env_id: "env_res_42",
+          nest_url: "https://mac-mini.tail.ts.net:8445",
+          nest_bin: "/tmp/nest",
+          interrupt_wait_ms: 1500,
+          description: "Saved Codex Cloud research container",
+        },
+      }),
+    );
+
+    const reg = new EnvironmentRegistry(cfgPath);
+    expect(reg.resolve()?.name).toBe("local");
+    expect(reg.resolve("cloud")?.kind).toBe("cloud");
+    expect(reg.resolve("remote")?.kind).toBe("remote");
+
+    const alias = reg.resolve("cloud:research")!;
+    expect(alias.kind).toBe("cloud");
+    expect(alias.env_id).toBe("env_res_42");
+    expect(alias.nest_url).toBe("https://mac-mini.tail.ts.net:8445");
+    expect(alias.interrupt_wait_ms).toBe(1500);
+
+    const adhocCloud = reg.resolve("cloud:env_adhoc_99")!;
+    expect(adhocCloud.kind).toBe("cloud");
+    expect(adhocCloud.env_id).toBe("env_adhoc_99");
+
+    const adhocRemote = reg.resolve("remote:my-gcp-project")!;
+    expect(adhocRemote.kind).toBe("remote");
+    expect(adhocRemote.env_id).toBe("my-gcp-project");
+
+    expect(reg.resolve("unknown-runtime")).toBeNull();
+  });
+
+  test("HarnessRegistry.buildCommand builds clean codex --cloud & agy --remote-agent commands without local flags, and scopes --last per environment", () => {
+    const harnesses = new HarnessRegistry();
+    const envs = new EnvironmentRegistry(undefined, {
+      "cloud:research": { kind: "cloud", env_id: "env_res_1" },
+    });
+
+    const codexCfg = harnesses.get("codex")!;
+    const agyCfg = harnesses.get("agy")!;
+    const claudeCfg = harnesses.get("claude")!;
+
+    // Default Codex Cloud: must NOT include local `-a never` or `-s workspace-write` (rejected by codex --cloud)
+    const cloudSess = makeDummySession({ environment: "cloud", trust_tier: "untrusted" });
+    expect(harnesses.buildCommand(codexCfg, cloudSess, "start", { envConfig: envs.resolve("cloud") })).toEqual([
+      "codex",
+      "--cloud",
+    ]);
+
+    // Named alias with env_id + model
+    const researchSess = makeDummySession({ environment: "cloud:research", model: "gpt-5.4" });
+    expect(
+      harnesses.buildCommand(codexCfg, researchSess, "start", { envConfig: envs.resolve("cloud:research") }),
+    ).toEqual(["codex", "--cloud", "--env", "env_res_1", "-m", "gpt-5.4"]);
+
+    // Resume with explicit native_id vs --last
+    const withId = makeDummySession({ environment: "cloud", native_id: "task_123" });
+    expect(harnesses.buildCommand(codexCfg, withId, "resume", { envConfig: envs.resolve("cloud") })).toEqual([
+      "codex",
+      "resume",
+      "--cloud",
+      "task_123",
+    ]);
+    expect(
+      harnesses.buildCommand(codexCfg, cloudSess, "resume", {
+        peerCountInSameCwd: 0,
+        envConfig: envs.resolve("cloud"),
+      }),
+    ).toEqual(["codex", "resume", "--cloud", "--last"]);
+    expect(() =>
+      harnesses.buildCommand(codexCfg, cloudSess, "resume", {
+        peerCountInSameCwd: 1,
+        envConfig: envs.resolve("cloud"),
+      }),
+    ).toThrow(/Refusing unsafe resume_last_cmd/);
+
+    // agy remote environment
+    const remoteSess = makeDummySession({ harness: "agy", environment: "remote:proj-alpha" });
+    expect(
+      harnesses.buildCommand(agyCfg, remoteSess, "start", { envConfig: envs.resolve("remote:proj-alpha") }),
+    ).toEqual(["agy", "--no-server", "--mode", "auto", "--remote-agent", "--project", "proj-alpha"]);
+
+    // Unsupported harness/environment pair
+    expect(harnesses.supportsEnvironment(claudeCfg, envs.resolve("cloud"))).toBe(false);
+    expect(() =>
+      harnesses.buildCommand(claudeCfg, makeDummySession({ harness: "claude", environment: "cloud" }), "start", {
+        envConfig: envs.resolve("cloud"),
+      }),
+    ).toThrow(/does not support environment/);
+  });
+
+  test("Store scopes shared-cwd peer check by (harness, host, environment, cwd) so local peer never blocks cloud resume", () => {
+    const dir = mkdtempSync(join(tmpdir(), "nest-env-store-"));
+    cleanupDirs.push(dir);
+    const store = new NestStore(join(dir, "nest.db"));
+    try {
+      store.registerSession({
+        id: "local-a",
+        harness: "codex",
+        host: "local",
+        environment: "local",
+        mode: "managed",
+        transport: "rex",
+        cwd: "/tmp/repo",
+      });
+      store.registerSession({
+        id: "cloud-a",
+        harness: "codex",
+        host: "local",
+        environment: "cloud",
+        mode: "managed",
+        transport: "rex",
+        cwd: "/tmp/repo",
+      });
+      expect(store.listPeersInSameCwd("cloud-a", "codex", "/tmp/repo", "local", "cloud").length).toBe(0);
+
+      store.registerSession({
+        id: "cloud-b",
+        harness: "codex",
+        host: "local",
+        environment: "cloud",
+        mode: "managed",
+        transport: "rex",
+        cwd: "/tmp/repo",
+      });
+      expect(store.listPeersInSameCwd("cloud-a", "codex", "/tmp/repo", "local", "cloud").length).toBe(1);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("End-to-end API & RexRuntime: /api/environments, cloud spawn/validation, interrupt-grace stopSession, and cloud resume", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nest-env-e2e-"));
+    cleanupDirs.push(dir);
+    const paths = getNestPaths(dir);
+    const adminToken = ensureAdminToken(paths);
+    const store = new NestStore(paths.dbPath);
+    const runner = new CloudMockRexRunner();
+
+    const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:0", "/usr/local/bin/nest", {
+      rexRunner: runner,
+      extraEnvironments: {
+        "cloud:research": {
+          kind: "cloud",
+          env_id: "env_research_7",
+          nest_url: "https://mac-mini.tail940ec4.ts.net:8445",
+          nest_bin: "/tmp/nest",
+          interrupt_wait_ms: 1500,
+        },
+      },
+    });
+    (dispatcher.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).submitDelayMs = 0;
+    (dispatcher.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).verifySubmitDelayMs = 0;
+    await dispatcher.start();
+
+    const srv = createNestServer({
+      store,
+      dispatcher,
+      paths,
+      adminToken,
+      host: "127.0.0.1",
+      port: 0,
+    });
+    const baseUrl = `http://127.0.0.1:${srv.port}`;
+    const headers = { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" };
+
+    try {
+      // 1. GET /api/environments lists built-ins + alias
+      const envResp = await fetch(`${baseUrl}/api/environments`, { headers });
+      expect(envResp.status).toBe(200);
+      const envData = (await envResp.json()) as { environments: { name: string }[] };
+      expect(envData.environments.map((e) => e.name)).toContain("local");
+      expect(envData.environments.map((e) => e.name)).toContain("cloud");
+      expect(envData.environments.map((e) => e.name)).toContain("cloud:research");
+
+      // 2. Reject unknown environment & unsupported harness/environment pair (HTTP 400)
+      const badEnv = await fetch(`${baseUrl}/api/sessions/spawn`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ prompt: "hi", harness: "codex", environment: "k8s-unknown" }),
+      });
+      expect(badEnv.status).toBe(400);
+
+      const badPair = await fetch(`${baseUrl}/api/sessions/spawn`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ prompt: "hi", harness: "claude", environment: "cloud" }),
+      });
+      expect(badPair.status).toBe(400);
+
+      // 3. Spawn codex on cloud:research -> invokes `codex --cloud --env env_research_7` with cloud nest_url + /tmp/nest
+      const sp = await fetch(`${baseUrl}/api/sessions/spawn`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          id: "cloud-1",
+          group_id: "g-cloud",
+          harness: "codex",
+          environment: "cloud:research",
+          prompt: "Run experiment 7",
+        }),
+      });
+      expect(sp.status).toBe(201);
+      const spData = (await sp.json()) as { session: SessionRecord };
+      expect(spData.session.environment).toBe("cloud:research");
+      expect(spData.session.host).toBe("local");
+
+      const launchedBlock = [...runner.blocks.values()][0];
+      expect(launchedBlock.cmd).toContain("NEST_URL=https://mac-mini.tail940ec4.ts.net:8445");
+      expect(launchedBlock.cmd.slice(-4)).toEqual(["codex", "--cloud", "--env", "env_research_7"]);
+      expect(launchedBlock.cmd).not.toContain("-a");
+      expect(runner.sentInputs[0].text).toContain("env=cloud:research");
+      expect(runner.sentInputs[0].text).toContain("url=https://mac-mini.tail940ec4.ts.net:8445");
+      expect(runner.sentInputs[0].text).toContain("cli=/tmp/nest");
+
+      // 4. Stopping a cloud session sends double escape + ctrl+c, polls until Cloud turn reports done, then closes Rex block
+      const stopResp = await fetch(`${baseUrl}/api/groups/g-cloud/stop`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ reason: "test-cloud-stop" }),
+      });
+      expect(stopResp.status).toBe(200);
+      const stopData = (await stopResp.json()) as { stopped_sessions: string[]; failed_sessions: unknown[] };
+      expect(stopData.stopped_sessions).toEqual(["cloud-1"]);
+      expect(stopData.failed_sessions).toEqual([]);
+
+      const interruptKeys = runner.sentKeys
+        .filter((k) => k.key !== "enter")
+        .map((k) => k.key);
+      expect(interruptKeys).toEqual(["escape", "escape", "ctrl+c"]);
+      expect(runner.statusPollsAfterInterrupt).toBeGreaterThanOrEqual(2);
+      expect(runner.closedBlocks.length).toBe(1);
+
+      // 5. Resuming group + cloud session reopens with `codex resume --cloud --last` and cloud URL/CLI (never loopback)
+      await fetch(`${baseUrl}/api/groups/g-cloud/resume`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({}),
+      });
+      const resResp = await fetch(`${baseUrl}/api/sessions/cloud-1/resume`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({}),
+      });
+      expect(resResp.status).toBe(200);
+      const reopened = [...runner.blocks.values()][0];
+      expect(reopened.cmd.slice(-4)).toEqual(["codex", "resume", "--cloud", "--last"]);
+      const resumeMsg = runner.sentInputs[runner.sentInputs.length - 1].text;
+      expect(resumeMsg).toContain("url=https://mac-mini.tail940ec4.ts.net:8445");
+      expect(resumeMsg).toContain("cli=/tmp/nest");
+    } finally {
+      srv.stop(true);
+      dispatcher.stop();
+      store.close();
+    }
+  });
+});

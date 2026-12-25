@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
-import type { HarnessConfig, SessionRecord } from "./types.ts";
+import type { EnvironmentConfig, HarnessConfig, SessionRecord } from "./types.ts";
 
 /**
  * Built-in declarative harness specs.
@@ -37,6 +37,16 @@ export const BUILTIN_HARNESSES: Record<string, HarnessConfig> = {
       "insufficient_quota",
       "429\\s+too many requests",
     ],
+    env_modes: {
+      cloud: {
+        start_cmd: ["codex", "--cloud"],
+        resume_cmd: ["codex", "resume", "--cloud", "{{native_id}}"],
+        resume_last_cmd: ["codex", "resume", "--cloud", "--last"],
+        env_id_args: ["--env", "{{env_id}}"],
+        model_args: ["-m", "{{model}}"],
+        startup_timeout_ms: 30000,
+      },
+    },
   },
   agy: {
     name: "agy",
@@ -67,6 +77,16 @@ export const BUILTIN_HARNESSES: Record<string, HarnessConfig> = {
       "429\\s+too many requests",
       "RESOURCE_EXHAUSTED",
     ],
+    env_modes: {
+      remote: {
+        start_cmd: ["agy", "--no-server", "--mode", "auto", "--remote-agent"],
+        resume_cmd: ["agy", "--no-server", "--mode", "auto", "--remote-agent", "-r", "{{native_id}}"],
+        resume_last_cmd: ["agy", "--no-server", "--mode", "auto", "--remote-agent", "--continue"],
+        env_id_args: ["--project", "{{env_id}}"],
+        model_args: ["--model", "{{model}}"],
+        startup_timeout_ms: 30000,
+      },
+    },
   },
   claude: {
     name: "claude",
@@ -180,12 +200,31 @@ export class HarnessRegistry {
     return null;
   }
 
+  supportsEnvironment(cfg: HarnessConfig, envConfig?: EnvironmentConfig | null): boolean {
+    if (!envConfig || envConfig.kind === "local") return true;
+    return Boolean(cfg.env_modes?.[envConfig.kind]);
+  }
+
   buildCommand(
     cfg: HarnessConfig,
     session: SessionRecord,
     mode: "start" | "resume",
-    opts?: { peerCountInSameCwd?: number },
+    opts?: { peerCountInSameCwd?: number; envConfig?: EnvironmentConfig | null },
   ): string[] {
+    const envCfg = opts?.envConfig ?? null;
+    const isNonLocalEnv = Boolean(envCfg && envCfg.kind !== "local");
+    const envMode = isNonLocalEnv ? cfg.env_modes?.[envCfg!.kind] : undefined;
+    if (isNonLocalEnv && !envMode) {
+      throw new Error(
+        `Harness "${cfg.name}" does not support environment "${envCfg!.name}" (kind=${envCfg!.kind})`,
+      );
+    }
+
+    const activeStart = envMode?.start_cmd ?? cfg.start_cmd;
+    const activeResume = envMode?.resume_cmd ?? cfg.resume_cmd;
+    const activeResumeLast = envMode?.resume_last_cmd ?? cfg.resume_last_cmd;
+    const activeModelArgs = envMode?.model_args ?? cfg.model_args;
+
     let template: string[];
     let usedOsc7577Command = false;
 
@@ -193,25 +232,29 @@ export class HarnessRegistry {
       if (session.resume_command && session.resume_command.length > 0 && this.isSafeResumeCommand(cfg, session.resume_command)) {
         template = [...session.resume_command];
         usedOsc7577Command = true;
-      } else if (session.native_id && cfg.resume_cmd && cfg.resume_cmd.length > 0) {
-        template = [...cfg.resume_cmd];
-      } else if (cfg.resume_last_cmd && cfg.resume_last_cmd.length > 0) {
+      } else if (session.native_id && activeResume && activeResume.length > 0) {
+        template = [...activeResume];
+      } else if (activeResumeLast && activeResumeLast.length > 0) {
         const peers = opts?.peerCountInSameCwd ?? 0;
         if (peers > 0 && !cfg.allow_shared_cwd_resume_last) {
           throw new Error(
             `Refusing unsafe resume_last_cmd for "${session.id}": ${peers} other ${session.harness} session(s) share cwd "${session.cwd}" and no OSC 7577 resume_command or native_id is recorded`,
           );
         }
-        template = [...cfg.resume_last_cmd];
+        template = [...activeResumeLast];
       } else {
-        template = [...cfg.start_cmd];
+        template = [...activeStart];
       }
     } else {
-      template = [...cfg.start_cmd];
+      template = [...activeStart];
     }
 
-    if (!usedOsc7577Command && session.model && cfg.model_args && cfg.model_args.length > 0) {
-      template.push(...cfg.model_args);
+    if (!usedOsc7577Command && mode === "start" && envCfg?.env_id && envMode?.env_id_args?.length) {
+      template.push(...envMode.env_id_args);
+    }
+
+    if (!usedOsc7577Command && session.model && activeModelArgs && activeModelArgs.length > 0) {
+      template.push(...activeModelArgs);
     }
 
     if (session.trust_tier === "untrusted") {
@@ -219,7 +262,7 @@ export class HarnessRegistry {
       template = template.filter(
         (a) => a !== "--dangerously-skip-permissions" && a !== "--dangerously-bypass-approvals-and-sandbox",
       );
-      if (cfg.untrusted_args && cfg.untrusted_args.length > 0) {
+      if (!isNonLocalEnv && cfg.untrusted_args && cfg.untrusted_args.length > 0) {
         for (let i = 0; i < cfg.untrusted_args.length; i++) {
           const arg = cfg.untrusted_args[i];
           if (!template.includes(arg)) {
@@ -239,6 +282,8 @@ export class HarnessRegistry {
       session_id: session.id,
       group_id: session.group_id,
       cwd: session.cwd || process.cwd(),
+      environment: envCfg?.name || session.environment || "local",
+      env_id: envCfg?.env_id || "",
     };
 
     return template.map((arg) =>
