@@ -42,6 +42,7 @@ Sessions, Hosts, Harnesses & Provider Usage:
   hosts [--verbose]
   harnesses
   usage [--provider <name>]
+  bootstrap [--url <URL>]
 
 Board (Pull):
   post [body] [--topic <id> | --title <title>] [--reply-to <post_id>]
@@ -307,6 +308,27 @@ async function main() {
         `${String(h.name).padEnd(12)} [${String(h.status).padEnd(7)}] working=${c.working ?? 0} idle=${c.idle ?? 0} blocked=${c.blocked ?? 0} harnesses=${harnesses}${resPart}${errPart}`,
       );
     }
+    return;
+  }
+
+  if (cmd === "bootstrap") {
+    const { opts } = parseOpts(args);
+    const targetUrl = (opts.url ? String(opts.url) : flags.url).replace(/\/+$/, "");
+    const cmdLine = `curl -fsSL -H "Authorization: Bearer $NEST_TOKEN" "${targetUrl}/cli/nest.mjs" -o /tmp/nest && chmod +x /tmp/nest`;
+    if (flags.json) {
+      return console.log(
+        JSON.stringify(
+          {
+            cli_url: `${targetUrl}/cli/nest.mjs`,
+            install_cmd: cmdLine,
+            runtime_requirement: "Node.js >= 18 or Bun",
+          },
+          null,
+          2,
+        ),
+      );
+    }
+    console.log(cmdLine);
     return;
   }
 

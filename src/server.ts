@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { resolve } from "node:path";
 import { canActAs, constantTimeHexEqual, hashToken } from "./auth.ts";
 import type { Dispatcher } from "./dispatcher.ts";
 import { saveSessionToken, type NestPaths } from "./paths.ts";
@@ -61,6 +63,21 @@ async function readJsonBody(req: Request): Promise<Record<string, unknown>> {
 
 export function createNestServer(cfg: ServerConfig) {
   const adminHash = hashToken(cfg.adminToken);
+  let cachedCliBundle: string | null = null;
+
+  function getPortableCliBundle(): string {
+    if (cachedCliBundle) return cachedCliBundle;
+    const cliEntry = resolve(import.meta.dir, "./cli.ts");
+    const r = spawnSync("bun", ["build", "--target=node", cliEntry], {
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    if (r.status !== 0 || !r.stdout.trim()) {
+      throw new HttpError(500, `Failed to build portable CLI bundle: ${r.stderr.trim()}`);
+    }
+    cachedCliBundle = "#!/usr/bin/env node\n" + r.stdout;
+    return cachedCliBundle;
+  }
 
   function authenticate(req: Request, url: URL): AuthPrincipal {
     const authHeader = req.headers.get("authorization") || "";
@@ -204,6 +221,18 @@ ${locks
         }
 
         const principal = authenticate(req, url);
+
+        // ---- Portable Node/Bun CLI Bundle (for remote hosts & Cloud VMs; requires valid Bearer token) ----
+        if (method === "GET" && path === "/cli/nest.mjs") {
+          const script = getPortableCliBundle();
+          return new Response(script, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/javascript; charset=utf-8",
+              "Cache-Control": "no-store",
+            },
+          });
+        }
 
         // ---- Harnesses, Hosts & Provider Usage (Pull-only) ----
         if (method === "GET" && path === "/api/harnesses") {

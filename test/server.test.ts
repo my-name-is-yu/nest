@@ -399,5 +399,16 @@ describe("Nest HTTP Server & Dispatcher", () => {
     const providers = usageResp.json.providers as Record<string, unknown>[];
     expect(providers[0].provider).toBe("anthropic");
     expect(providers[0].status).toBe("unavailable");
+
+    // Portable CLI bundle (/cli/nest.mjs) requires auth and serves a self-contained Node/Bun CLI
+    const unauthCli = await fetch(`${env.baseUrl}/cli/nest.mjs`);
+    expect(unauthCli.status).toBe(401);
+    const authCli = await fetch(`${env.baseUrl}/cli/nest.mjs`, {
+      headers: { Authorization: `Bearer ${workerToken}` },
+    });
+    expect(authCli.status).toBe(200);
+    const cliText = await authCli.text();
+    expect(cliText.startsWith("#!/usr/bin/env node\n")).toBe(true);
+    expect(cliText.length).toBeGreaterThan(5000);
   });
 });
