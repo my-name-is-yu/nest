@@ -345,34 +345,44 @@ export class Dispatcher {
       if (this.stopped) break;
       if (!group.monitor_enabled || group.stopped || group.last_activity_seq <= group.last_monitor_seq) continue;
       if ([...this.busySessions.keys()].some(id => this.store.getSession(id)?.group_id === group.id)) continue;
-      const wake = this.store.claimIdleWake(group.id, s => Boolean(this.customHandler) || this.rex.canWake(s));
-      if (!wake) continue;
-      const { session, id, event, epoch } = wake;
-      const signal = this.beginOperation(session.id);
-      let result: DeliverResult;
-      try {
-        if (!this.store.wakeIsCurrent(session, epoch)) {
-          result = { status: "deferred", reason: "Group or target changed" };
-        } else if (this.customHandler) {
-          const delivery: DeliveryRecord = {
-            id, event_seq: event.seq, target_session: session.id, status: "delivering",
-            attempts: 1, last_error: null, created_at: event.created_at, delivered_at: null, event,
-          };
-          result = await this.customHandler.deliver(session, MONITOR_REVALUATION_PROMPT, [delivery]);
-        } else {
-          result = await this.rex.deliver(session, MONITOR_REVALUATION_PROMPT, false, signal, epoch);
+      const claim = this.store.claimIdleWake(group.id, s => Boolean(this.customHandler) || this.rex.canWake(s));
+      if (!claim) continue;
+      const { remaining, ...initial } = claim;
+      let wake: typeof initial | undefined = initial;
+      while (wake) {
+        const { session, id, event, epoch } = wake;
+        const signal = this.beginOperation(session.id);
+        let result: DeliverResult | undefined;
+        try {
+          if (!this.store.wakeIsCurrent(session, epoch)) {
+            result = undefined;
+          } else if (this.customHandler) {
+            const delivery: DeliveryRecord = {
+              id, event_seq: event.seq, target_session: session.id, status: "delivering",
+              attempts: 1, last_error: null, created_at: event.created_at, delivered_at: null, event,
+            };
+            result = await this.customHandler.deliver(session, MONITOR_REVALUATION_PROMPT, [delivery]);
+          } else {
+            result = this.rex.tryWake(session, MONITOR_REVALUATION_PROMPT, epoch);
+          }
+        } catch (err) {
+          result = { status: "failed", reason: String(err) };
+        } finally {
+          this.busySessions.delete(session.id);
         }
-      } catch (err) {
-        result = { status: "failed", reason: String(err) };
-      } finally {
-        this.busySessions.delete(session.id);
-      }
-      if (this.stopped) return false;
-      if (signal.aborted || result.status !== "delivered") {
-        if (!result.uncertain) this.store.endWakeTurn(session.id);
-        this.store.cancelDeliveries([id], result.reason || "Wake interrupted");
-      } else {
-        this.store.completeDeliveries([id]);
+        if (this.stopped) return false;
+        // Only a definite pre-write rejection can pass this same wake to another target.
+        if (!result && !signal.aborted) {
+          wake = this.store.nextUnsentWake(id, event, epoch, remaining);
+          continue;
+        }
+        if (signal.aborted || result?.status !== "delivered") {
+          if (!result?.uncertain) this.store.endWakeTurn(session.id);
+          this.store.cancelDeliveries([id], result?.reason || "Wake interrupted");
+        } else {
+          this.store.completeDeliveries([id]);
+        }
+        break;
       }
     }
     return needsRetry;

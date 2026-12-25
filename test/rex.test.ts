@@ -161,6 +161,9 @@ function createMockRex() {
         if (!blk) {
           return { status: 3, stdout: "", stderr: `Error: block target "${bid}" not found` };
         }
+        if (method === "modes") {
+          return { status: 0, stdout: JSON.stringify({ modes: [{ number: 2004, set: true }] }), stderr: "" };
+        }
         if (method === "program_status") {
           const recs = blk.oscState
             ? [{ state: blk.oscState, app: blk.oscApp, msg: blk.oscMsg, updated_at: blk.oscUpdatedAt }]
@@ -190,7 +193,8 @@ function createMockRex() {
         const bid = args[args.indexOf("-b") + 1];
         const blk = blocks.get(bid);
         if (!blk) return { status: 1, stdout: "", stderr: "no block" };
-        blk.sentTexts.push(opts?.input ?? args[args.length - 1]);
+        const input = opts?.input ?? args[args.length - 1];
+        blk.sentTexts.push(input.replace(/^\x1b\[200~(.*)\x1b\[201~\r$/, "$1"));
         return { status: 0, stdout: "", stderr: "" };
       }
       if (cmd === "send-key") {
@@ -965,7 +969,84 @@ describe("quota and runtime capacity", () => {
     } finally { close(); }
   });
 
-  test("failed wake Enter never retries, changes recipient, or arms a timer", async () => {
+  for (const state of ["working", "blocked", "screen"] as const) {
+    test("older Rex " + state + " vetoes a newer idle target even before OSC arrives", async () => {
+      const { d, store, mock, spawn, status, close } = await fixture();
+      try {
+        const a = (await spawn("older")).session;
+        const b = (await spawn("latest")).session;
+        const older = mock.blocks.get(a.rex_block_id!)!;
+        const latest = mock.blocks.get(b.rex_block_id!)!;
+        status(older, "done");
+        status(latest, "done");
+        if (state === "screen") older.capture = "Approve command?";
+        else status(older, state, state === "blocked" ? "Approve this command" : null, false);
+        store.updateGroup("q", { monitor_enabled: true });
+        await d.drainOnce();
+        expect(store.listDeliveries()).toHaveLength(0);
+        expect(latest.sentTexts).toHaveLength(1);
+        expect(store.getSession("older")!.state).toBe(state === "screen" ? "blocked" : state);
+        older.capture = "› Ask Codex";
+        status(older, "done");
+        await d.drainOnce();
+        expect(store.listDeliveries().map(x => x.status)).toEqual(["delivered"]);
+      } finally { close(); }
+    });
+  }
+
+  test("vanished selected block falls back once before input, without a reopen", async () => {
+    const { d, store, mock, spawn, status, close } = await fixture();
+    try {
+      const a = (await spawn("older")).session;
+      const b = (await spawn("latest")).session;
+      const older = mock.blocks.get(a.rex_block_id!)!;
+      status(older, "done");
+      status(mock.blocks.get(b.rex_block_id!)!, "done");
+      store.onEvent(ev => {
+        if (ev.type === "group.all_idle") mock.blocks.delete(b.rex_block_id!);
+      });
+      store.updateGroup("q", { monitor_enabled: true });
+      await Promise.all([d.drainOnce(), d.drainOnce()]);
+      expect(older.sentTexts.at(-1)).toBe(MONITOR_REVALUATION_PROMPT);
+      expect(mock.getSpawnCount()).toBe(2);
+      status(older, "done");
+      await d.drainOnce();
+      const rows = store.listDeliveries();
+      expect(rows.map(x => [x.target_session, x.status])).toEqual([["latest", "cancelled"], ["older", "delivered"]]);
+      expect(new Set(rows.map(x => x.event_seq)).size).toBe(1);
+    } finally { close(); }
+  });
+
+  test("wake and submit share one write even when a mention arrives immediately afterward", async () => {
+    const { d, store, mock, spawn, status, close } = await fixture();
+    try {
+      const { session } = await spawn("worker");
+      const b = mock.blocks.get(session.rex_block_id!)!;
+      status(b, "done");
+      const writes: string[] = [];
+      const exec = mock.runner.execSync;
+      mock.runner.execSync = (args, opts) => {
+        const result = exec(args, opts);
+        if (args[0] === "send") {
+          writes.push(opts!.input!);
+          if (writes.length === 1) queueMicrotask(() => {
+            store.updateGroup("q", { monitor_enabled: false });
+            store.createPost({ author: "human", author_trust_tier: "human", body: "@worker new request" });
+            status(b, "done");
+          });
+        }
+        return result;
+      };
+      store.updateGroup("q", { monitor_enabled: true });
+      await d.drainOnce();
+      await d.drainOnce();
+      expect(writes[0]).toBe("\x1b[200~" + MONITOR_REVALUATION_PROMPT + "\x1b[201~\r");
+      expect(writes[1]).toContain("new request");
+      expect(writes[1]).not.toContain(MONITOR_REVALUATION_PROMPT);
+    } finally { close(); }
+  });
+
+  test("ambiguous wake write never retries, changes recipient, or arms a timer", async () => {
     const { d, store, mock, spawn, status, close } = await fixture();
     try {
       for (const id of ["one", "two"]) {
@@ -974,11 +1055,13 @@ describe("quota and runtime capacity", () => {
       }
       let attempts = 0;
       let target!: MockBlock;
-      mock.setSendKeyOverride(block => {
-        target = block;
+      const exec = mock.runner.execSync;
+      mock.runner.execSync = (args, opts) => {
+        if (args[0] !== "send") return exec(args, opts);
+        target = mock.blocks.get(args[args.indexOf("-b") + 1])!;
         attempts++;
         return { status: 1, stdout: "", stderr: "timed out", timedOut: true };
-      });
+      };
       store.updateGroup("q", { monitor_enabled: true });
       await d.drainOnce();
       await d.drainOnce();

@@ -1698,6 +1698,27 @@ export class NestStore {
       s.rex_block_id === session.rex_block_id && this.groupIsQuiet(g.id));
   }
 
+  private startWakeDelivery(session: SessionRecord, event: EventRecord, epoch: number) {
+    const id = this.insertDeliveryTx(event.seq, session.id, "delivering");
+    this.db.query("UPDATE deliveries SET attempts = 1 WHERE id = ?").run(id);
+    this.db.query("UPDATE sessions SET wake_turn = 1 WHERE id = ?").run(session.id);
+    return { session, epoch, event, id };
+  }
+
+  nextUnsentWake(previous: number, event: EventRecord, epoch: number, remaining: SessionRecord[]) {
+    return this.db.transaction(() => {
+      const cancelled = this.db.query(`UPDATE deliveries SET status = 'cancelled', last_error = 'Unavailable before input'
+        WHERE id = ? AND event_seq = ? AND status = 'delivering' RETURNING target_session`)
+        .get(previous, event.seq) as { target_session: string } | null;
+      if (!cancelled) return;
+      this.endWakeTurn(cancelled.target_session);
+      while (remaining.length) {
+        const next = remaining.shift()!;
+        if (this.wakeIsCurrent(next, epoch)) return this.startWakeDelivery(next, event, epoch);
+      }
+    }).immediate();
+  }
+
   claimIdleWake(groupId: string, canDeliver: (s: SessionRecord) => boolean) {
     const g = this.getGroup(groupId);
     if (!g?.monitor_enabled || g.stopped || g.last_monitor_seq >= g.last_activity_seq || !this.groupIsQuiet(groupId)) return;
@@ -1705,14 +1726,15 @@ export class NestStore {
     const rows = this.db.query(`SELECT id FROM sessions WHERE group_id = ? AND state = 'idle'
       AND transport = 'rex' AND mode != 'passive' ORDER BY last_activity_at DESC, rowid DESC`)
       .all(groupId) as { id: string }[];
-    let session: SessionRecord | undefined;
+    // Probe every idle peer. A stale idle record may hide active work or an approval wait.
+    const remaining: SessionRecord[] = [];
     for (const row of rows) {
       const candidate = this.getSession(row.id);
       if (candidate?.host_status === "online" && canDeliver(candidate)) {
-        session = candidate;
-        break;
+        remaining.push(candidate);
       }
     }
+    const session = remaining.shift();
     if (!session) return;
     const epoch = g.last_activity_seq;
     const claim = this.db.transaction(() => {
@@ -1722,12 +1744,9 @@ export class NestStore {
         .run(epoch, nowIso(), groupId, epoch, epoch);
       if (!changed.changes) return;
       const event = this.insertEventTx("group.all_idle", "system", groupId, {
-        group_id: groupId, epoch_seq: epoch, target_session: session.id,
+        group_id: groupId, epoch_seq: epoch,
       });
-      const id = this.insertDeliveryTx(event.seq, session.id, "delivering");
-      this.db.query("UPDATE deliveries SET attempts = 1 WHERE id = ?").run(id);
-      this.db.query("UPDATE sessions SET wake_turn = 1 WHERE id = ?").run(session.id);
-      return { session, epoch, event, id };
+      return { ...this.startWakeDelivery(session, event, epoch), remaining };
     }).immediate();
     if (claim) this.notifyListeners(claim.event);
     return claim;

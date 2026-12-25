@@ -117,6 +117,9 @@ function createMultiHostMockRex() {
         if (!blk || blk.hostKey !== hostKey) {
           return { status: 3, stdout: "", stderr: `Error: block target "${bid}" not found` };
         }
+        if (method === "modes") {
+          return { status: 0, stdout: JSON.stringify({ modes: [{ number: 2004, set: true }] }), stderr: "" };
+        }
         if (method === "program_status") {
           return {
             status: 0,
