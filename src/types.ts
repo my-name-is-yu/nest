@@ -199,10 +199,7 @@ export interface GroupRecord {
   max_sessions: number;
   max_spawn_depth: number;
   stopped: boolean;
-  monitor_session_id: string | null;
   monitor_enabled: boolean;
-  monitor_max_wakes: number;
-  monitor_wakes_without_work: number;
   last_activity_seq: number;
   last_monitor_seq: number;
   updated_at: string;
@@ -348,6 +345,7 @@ export interface DeliverResult {
   status: "delivered" | "deferred" | "failed";
   reason?: string;
   permanent?: boolean;
+  uncertain?: boolean;
   /** Reopening stopped before any input, so a direct resume needs to queue its prompt. */
   pendingInit?: boolean;
 }

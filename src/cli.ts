@@ -69,10 +69,9 @@ Groups, Safety & Monitor:
   group ls
   group show <group_id>
   group set <group_id> [--max-sessions N] [--max-depth N]
-            [--monitor <session>] [--monitor-on|--monitor-off]
-            [--monitor-max-wakes N] [--reset]
+            [--monitor-on|--monitor-off]
   group stop <group_id> [--reason "..."] [--detach]
-  group resume <group_id> [--reset]
+  group resume <group_id>
   stop-all`;
   if (!command) return console.log(help);
   const name = command === "list" ? "ls" : command;
@@ -114,7 +113,6 @@ function parseOpts(args: string[]): { pos: string[]; opts: Record<string, string
     "no-rex",
     "monitor-on",
     "monitor-off",
-    "reset",
     "detach",
   ]);
   for (let i = 0; i < args.length; i++) {
@@ -771,7 +769,7 @@ async function main() {
       if (flags.json) return console.log(JSON.stringify(d, null, 2));
       for (const g of (d.groups as Record<string, unknown>[]) || []) {
         console.log(
-          `${String(g.id).padEnd(16)} stopped=${g.stopped} max_sess=${g.max_sessions} max_depth=${g.max_spawn_depth} mon=${g.monitor_enabled ? g.monitor_session_id : "off"}`,
+          `${String(g.id).padEnd(16)} stopped=${g.stopped} max_sess=${g.max_sessions} max_depth=${g.max_spawn_depth} mon=${g.monitor_enabled ? "on" : "off"}`,
         );
       }
       return;
@@ -785,13 +783,15 @@ async function main() {
     }
     if (sub === "set") {
       const patch: Record<string, unknown> = {};
+      for (const key of Object.keys(opts)) {
+        if (!["max-sessions", "max-depth", "monitor-on", "monitor-off"].includes(key)) {
+          throw new Error(`Unknown group setting --${key}`);
+        }
+      }
       if (opts["max-sessions"]) patch.max_sessions = Number(opts["max-sessions"]);
       if (opts["max-depth"]) patch.max_spawn_depth = Number(opts["max-depth"]);
-      if (opts.monitor) patch.monitor_session_id = String(opts.monitor);
       if (opts["monitor-on"]) patch.monitor_enabled = true;
       if (opts["monitor-off"]) patch.monitor_enabled = false;
-      if (opts["monitor-max-wakes"]) patch.monitor_max_wakes = Number(opts["monitor-max-wakes"]);
-      if (opts.reset) patch.reset_counters = true;
       const d = await api(flags, "PATCH", `/api/groups/${encodeURIComponent(gid)}`, patch);
       console.log(JSON.stringify(d, null, 2));
       return;
@@ -808,7 +808,6 @@ async function main() {
     }
     if (sub === "resume") {
       const d = await api(flags, "POST", `/api/groups/${encodeURIComponent(gid)}/resume`, {
-        reset_counters: Boolean(opts.reset),
       });
       console.log(JSON.stringify(d, null, 2));
       return;

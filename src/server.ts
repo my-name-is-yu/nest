@@ -155,7 +155,7 @@ ${sessions
 ${groups
   .map(
     (g) =>
-      `<tr><td><b>${escHtml(g.id)}</b></td><td>max ${g.max_sessions} / d${g.max_spawn_depth}</td><td>${g.monitor_enabled ? escHtml(g.monitor_session_id || "-") : "off"}</td><td>${g.stopped ? "YES" : "no"}</td><td><form method="POST" action="/ui/group-toggle${tokQ}" style="border:0;padding:0;margin:0"><input type="hidden" name="group_id" value="${escHtml(g.id)}"><input type="hidden" name="action" value="${g.stopped ? "resume" : "stop"}"><button type="submit">${g.stopped ? "Resume" : "Stop"}</button></form></td></tr>`,
+      `<tr><td><b>${escHtml(g.id)}</b></td><td>max ${g.max_sessions} / d${g.max_spawn_depth}</td><td>${g.monitor_enabled ? "on" : "off"}</td><td>${g.stopped ? "YES" : "no"}</td><td><form method="POST" action="/ui/group-toggle${tokQ}" style="border:0;padding:0;margin:0"><input type="hidden" name="group_id" value="${escHtml(g.id)}"><input type="hidden" name="action" value="${g.stopped ? "resume" : "stop"}"><button type="submit">${g.stopped ? "Resume" : "Stop"}</button></form></td></tr>`,
   )
   .join("")}
 </table>
@@ -682,15 +682,7 @@ ${locks
             const g = cfg.store.updateGroup(gid, {
               max_sessions: body.max_sessions !== undefined ? Number(body.max_sessions) : undefined,
               max_spawn_depth: body.max_spawn_depth !== undefined ? Number(body.max_spawn_depth) : undefined,
-              monitor_session_id:
-                body.monitor_session_id !== undefined
-                  ? body.monitor_session_id
-                    ? String(body.monitor_session_id)
-                    : null
-                  : undefined,
               monitor_enabled: body.monitor_enabled !== undefined ? Boolean(body.monitor_enabled) : undefined,
-              monitor_max_wakes: body.monitor_max_wakes !== undefined ? Number(body.monitor_max_wakes) : undefined,
-              reset_counters: Boolean(body.reset_counters),
             });
             cfg.dispatcher.scheduleDrain();
             return jsonResp({ group: g });
@@ -709,8 +701,7 @@ ${locks
               }),
             );
           }
-          const body = await readJsonBody(req);
-          const g = cfg.store.resumeGroup(gid, Boolean(body.reset_counters));
+          const g = cfg.store.resumeGroup(gid);
           cfg.dispatcher.scheduleDrain();
           return jsonResp({ group: g });
         }

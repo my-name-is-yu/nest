@@ -1,3 +1,4 @@
+import { MONITOR_REVALUATION_PROMPT } from "../src/types.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -250,12 +251,12 @@ describe("Nest HTTP Server & Dispatcher", () => {
     // Enable Monitor; both sessions are idle -> Monitor fires ONCE
     await req(env, "PATCH", "/api/groups/exp", {
       token: env.adminToken,
-      body: { monitor_session_id: "mon", monitor_enabled: true },
+      body: { monitor_enabled: true },
     });
     await env.dispatcher.drainOnce();
     expect(env.delivered.length).toBe(1);
     expect(env.delivered[0].sessionId).toBe("mon");
-    expect(env.delivered[0].message).toContain("[nest monitor] group=exp");
+    expect(env.delivered[0].message).toBe(MONITOR_REVALUATION_PROMPT);
 
     // Subsequent drains do NOT re-trigger Monitor
     await env.dispatcher.drainOnce();
@@ -359,20 +360,23 @@ describe("Nest HTTP Server & Dispatcher", () => {
     });
     env.delivered.length = 0;
 
-    // Defer `mon` so both group.all_idle and mention accumulate in pending before drain succeeds
+    // A deferred wake must not arm the ordinary message retry timer.
     env.deferTargets.add("mon");
     await req(env, "PATCH", "/api/groups/col", {
       token: env.adminToken,
-      body: { monitor_session_id: "mon", monitor_enabled: true },
+      body: { monitor_enabled: true },
     });
     await env.dispatcher.drainOnce();
-    expect(env.dispatcher.hasRetryTimer()).toBe(true); // P2: retry timer armed because deferred!
+    expect(env.dispatcher.hasRetryTimer()).toBe(false);
+    expect(env.store.listDeliveries().map(d => d.status)).toEqual(["cancelled"]);
 
     await req(env, "POST", "/api/posts", {
       token: workerToken,
       body: { body: "@mon important experimental finding" },
     });
 
+    await env.dispatcher.drainOnce();
+    expect(env.dispatcher.hasRetryTimer()).toBe(true);
     // Unblock `mon` and drain: MUST deliver the mention (NOT swallow it with Monitor prompt!)
     env.deferTargets.delete("mon");
     await env.dispatcher.drainOnce();

@@ -180,7 +180,8 @@ export class Dispatcher {
         ev.type === "topic.updated" ||
         ev.type === "session.init" ||
         ev.type === "session.resume" ||
-        ev.type === "group.all_idle" ||
+        ev.type === "session.registered" ||
+        ev.type === "post.created" ||
         ev.type === "group.resumed" ||
         ev.type === "delivery.approved" ||
         ev.type === "session.state_changed" ||
@@ -340,9 +341,39 @@ export class Dispatcher {
     }
 
     if (this.stopped) return false;
-    const monTriggers = this.store.evaluateMonitorCandidates();
-    if (monTriggers.length > 0) {
-      this.drainAgain = true;
+    for (const group of this.store.listGroups()) {
+      if (this.stopped) break;
+      if (!group.monitor_enabled || group.stopped || group.last_activity_seq <= group.last_monitor_seq) continue;
+      if ([...this.busySessions.keys()].some(id => this.store.getSession(id)?.group_id === group.id)) continue;
+      const wake = this.store.claimIdleWake(group.id, s => Boolean(this.customHandler) || this.rex.canWake(s));
+      if (!wake) continue;
+      const { session, id, event, epoch } = wake;
+      const signal = this.beginOperation(session.id);
+      let result: DeliverResult;
+      try {
+        if (!this.store.wakeIsCurrent(session, epoch)) {
+          result = { status: "deferred", reason: "Group or target changed" };
+        } else if (this.customHandler) {
+          const delivery: DeliveryRecord = {
+            id, event_seq: event.seq, target_session: session.id, status: "delivering",
+            attempts: 1, last_error: null, created_at: event.created_at, delivered_at: null, event,
+          };
+          result = await this.customHandler.deliver(session, MONITOR_REVALUATION_PROMPT, [delivery]);
+        } else {
+          result = await this.rex.deliver(session, MONITOR_REVALUATION_PROMPT, false, signal, epoch);
+        }
+      } catch (err) {
+        result = { status: "failed", reason: String(err) };
+      } finally {
+        this.busySessions.delete(session.id);
+      }
+      if (this.stopped) return false;
+      if (signal.aborted || result.status !== "delivered") {
+        if (!result.uncertain) this.store.endWakeTurn(session.id);
+        this.store.cancelDeliveries([id], result.reason || "Wake interrupted");
+      } else {
+        this.store.completeDeliveries([id]);
+      }
     }
     return needsRetry;
   }
@@ -376,25 +407,13 @@ export class Dispatcher {
     };
   }
 
-  /**
-   * Formats event notifications strictly as facts (NO behavioral instructions),
-   * with the single explicit Monitor exception for `group.all_idle`.
-   */
   formatDeliveryPayload(session: SessionRecord, batch: DeliveryRecord[]): string {
     const { context } = this.resolveSessionCliContext(session);
-    const mon = batch.find((d) => d.event?.type === "group.all_idle");
-    const nonMon = batch.filter((d) => d.event?.type !== "group.all_idle");
-
-    if (mon && nonMon.length === 0) {
-      const p = mon.event!.payload;
-      return `[nest monitor] group=${p.group_id} epoch=${p.epoch_seq} (${session.id} ${context}): ${MONITOR_REVALUATION_PROMPT}`;
+    if (batch.length === 1 && batch[0].event?.type === "session.init") {
+      return String(batch[0].event.payload.prompt ?? "");
     }
 
-    if (nonMon.length === 1 && nonMon[0].event?.type === "session.init" && !mon) {
-      return String(nonMon[0].event.payload.prompt ?? "");
-    }
-
-    const parts = nonMon.map((d) => {
+    const parts = batch.map((d) => {
       const ev = d.event!;
       const p = ev.payload;
       if (ev.type === "mention") {
@@ -410,12 +429,7 @@ export class Dispatcher {
     });
 
     const summary = parts.join(" | ");
-    const base = `[nest event] ${summary} (${session.id} ${context})`;
-    if (mon) {
-      const p = mon.event!.payload;
-      return `${base} | [nest monitor] group=${p.group_id} epoch=${p.epoch_seq}: ${MONITOR_REVALUATION_PROMPT}`;
-    }
-    return base;
+    return `[nest event] ${summary} (${session.id} ${context})`;
   }
 
   async spawnSession(
@@ -639,6 +653,7 @@ export class Dispatcher {
 
     const msg = prompt || `[nest event] resumed ${s.id} ${this.resolveSessionCliContext(s).context}`;
 
+    this.store.endWakeTurn(s.id);
     const signal = this.beginOperation(s.id);
     let res: DeliverResult;
     try {

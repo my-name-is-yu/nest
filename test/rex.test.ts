@@ -1,3 +1,4 @@
+import { MONITOR_REVALUATION_PROMPT } from "../src/types.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -460,7 +461,7 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     );
     const monBlk = mock.blocks.get(spMon.session.rex_block_id!)!;
     store.updateSession("mon-g1", { state: "idle" }, "test");
-    store.updateGroup("g1", { monitor_session_id: "mon-g1", monitor_enabled: true });
+    store.updateGroup("g1", { monitor_enabled: true });
 
     blk1.oscState = "done";
     blk1.capture = "Error: Quota exceeded for Gemini Models (5h limit reached).\n>\n";
@@ -486,7 +487,7 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     expect(afterQuota.blocked_kind).toBe("quota");
     expect(afterQuota.state_reason).toContain("Quota exceeded");
     // Monitor was woken once despite agy-trust being in blocked(quota)!
-    expect(monBlk.sentTexts.some((t) => t.includes("[nest monitor] group=g1"))).toBe(true);
+    expect(monBlk.sentTexts.some((t) => t.includes(MONITOR_REVALUATION_PROMPT))).toBe(true);
 
     // Regression P1: `nest sync` MUST preserve blocked:quota & state_reason while OSC stays done/idle
     dispatcher.syncAll({ importRex: false });
@@ -502,7 +503,7 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     await dispatcher.drainOnce();
     expect(store.listDeliveries({ status: "pending", target_session: "agy-trust" }).length).toBe(1);
     expect(monBlk.sentTexts.length).toBe(monBefore + 1);
-    expect(monBlk.sentTexts[monBlk.sentTexts.length - 1]).toContain("[nest monitor] group=g1");
+    expect(monBlk.sentTexts[monBlk.sentTexts.length - 1]).toBe(MONITOR_REVALUATION_PROMPT);
 
     // Once the block actually starts working again, `nest sync` reflects recovery cleanly
     blk1.oscState = "working";
@@ -903,6 +904,93 @@ describe("quota and runtime capacity", () => {
     return { d, mock, store, spawn, status, close };
   }
 
+  test("concurrent drains skip a vanished block and never reopen a stopped or missing target", async () => {
+    const { d, store, mock, spawn, status, close } = await fixture();
+    try {
+      const a = (await spawn("ready")).session;
+      const b = (await spawn("missing")).session;
+      const c = (await spawn("closed")).session;
+      const ready = mock.blocks.get(a.rex_block_id!)!;
+      status(ready, "done");
+      status(mock.blocks.get(b.rex_block_id!)!, "done");
+      mock.blocks.delete(b.rex_block_id!);
+      mock.blocks.delete(c.rex_block_id!);
+      store.updateSession("closed", { state: "stopped", stop_outcome: "stopped" });
+      store.updateGroup("q", { monitor_enabled: true });
+      await Promise.all(Array.from({ length: 8 }, () => d.drainOnce()));
+      expect(ready.sentTexts.filter(t => t === MONITOR_REVALUATION_PROMPT)).toHaveLength(1);
+      status(ready, "done");
+      await d.drainOnce();
+      expect(store.listDeliveries().map(x => [x.target_session, x.status])).toEqual([["ready", "delivered"]]);
+      expect(mock.getSpawnCount()).toBe(3);
+    } finally { close(); }
+  });
+
+  test("a target stopped after selection is never sent input or reopened", async () => {
+    const { d, store, mock, spawn, status, close } = await fixture();
+    try {
+      const { session } = await spawn("worker");
+      const block = mock.blocks.get(session.rex_block_id!)!;
+      status(block, "done");
+      store.onEvent(ev => {
+        if (ev.type !== "group.all_idle") return;
+        store.updateSession("worker", { state: "stopped", stop_outcome: "stopped" });
+        mock.blocks.delete(block.blockId);
+      });
+      store.updateGroup("q", { monitor_enabled: true });
+      await d.drainOnce();
+      expect(mock.getSpawnCount()).toBe(1);
+      expect(block.sentTexts).toHaveLength(1);
+      expect(store.listDeliveries().map(d => d.status)).toEqual(["cancelled"]);
+      expect(d.hasRetryTimer()).toBe(false);
+    } finally { close(); }
+  });
+
+  test("fresh Rex working status vetoes an otherwise idle group", async () => {
+    const { d, store, mock, spawn, status, close } = await fixture();
+    try {
+      for (const id of ["first", "latest"]) {
+        const { session } = await spawn(id);
+        status(mock.blocks.get(session.rex_block_id!)!, "done");
+      }
+      const block = mock.blocks.get(store.getSession("latest")!.rex_block_id!)!;
+      status(block, "working", null, false);
+      store.updateGroup("q", { monitor_enabled: true });
+      await d.drainOnce();
+      expect(store.getSession("latest")!.state).toBe("working");
+      expect(store.listDeliveries()).toHaveLength(0);
+      status(block, "done");
+      await d.drainOnce();
+      expect(store.listDeliveries().map(d => d.target_session)).toEqual(["latest"]);
+    } finally { close(); }
+  });
+
+  test("failed wake Enter never retries, changes recipient, or arms a timer", async () => {
+    const { d, store, mock, spawn, status, close } = await fixture();
+    try {
+      for (const id of ["one", "two"]) {
+        const { session } = await spawn(id);
+        status(mock.blocks.get(session.rex_block_id!)!, "done");
+      }
+      let attempts = 0;
+      let target!: MockBlock;
+      mock.setSendKeyOverride(block => {
+        target = block;
+        attempts++;
+        return { status: 1, stdout: "", stderr: "timed out", timedOut: true };
+      });
+      store.updateGroup("q", { monitor_enabled: true });
+      await d.drainOnce();
+      await d.drainOnce();
+      status(target, "working");
+      status(target, "done");
+      await d.drainOnce();
+      expect(attempts).toBe(1);
+      expect(store.listDeliveries().map(d => d.status)).toEqual(["cancelled"]);
+      expect(d.hasRetryTimer()).toBe(false);
+    } finally { close(); }
+  });
+
   test("duplicate spawn preserves the original block, group and token", async () => {
     const { d, mock, store, spawn, close } = await fixture();
     try {
@@ -986,7 +1074,7 @@ describe("quota and runtime capacity", () => {
       try {
         await spawn("mon");
         store.updateSession("mon", { state: "idle" });
-        store.updateGroup("q", { monitor_session_id: "mon", monitor_enabled: true });
+        store.updateGroup("q", { monitor_enabled: true });
         mock.setOnSendKey((b, key) => {
           if (key === "enter" && b.sentTexts[0].includes("id=worker ")) setTimeout(() => status(b, "done", reason, emit), 10);
         });
@@ -995,7 +1083,7 @@ describe("quota and runtime capacity", () => {
         expect([session.state, session.blocked_kind, session.state_reason]).toEqual(["blocked", "quota", reason]);
         expect(store.listDeliveries({ target_session: "worker" })).toHaveLength(0);
         const mon = mock.blocks.get(store.getSession("mon")!.rex_block_id!)!;
-        expect(mon.sentTexts.filter(t => t.includes("[nest monitor]"))).toHaveLength(1);
+        expect(mon.sentTexts.filter(t => t.includes(MONITOR_REVALUATION_PROMPT))).toHaveLength(1);
       } finally { close(); }
     });
   }
@@ -1128,12 +1216,12 @@ describe("quota and runtime capacity", () => {
       const { session: mon } = await spawn("mon");
       store.updateSession("mon", { state: "idle" });
       const { session: worker } = await spawn("worker");
-      store.updateGroup("q", { max_sessions: 2, monitor_session_id: "mon", monitor_enabled: true });
+      store.updateGroup("q", { max_sessions: 2, monitor_enabled: true });
       store.createPost({ author: "human", author_trust_tier: "human", body: "@old held for capacity" });
       status(mock.blocks.get(worker.rex_block_id!)!, "done", reason);
       await d.drainOnce();
       expect(store.listDeliveries({ target_session: "old", status: "pending" })).toHaveLength(1);
-      expect(mock.blocks.get(mon.rex_block_id!)!.sentTexts.at(-1)).toContain("[nest monitor]");
+      expect(mock.blocks.get(mon.rex_block_id!)!.sentTexts.at(-1)).toBe(MONITOR_REVALUATION_PROMPT);
       expect(d.hasRetryTimer()).toBe(false);
     } finally { close(); }
   });

@@ -1,3 +1,4 @@
+import { MONITOR_REVALUATION_PROMPT } from "../src/types.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -228,7 +229,7 @@ describe("Multi-Host Rex (Phase 2): Discovery, Remote Spawn, Sleep/Offline Separ
     expect(mbBlk.cmd.some((a) => a.startsWith("NEST_TOKEN="))).toBe(true);
     expect(mbBlk.cmd.some((a) => a.startsWith("NEST_HOME="))).toBe(false);
 
-    store.updateGroup("g-multi", { monitor_session_id: "mon-mini", monitor_enabled: true });
+    store.updateGroup("g-multi", { monitor_enabled: true });
 
     // 3. MacBook goes to sleep (offline)!
     mock.setOnline("https://mb.tail.ts.net", false);
@@ -242,7 +243,7 @@ describe("Multi-Host Rex (Phase 2): Discovery, Remote Spawn, Sleep/Offline Separ
 
     // Monitor wakes ONCE because no online session is progressing
     await dispatcher.drainOnce();
-    expect(monBlk.sentTexts.some((t) => t.includes("[nest monitor] group=g-multi"))).toBe(true);
+    expect(monBlk.sentTexts.some((t) => t.includes(MONITOR_REVALUATION_PROMPT))).toBe(true);
 
     // Mentioning beta-mb while MacBook is asleep defers cleanly without duplicating/reopening
     const blocksBefore = mock.blocks.size;

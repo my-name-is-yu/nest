@@ -972,8 +972,9 @@ export class RexRuntime {
       preStatusEpoch?: number;
       preStatusUpdatedAt?: string | null;
       signal?: AbortSignal;
+      beforeEnter?: () => void;
       onBeforeSubmit?: () => void;
-      onSubmitFailed?: () => void;
+      onSubmitFailed?: (uncertain: boolean) => void;
     },
   ): Promise<{
     exec: RexExecResult;
@@ -995,15 +996,17 @@ export class RexRuntime {
     });
     if (sRes.status !== 0) return { exec: sRes, statusMoved: false, postStatus: null };
     if (this.submitDelayMs > 0) {
-      // Long pastes can keep TUI paste-burst detectors (e.g. Ratatui in Codex) active for ~300ms;
+      // Even a short Rex paste can keep the Codex TUI paste detector active for ~300ms;
       // wait long enough that submitKey is treated as Submit rather than an embedded newline.
-      const waitMs = singleLine.length > 80 ? Math.max(this.submitDelayMs, 450) : this.submitDelayMs;
+      const waitMs = opts?.verifyOscSubmit || Buffer.byteLength(singleLine) > 80
+        ? Math.max(this.submitDelayMs, 450) : this.submitDelayMs;
       await Bun.sleep(waitMs);
       opts?.signal?.throwIfAborted();
     }
 
     // Mark working RIGHT BEFORE submitKey so any fast (<500ms) working -> done event
     // transitions cleanly to idle without getting overwritten afterward.
+    opts?.beforeEnter?.();
     opts?.onBeforeSubmit?.();
 
     const keyRes = this.execHost(
@@ -1012,10 +1015,10 @@ export class RexRuntime {
       { timeout: 5000 },
     );
     if (keyRes.status !== 0) {
-      if ((this.blockStatusEpoch.get(rexBlockId) ?? 0) === preEpoch) {
-        opts?.onSubmitFailed?.();
-      }
       const uncertain = this.isTransportError(keyRes);
+      if ((this.blockStatusEpoch.get(rexBlockId) ?? 0) === preEpoch) {
+        opts?.onSubmitFailed?.(uncertain);
+      }
       return { exec: keyRes, statusMoved: false, uncertain, postStatus: null };
     }
 
@@ -1037,17 +1040,17 @@ export class RexRuntime {
       postSt.rawState === "working" ||
       postSt.rawState === "blocked";
 
-    if (!statusMoved && (postSt.rawState === "idle" || postSt.rawState === "done")) {
+    if (!opts?.beforeEnter && !statusMoved && (postSt.rawState === "idle" || postSt.rawState === "done")) {
       const retryRes = this.execHost(
         hostName,
         ["send-key", "-s", rexSessionId, "-b", rexBlockId, submitKey],
         { timeout: 5000 },
       );
       if (retryRes.status !== 0) {
-        if ((this.blockStatusEpoch.get(rexBlockId) ?? 0) === preEpoch) {
-          opts?.onSubmitFailed?.();
-        }
         const uncertain = this.isTransportError(retryRes);
+        if ((this.blockStatusEpoch.get(rexBlockId) ?? 0) === preEpoch) {
+          opts?.onSubmitFailed?.(uncertain);
+        }
         return { exec: retryRes, statusMoved: false, uncertain, postStatus: postSt };
       }
       return { exec: retryRes, statusMoved: false, postStatus: postSt };
@@ -1445,7 +1448,32 @@ export class RexRuntime {
     return { submitted: true, rex_session_id: sessionId, rex_block_id: blockId, state: "unknown" };
   }
 
-  async deliver(session: SessionRecord, line: string, retryQuota = false, signal?: AbortSignal): Promise<DeliverResult> {
+  canWake(s: SessionRecord): boolean {
+    if (!this.available || !s.rex_session_id || !s.rex_block_id || !this.resolveHostStrict(s.host)) return false;
+    if (!this.getBlockProcess(s.rex_session_id, s.rex_block_id, s.host).alive) return false;
+    const st = this.getBlockProgramStatus(s.rex_session_id, s.rex_block_id, s.host);
+    const cfg = this.harnesses.get(s.harness);
+    if (st.status !== "ok") return false;
+    // A late OSC event must not let us wake a different worker during work or human approval.
+    if (st.state === "working" || st.state === "blocked") {
+      this.cb.onStateChange(s.id, st.state, "rex_osc7501", st.state === "blocked" ? {
+        blockedKind: this.classifyBlockedKind(st.kind, st.msg, cfg), stateReason: st.msg,
+      } : undefined);
+      return false;
+    }
+    if (st.rawState && !["done", "idle"].includes(st.rawState)) return false;
+    if (!st.rawState && Date.now() - (this.lastSentAt.get(s.id) ?? 0) < (cfg?.send_cooldown_ms ?? 2500)) return false;
+    const tail = this.captureTail(s.rex_session_id, s.rex_block_id, 25, s.host);
+    return !this.matchBlockedPattern(tail, cfg) && !(s.mode === "attached" && this.isPromptInputNonEmpty(tail, cfg));
+  }
+
+  async deliver(
+    session: SessionRecord, line: string, retryQuota = false, signal?: AbortSignal, wakeEpoch?: number,
+  ): Promise<DeliverResult> {
+    const waking = wakeEpoch !== undefined;
+    if (waking && !this.store.wakeIsCurrent(session, wakeEpoch)) {
+      return { status: "deferred", reason: "Stale group wake" };
+    }
     if (session.state === "blocked" && session.blocked_kind === "quota" && !retryQuota) {
       return { status: "deferred", reason: "Waiting for quota recovery" };
     }
@@ -1484,7 +1512,7 @@ export class RexRuntime {
     }
 
     if (proc.status === "exited" || proc.status === "not_found") {
-      if (session.mode === "managed" && cfg) {
+      if (!waking && session.mode === "managed" && cfg) {
         const peerCount = this.store.listPeersInSameCwd(
           session.id,
           session.harness,
@@ -1543,6 +1571,9 @@ export class RexRuntime {
 
     const st = this.getBlockProgramStatus(rsid, rbid, hostName);
 
+    if (waking && (st.status !== "ok" || (st.rawState && !["done", "idle"].includes(st.rawState)))) {
+      return { status: "deferred", reason: "Rex target no longer idle" };
+    }
     if (st.rawState === "blocked") {
       const kind = this.classifyBlockedKind(st.kind, st.msg, cfg);
       const reason = st.msg || st.kind || "waiting for approval";
@@ -1616,14 +1647,17 @@ export class RexRuntime {
       hostName,
       submitKey,
       verifyOscSubmit: usesOsc,
+      beforeEnter: waking ? () => {
+        if (!this.store.wakeIsCurrent(session, wakeEpoch)) throw new Error("Stale group wake");
+      } : undefined,
       preStatusEpoch: preEpoch,
       preStatusUpdatedAt: st.updatedAt,
       onBeforeSubmit: usesOsc
         ? () => this.cb.onStateChange(session.id, "working", "rex_deliver")
         : undefined,
       onSubmitFailed: usesOsc
-        ? () =>
-            this.cb.onStateChange(session.id, prevState, "rex_deliver_failed", {
+        ? uncertain =>
+            this.cb.onStateChange(session.id, waking && uncertain ? "unknown" : prevState, "rex_deliver_failed", {
               blockedKind: prevBlockedKind,
               stateReason: prevStateReason,
             })
@@ -1639,6 +1673,7 @@ export class RexRuntime {
         return {
           status: "failed",
           permanent: true,
+          uncertain: true,
           reason: `Delivery uncertain (host "${hostName}" disconnected/timed out during submit: ${errText}); not auto-resending`,
         };
       }

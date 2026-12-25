@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { describe, expect, test } from "bun:test";
 import { HttpError, NestStore, extractMentions, validateHandle } from "../src/store.ts";
 
@@ -238,222 +241,143 @@ describe("NestStore — 5 Primitives & Monitor", () => {
     expect(stopped.cancelled_deliveries).toBe(1);
     expect(store.checkCanSpawn("g1", 0).allowed).toBe(false);
 
-    store.resumeGroup("g1", true);
+    store.resumeGroup("g1");
     expect(store.getGroup("g1")!.stopped).toBe(false);
     store.close();
   });
 
-  test("Monitor all-idle epoch: fires once, no self-retrigger, respects external wait & manual stop", () => {
-    const store = new NestStore(":memory:");
-    store.registerSession({ id: "worker", group_id: "lab", harness: "codex", mode: "managed", transport: "rex", state: "working" });
-    store.registerSession({ id: "mon", group_id: "lab", harness: "agy", mode: "managed", transport: "rex", state: "idle" });
-    store.updateGroup("lab", { monitor_session_id: "mon", monitor_enabled: true });
+  function lab(path = ":memory:") {
+    const store = new NestStore(path);
+    store.updateGroup("lab", { monitor_enabled: true });
+    const add = (id: string, host = "local") => store.registerSession({
+      id, host, group_id: "lab", mode: "managed", transport: "rex", harness: "codex", state: "idle",
+    });
+    const claim = () => store.claimIdleWake("lab", () => true);
+    return { store, claim, add };
+  }
 
-    // Worker still working -> no trigger
-    expect(store.evaluateMonitorCandidates()).toEqual([]);
-
-    // Worker subscribes to external process exit and goes idle -> must NOT fire while waiting on external job
-    store.addSubscription("worker", "process.exited", "train-1");
-    store.updateSession("worker", { state: "idle" });
-    expect(store.evaluateMonitorCandidates()).toEqual([]);
-
-    // Remove external wait -> now all idle with un-monitored activity -> fires ONCE
-    store.removeSubscription("worker", "process.exited", "train-1");
-    const trig1 = store.evaluateMonitorCandidates();
-    expect(trig1.length).toBe(1);
-    expect(trig1[0].monitorSessionId).toBe("mon");
-
-    // Deliver monitor event; monitor runs, posts a "all done" note (no mention), goes back to idle
-    const batch = store.claimPendingBatch("mon");
-    expect(batch.length).toBe(1);
-    store.completeDeliveries(batch.map((d) => d.id), "lab");
-    store.updateSession("mon", { state: "working" });
-    store.createPost({ author: "mon", author_trust_tier: "standard", body: "Everything looks complete." });
-    store.updateSession("mon", { state: "idle" });
-
-    // Monitor's own run MUST NOT self-re-trigger!
-    expect(store.evaluateMonitorCandidates()).toEqual([]);
-
-    // Real worker starts new work and finishes -> new epoch -> Monitor fires ONCE again
-    store.updateSession("worker", { state: "working" });
-    expect(store.evaluateMonitorCandidates()).toEqual([]);
-    store.updateSession("worker", { state: "idle" });
-    const trig2 = store.evaluateMonitorCandidates();
-    expect(trig2.length).toBe(1);
-
-    // Stop group -> Monitor never fires again
-    const batch2 = store.claimPendingBatch("mon");
-    store.completeDeliveries(batch2.map((d) => d.id), "lab");
-    store.updateSession("worker", { state: "working" });
-    store.stopGroup("lab", "user done");
-    store.updateSession("worker", { state: "idle" });
-    expect(store.evaluateMonitorCandidates()).toEqual([]);
+  test("latest eligible idle worker only, once per activity even when targets change", () => {
+    const { store, add, claim } = lab();
+    add("a"); add("b"); add("c");
+    store.db.exec("UPDATE sessions SET last_activity_at = '2099-01-01' WHERE id = 'a'");
+    const first = claim()!;
+    expect(first.session.id).toBe("a");
+    expect(claim()).toBeUndefined();
+    store.completeDeliveries([first.id]);
+    store.updateSession("a", { state: "working" });
+    store.createPost({ author: "a", author_trust_tier: "standard", body: "Done." });
+    store.updateSession("a", { state: "idle" });
+    expect(claim()).toBeUndefined();
+    for (const id of ["b", "c", "a", "b", "b"]) {
+      store.updateSession(id, { state: "working" });
+      expect(claim()).toBeUndefined();
+      store.updateSession(id, { state: "idle" });
+      const next = claim()!;
+      expect(next.epoch).toBeGreaterThan(first.epoch);
+      store.completeDeliveries([next.id]);
+      store.updateSession(next.session.id, { state: "working" });
+      store.updateSession(next.session.id, { state: "idle" });
+      expect(claim()).toBeUndefined();
+    }
     store.close();
   });
 
-  test("Regression P1: external process.exited event consumes one-shot wait so Monitor fires automatically afterward", () => {
-    const store = new NestStore(":memory:");
-    store.registerSession({ id: "worker", group_id: "exp", harness: "codex", mode: "managed", transport: "rex", state: "idle" });
-    store.registerSession({ id: "mon", group_id: "exp", harness: "agy", mode: "managed", transport: "rex", state: "idle" });
-    store.updateGroup("exp", { monitor_session_id: "mon", monitor_enabled: true });
+  test("invalid candidates, offline working and stalled sessions cannot consume the wake", () => {
+    const { store, add, claim } = lab();
+    add("remote", "book");
+    store.updateSession("remote", { state: "working" });
+    store.setHostState("book", false);
+    for (const state of ["stopped", "retired"] as const) {
+      add(state); store.updateSession(state, { state });
+    }
+    for (const blocked_kind of ["quota", "error"] as const) {
+      add(blocked_kind); store.updateSession(blocked_kind, { state: "blocked", blocked_kind });
+    }
+    store.registerSession({ id: "observer", group_id: "lab", harness: "external", mode: "passive", transport: "none" });
+    store.registerSession({ id: "other", group_id: "other", harness: "agy", mode: "managed", transport: "rex" });
+    store.createPost({ author: "human", author_trust_tier: "human", body: "@quota check" });
+    expect(claim()).toBeUndefined();
+    add("ok"); add("missing");
+    const wake = store.claimIdleWake("lab", s => s.id !== "missing")!;
+    expect(wake.session.id).toBe("ok");
+    store.completeDeliveries([wake.id]);
+    store.setHostState("book", true);
+    store.setHostState("book", false);
+    expect(claim()).toBeUndefined();
+    store.close();
+  });
 
-    // Subscribe to external experiment completion; Monitor stays dormant while experiment runs
-    store.addSubscription("worker", "process.exited", "train-job-9");
-    expect(store.evaluateMonitorCandidates()).toEqual([]);
+  test("human waits, live unknown, explicit stop and disable suppress wakes", () => {
+    const { store, add, claim } = lab();
+    add("a"); add("b");
+    for (const blocked_kind of ["permission", "question", "auth"] as const) {
+      store.updateSession("a", { state: "blocked", blocked_kind });
+      expect(claim()).toBeUndefined();
+    }
+    store.updateSession("a", { state: "unknown" });
+    expect(claim()).toBeUndefined();
+    store.stopGroup("lab");
+    store.updateSession("a", { state: "idle" });
+    expect(claim()).toBeUndefined();
+    store.updateGroup("lab", { monitor_enabled: false });
+    store.resumeGroup("lab");
+    expect(claim()).toBeUndefined();
+    store.close();
+  });
 
-    // Experiment finishes -> emit process.exited (WITHOUT manual unsubscribe!)
-    const ext = store.emitTargetedEvent({
-      type: "process.exited",
-      source: "system",
-      source_trust_tier: "human",
-      filter_key: "train-job-9",
-      payload: { exit_code: 0 },
-    });
-    expect(ext.delivered_to).toEqual(["worker"]);
-    // One-shot subscription was consumed automatically
+  test("external process wait is consumed, ordinary delivery and work run first", () => {
+    const { store, add, claim } = lab();
+    add("worker");
+    store.addSubscription("worker", "process.exited", "job");
+    expect(claim()).toBeUndefined();
+    const done = store.emitTargetedEvent({ type: "process.exited", source: "system",
+      source_trust_tier: "human", filter_key: "job", payload: { exit_code: 0 } });
+    expect(done.delivered_to).toEqual(["worker"]);
     expect(store.listSubscriptions("worker")).toEqual([]);
-
-    // While delivery is pending/worker is working, Monitor still does not fire
-    expect(store.evaluateMonitorCandidates()).toEqual([]);
-    const b = store.claimPendingBatch("worker");
-    store.completeDeliveries(b.map((d) => d.id), "exp");
+    expect(claim()).toBeUndefined();
+    const batch = store.claimPendingBatch("worker");
+    expect(claim()).toBeUndefined();
+    store.completeDeliveries(batch.map(d => d.id));
     store.updateSession("worker", { state: "working" });
-    expect(store.evaluateMonitorCandidates()).toEqual([]);
-
-    // Worker finishes handling experiment result -> Monitor now fires automatically!
+    expect(claim()).toBeUndefined();
     store.updateSession("worker", { state: "idle" });
-    const trig = store.evaluateMonitorCandidates();
-    expect(trig.length).toBe(1);
-    expect(trig[0].monitorSessionId).toBe("mon");
+    expect(claim()?.session.id).toBe("worker");
     store.close();
   });
 
-  test("Regression P1: group.all_idle never shares a batch with or swallows normal mention deliveries", () => {
-    const store = new NestStore(":memory:");
-    store.registerSession({ id: "worker", group_id: "lab", harness: "codex", mode: "managed", transport: "rex", state: "idle" });
-    store.registerSession({ id: "mon", group_id: "lab", harness: "agy", mode: "managed", transport: "rex", state: "idle" });
-    store.updateGroup("lab", { monitor_session_id: "mon", monitor_enabled: true });
-
-    // Monitor fires and queues group.all_idle delivery to `mon`
-    const trig = store.evaluateMonitorCandidates();
-    expect(trig.length).toBe(1);
-
-    // Before `mon` drains, `worker` sends a normal `@mon` mention
-    store.createPost({
-      author: "worker",
-      author_trust_tier: "standard",
-      body: "@mon found a critical result in run 7",
-    });
-
-    // Claiming batch for `mon` MUST return ONLY the normal mention and cancel stale group.all_idle
-    const batch = store.claimPendingBatch("mon", 10);
-    expect(batch.length).toBe(1);
-    expect(batch[0].event?.type).toBe("mention");
-
-    const cancelled = store.listDeliveries({ status: "cancelled", target_session: "mon" });
-    expect(cancelled.length).toBe(1);
-    expect(cancelled[0].event?.type).toBe("group.all_idle");
-
-    // Once `mon` processes the mention and everything settles idle, Monitor re-evaluates cleanly!
-    store.completeDeliveries(batch.map((d) => d.id), "lab");
-    const trigAfter = store.evaluateMonitorCandidates();
-    expect(trigAfter.length).toBe(1);
-    expect(trigAfter[0].monitorSessionId).toBe("mon");
+  test("human request invalidates a claimed wake and starts a fresh activity", () => {
+    const { store, add, claim } = lab();
+    add("worker");
+    const first = claim()!;
+    store.createPost({ author: "human", author_trust_tier: "human", body: "@worker new work" });
+    expect(store.wakeIsCurrent(first.session, first.epoch)).toBe(false);
+    store.cancelDeliveries([first.id], "superseded");
+    const batch = store.claimPendingBatch("worker");
+    expect(batch.map(d => d.event?.type)).toEqual(["mention"]);
+    expect(claim()).toBeUndefined();
+    store.completeDeliveries(batch.map(d => d.id));
+    expect(claim()!.epoch).toBeGreaterThan(first.epoch);
     store.close();
   });
 
-  test("Regression P2 #5: Non-OSC session in state=unknown holds back Monitor all.idle until idle or stopped", () => {
-    const store = new NestStore(":memory:");
-    store.registerSession({ id: "mon", group_id: "g-unk", harness: "codex", mode: "managed", transport: "rex", state: "idle" });
-    store.registerSession({ id: "osc-w", group_id: "g-unk", harness: "codex", mode: "managed", transport: "rex", state: "idle" });
-    store.registerSession({ id: "non-osc", group_id: "g-unk", harness: "claude", mode: "managed", transport: "rex", state: "unknown" });
-    store.updateGroup("g-unk", { monitor_session_id: "mon", monitor_enabled: true });
-
-    // Trigger group activity
-    store.updateSession("osc-w", { state: "working" });
-    store.updateSession("osc-w", { state: "idle" });
-
-    // non-osc is still alive in state=unknown -> Monitor MUST NOT fire prematurely!
-    expect(store.evaluateMonitorCandidates()).toEqual([]);
-
-    // Once non-osc explicitly reports idle (or exits -> stopped), Monitor fires once!
-    store.updateSession("non-osc", { state: "idle" });
-    const fired = store.evaluateMonitorCandidates();
-    expect(fired.length).toBe(1);
-    expect(fired[0].monitorSessionId).toBe("mon");
-    store.close();
+  test("daemon restart never replays an in-flight wake, including a delayed working event", () => {
+    const dir = mkdtempSync(join(tmpdir(), "nest-wake-"));
+    try {
+      const db = join(dir, "db");
+      const { store, add, claim } = lab(db);
+      add("a"); add("b");
+      const first = claim()!;
+      store.close();
+      const recovered = new NestStore(db);
+      recovered.recoverInflightDeliveries();
+      expect(recovered.listDeliveries().map(d => d.status)).toEqual(["cancelled"]);
+      recovered.updateSession(first.session.id, { state: "working" });
+      recovered.updateSession(first.session.id, { state: "idle" });
+      expect(recovered.claimIdleWake("lab", () => true)).toBeUndefined();
+      recovered.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  test("Monitor stall detection distinguishes quota/error blocks & crashes from human approval waits", () => {
-    const store = new NestStore(":memory:");
-    store.registerSession({ id: "mon", group_id: "res", harness: "agy", provider: "google", mode: "managed", transport: "rex", state: "idle" });
-    store.registerSession({ id: "codex-w", group_id: "res", harness: "codex", provider: "openai", mode: "managed", transport: "rex", state: "working" });
-    store.registerSession({ id: "helper-w", group_id: "res", harness: "agy", provider: "google", mode: "managed", transport: "rex", state: "idle" });
-    store.updateGroup("res", { monitor_session_id: "mon", monitor_enabled: true });
-
-    // 1. Human permission wait (blocked_kind='permission') -> Monitor MUST NOT fire!
-    store.updateSession("codex-w", { state: "blocked", blocked_kind: "permission", state_reason: "Trust this folder?" });
-    expect(store.evaluateMonitorCandidates()).toEqual([]);
-
-    // Human auth/question wait -> Monitor MUST NOT fire either!
-    store.updateSession("codex-w", { state: "blocked", blocked_kind: "auth", state_reason: "Sign in required" });
-    expect(store.evaluateMonitorCandidates()).toEqual([]);
-    store.updateSession("codex-w", { state: "blocked", blocked_kind: "question", state_reason: "Which branch?" });
-    expect(store.evaluateMonitorCandidates()).toEqual([]);
-
-    // 2. Provider quota exhaustion (blocked_kind='quota') while rest are idle -> Monitor FIRES ONCE!
-    store.updateSession("codex-w", { state: "blocked", blocked_kind: "quota", state_reason: "You've hit your usage limit" });
-    const trig1 = store.evaluateMonitorCandidates();
-    expect(trig1.length).toBe(1);
-    expect(trig1[0].monitorSessionId).toBe("mon");
-    expect(trig1[0].event.payload.stalled_blocked_sessions).toBe(1);
-
-    // claimPendingBatch MUST keep this Monitor delivery (NOT cancel it due to quota-blocked session!)
-    const batch = store.claimPendingBatch("mon", 10);
-    expect(batch.length).toBe(1);
-    expect(batch[0].event?.type).toBe("group.all_idle");
-    store.completeDeliveries(batch.map((d) => d.id), "res");
-
-    // Monitor finishes checking without starting new work -> MUST NOT re-trigger!
-    store.updateSession("mon", { state: "working" });
-    store.updateSession("mon", { state: "idle" });
-    expect(store.evaluateMonitorCandidates()).toEqual([]);
-
-    // 3. Unexpected worker crash (rex_exit -> stopped) bumps epoch and wakes Monitor once!
-    store.updateSession("helper-w", { state: "stopped", state_reason: "exited (code 137)" }, "rex_exit");
-    const trig2 = store.evaluateMonitorCandidates();
-    expect(trig2.length).toBe(1);
-    expect(store.getSession("helper-w")!.state_reason).toBe("exited (code 137)");
-    store.close();
-  });
-
-  test("Regression P1: Pending delivery to a quota-blocked session does NOT prevent Monitor from waking", () => {
-    const store = new NestStore(":memory:");
-    store.registerSession({ id: "mon", group_id: "qgrp", harness: "agy", provider: "google", mode: "managed", transport: "rex", state: "idle" });
-    store.registerSession({ id: "a-codex", group_id: "qgrp", harness: "codex", provider: "openai", mode: "managed", transport: "rex", state: "working" });
-    store.registerSession({ id: "b-agy", group_id: "qgrp", harness: "agy", provider: "google", mode: "managed", transport: "rex", state: "idle" });
-    store.updateGroup("qgrp", { monitor_session_id: "mon", monitor_enabled: true });
-
-    // A hits quota exhaustion; B sends a progress-check mention to A (stays pending) and goes idle
-    store.updateSession("a-codex", { state: "blocked", blocked_kind: "quota", state_reason: "You've hit your usage limit" });
-    store.createPost({ author: "b-agy", author_trust_tier: "standard", body: "@a-codex status check?" });
-    expect(store.listDeliveries({ status: "pending", target_session: "a-codex" }).length).toBe(1);
-
-    // Monitor MUST fire once AND claimPendingBatch MUST keep the Monitor delivery (not cancel it)!
-    const trig = store.evaluateMonitorCandidates();
-    expect(trig.length).toBe(1);
-    expect(trig[0].monitorSessionId).toBe("mon");
-
-    const monBatch = store.claimPendingBatch("mon", 10);
-    expect(monBatch.length).toBe(1);
-    expect(monBatch[0].event?.type).toBe("group.all_idle");
-    store.completeDeliveries(monBatch.map((d) => d.id), "qgrp");
-
-    // Contrast: a pending delivery targeting a healthy idle session DOES hold Monitor back
-    store.createPost({ author: "human", author_trust_tier: "human", body: "@b-agy new actionable work" });
-    expect(store.evaluateMonitorCandidates()).toEqual([]);
-    store.close();
-  });
 });
 
 test("capacity counts live and uncertain runtimes, not passive participants or stopped history", () => {

@@ -109,10 +109,7 @@ export class NestStore {
         max_sessions INTEGER NOT NULL DEFAULT 8,
         max_spawn_depth INTEGER NOT NULL DEFAULT 3,
         stopped INTEGER NOT NULL DEFAULT 0,
-        monitor_session_id TEXT,
         monitor_enabled INTEGER NOT NULL DEFAULT 0,
-        monitor_max_wakes INTEGER NOT NULL DEFAULT 3,
-        monitor_wakes_without_work INTEGER NOT NULL DEFAULT 0,
         last_activity_seq INTEGER NOT NULL DEFAULT 0,
         last_monitor_seq INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
@@ -143,6 +140,7 @@ export class NestStore {
         spawn_depth INTEGER NOT NULL DEFAULT 0,
         last_read_seq INTEGER NOT NULL DEFAULT 0,
         auth_token_hash TEXT,
+        wake_turn INTEGER NOT NULL DEFAULT 0,
         last_activity_at TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -257,6 +255,7 @@ export class NestStore {
     const cols = new Set(
       (this.db.query(`PRAGMA table_info(sessions)`).all() as { name: string }[]).map((c) => c.name),
     );
+    if (!cols.has("wake_turn")) this.db.exec(`ALTER TABLE sessions ADD COLUMN wake_turn INTEGER NOT NULL DEFAULT 0`);
     if (!cols.has("host")) this.db.exec(`ALTER TABLE sessions ADD COLUMN host TEXT NOT NULL DEFAULT 'local'`);
     if (!cols.has("environment")) this.db.exec(`ALTER TABLE sessions ADD COLUMN environment TEXT NOT NULL DEFAULT 'local'`);
     if (!cols.has("resume_command_json")) this.db.exec(`ALTER TABLE sessions ADD COLUMN resume_command_json TEXT`);
@@ -313,17 +312,6 @@ export class NestStore {
           ...(error && !online ? { error } : {}),
         });
         emitted.push(ev);
-
-        if (!online) {
-          // Bump activity epoch on groups hosting sessions on this offline host so Monitor
-          // can observe the connectivity loss once, WITHOUT altering any session's last observed state.
-          const groups = this.db
-            .query(`SELECT DISTINCT group_id FROM sessions WHERE host = ? AND state != 'retired'`)
-            .all(key) as { group_id: string }[];
-          for (const g of groups) {
-            this.bumpGroupActivityTx(g.group_id, ev.seq, "system");
-          }
-        }
       }
     });
     tx();
@@ -375,10 +363,7 @@ export class NestStore {
       max_sessions: number;
       max_spawn_depth: number;
       stopped: boolean;
-      monitor_session_id: string | null;
       monitor_enabled: boolean;
-      monitor_max_wakes: number;
-      reset_counters: boolean;
     }>,
   ): GroupRecord {
     this.ensureGroup(groupId);
@@ -387,35 +372,20 @@ export class NestStore {
     const maxSessions = patch.max_sessions ?? cur.max_sessions;
     const maxDepth = patch.max_spawn_depth ?? cur.max_spawn_depth;
     const stopped = patch.stopped !== undefined ? (patch.stopped ? 1 : 0) : cur.stopped ? 1 : 0;
-    const monSession =
-      patch.monitor_session_id !== undefined ? patch.monitor_session_id : cur.monitor_session_id;
-    const monEnabled =
-      patch.monitor_enabled !== undefined
-        ? patch.monitor_enabled
-          ? 1
-          : 0
-        : cur.monitor_enabled
-          ? 1
-          : 0;
-    const monMaxWakes = patch.monitor_max_wakes ?? cur.monitor_max_wakes;
-    const wakesWithoutWork = patch.reset_counters || patch.stopped === false ? 0 : cur.monitor_wakes_without_work;
+    const monEnabled = patch.monitor_enabled ?? cur.monitor_enabled;
 
     this.db
       .query(
         `UPDATE groups SET
           max_sessions = ?, max_spawn_depth = ?, stopped = ?,
-          monitor_session_id = ?, monitor_enabled = ?, monitor_max_wakes = ?,
-          monitor_wakes_without_work = ?, updated_at = ?
+          monitor_enabled = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
         maxSessions,
         maxDepth,
         stopped,
-        monSession,
-        monEnabled,
-        monMaxWakes,
-        wakesWithoutWork,
+        monEnabled ? 1 : 0,
         now,
         groupId,
       );
@@ -446,8 +416,8 @@ export class NestStore {
     return { group: this.getGroup(groupId)!, cancelled_deliveries: cancelled };
   }
 
-  resumeGroup(groupId: string, resetCounters = false): GroupRecord {
-    const g = this.updateGroup(groupId, { stopped: false, reset_counters: resetCounters });
+  resumeGroup(groupId: string): GroupRecord {
+    const g = this.updateGroup(groupId, { stopped: false });
     const ev = this.emitRawEvent("group.resumed", "system", groupId, { group_id: groupId });
     this.notifyListeners(ev);
     return g;
@@ -459,10 +429,7 @@ export class NestStore {
       max_sessions: Number(r.max_sessions),
       max_spawn_depth: Number(r.max_spawn_depth),
       stopped: Boolean(r.stopped),
-      monitor_session_id: r.monitor_session_id ? String(r.monitor_session_id) : null,
       monitor_enabled: Boolean(r.monitor_enabled),
-      monitor_max_wakes: Number(r.monitor_max_wakes),
-      monitor_wakes_without_work: Number(r.monitor_wakes_without_work),
       last_activity_seq: Number(r.last_activity_seq),
       last_monitor_seq: Number(r.last_monitor_seq),
       updated_at: String(r.updated_at),
@@ -619,7 +586,7 @@ export class NestStore {
           transport: input.transport,
           cwd: input.cwd ?? "",
         });
-        this.bumpGroupActivityTx(groupId, ev.seq, id);
+        this.bumpGroupActivityTx(groupId, ev.seq);
       }
     });
     tx();
@@ -902,16 +869,10 @@ export class NestStore {
           ...(nextBlockedKind ? { blocked_kind: nextBlockedKind } : {}),
           ...(nextStateReason ? { reason: nextStateReason } : {}),
         });
-        const isHumanWait =
-          nextState === "blocked" &&
-          (nextBlockedKind === "permission" || nextBlockedKind === "question" || nextBlockedKind === "auth");
-        const isNonHumanStall = nextState === "blocked" && !isHumanWait;
-        const isUnexpectedStop = nextState === "stopped" && source === "rex_exit";
-        // Bump group activity epoch on real work OR newly observed non-human stalls/crashes
-        // (Monitor's own activity is automatically filtered inside bumpGroupActivityTx)
-        if (nextState === "working" || isNonHumanStall || isUnexpectedStop) {
-          this.bumpGroupActivityTx(nextGroup, ev.seq, id);
+        if (nextState === "working" && !this.inWakeTurn(id)) {
+          this.bumpGroupActivityTx(nextGroup, ev.seq);
         }
+        if (nextState !== "working" && nextState !== "unknown") this.endWakeTurn(id);
       }
     });
     tx();
@@ -1080,8 +1041,8 @@ export class NestStore {
       if (authorSession) {
         this.db.query(`UPDATE sessions SET last_activity_at = ?, updated_at = ? WHERE id = ?`).run(now, now, authorSession.id);
       }
-      if (authorGroup) {
-        this.bumpGroupActivityTx(authorGroup, postEv.seq, input.author);
+      if (authorGroup && !this.inWakeTurn(input.author)) {
+        this.bumpGroupActivityTx(authorGroup, postEv.seq);
       }
 
       // Queue targeted mention deliveries
@@ -1098,7 +1059,7 @@ export class NestStore {
           preview: body.replace(/\s+/g, " ").slice(0, 140),
         });
         emitted.push(mEv);
-        this.bumpGroupActivityTx(target.group_id, mEv.seq, input.author);
+        this.bumpGroupActivityTx(target.group_id, mEv.seq);
 
         if (target.transport === "none") {
           warnings.push(`@${handle} is passive (no automatic wakeup; can read via nest read)`);
@@ -1133,7 +1094,7 @@ export class NestStore {
           preview: body.replace(/\s+/g, " ").slice(0, 140),
         });
         emitted.push(tEv);
-        this.bumpGroupActivityTx(target.group_id, tEv.seq, input.author);
+        this.bumpGroupActivityTx(target.group_id, tEv.seq);
         const status: DeliveryStatus = shouldHoldDelivery(
           input.author_trust_tier,
           target.trust_tier,
@@ -1356,19 +1317,17 @@ export class NestStore {
     return Number(res.lastInsertRowid);
   }
 
-  private bumpGroupActivityTx(groupId: string, seq: number, actorId: string): void {
-    const g = this.getGroup(groupId);
-    if (!g) return;
-    // Monitor's own non-work activity must not self-re-trigger Monitor
-    if (g.monitor_session_id && actorId === g.monitor_session_id) return;
-    this.db
-      .query(
-        `UPDATE groups SET
-          last_activity_seq = MAX(last_activity_seq, ?),
-          monitor_wakes_without_work = 0,
-          updated_at = ?
-         WHERE id = ?`,
-      )
+  // A wake can cross a daemon restart. Suppress only its own turn, never a later normal delivery.
+  private inWakeTurn(id: string): boolean {
+    return Boolean(this.db.query("SELECT 1 FROM sessions WHERE id = ? AND wake_turn = 1").get(id));
+  }
+
+  endWakeTurn(id: string): void {
+    this.db.query("UPDATE sessions SET wake_turn = 0 WHERE id = ? AND wake_turn = 1").run(id);
+  }
+
+  private bumpGroupActivityTx(groupId: string, seq: number): void {
+    this.db.query("UPDATE groups SET last_activity_seq = MAX(last_activity_seq, ?), updated_at = ? WHERE id = ?")
       .run(seq, nowIso(), groupId);
   }
 
@@ -1418,7 +1377,7 @@ export class NestStore {
       for (const handle of targets) {
         const target = this.getSession(handle);
         if (!target || target.state === "retired") continue;
-        this.bumpGroupActivityTx(target.group_id, ev.seq, input.source);
+        this.bumpGroupActivityTx(target.group_id, ev.seq);
         if (target.transport === "none") continue;
         const status: DeliveryStatus = shouldHoldDelivery(
           input.source_trust_tier,
@@ -1584,8 +1543,7 @@ export class NestStore {
    * Deliveries queued for a session stuck in a non-human block (quota/error/other), on an offline host,
    * or passive/retired sessions cannot make progress right now and must NOT prevent Monitor from waking!
    */
-  private countActionablePendingDeliveriesTx(groupId: string, excludeMonitorEvents = false): number {
-    const monFilter = excludeMonitorEvents ? `AND e.type != 'group.all_idle'` : "";
+  private countActionablePendingDeliveriesTx(groupId: string): number {
     // A stopped target cannot make progress while all slots are occupied.
     const capacityFilter = this.checkCapacity(groupId).allowed ? "" : "AND s.state != 'stopped'";
     return (
@@ -1596,7 +1554,7 @@ export class NestStore {
            JOIN sessions s ON s.id = d.target_session
            LEFT JOIN host_states hs ON hs.name = s.host
            WHERE d.status IN ('pending', 'delivering')
-             ${monFilter}
+             AND e.type != 'group.all_idle'
              ${capacityFilter}
              AND s.group_id = ?
              AND s.state != 'retired'
@@ -1631,72 +1589,12 @@ export class NestStore {
       });
       if (pending.length === 0) return;
 
-      // Never mix group.all_idle Monitor notifications with normal events in the same batch!
-      const normal = pending.filter((d) => d.event?.type !== "group.all_idle");
-      const monitors = pending.filter((d) => d.event?.type === "group.all_idle");
-
-      let toClaim: DeliveryRecord[] = [];
-      if (normal.length > 0) {
-        // Real event arrived: cancel any stale queued group.all_idle monitor deliveries and let Monitor re-evaluate later
-        if (monitors.length > 0) {
-          for (const m of monitors) {
-            this.db
-              .query(
-                `UPDATE deliveries SET status = 'cancelled', last_error = 'superseded by normal event' WHERE id = ?`,
-              )
-              .run(m.id);
-            const monGroupId = m.event?.group_id;
-            if (monGroupId) {
-              this.db
-                .query(
-                  `UPDATE groups SET monitor_wakes_without_work = MAX(0, monitor_wakes_without_work - 1), updated_at = ? WHERE id = ?`,
-                )
-                .run(nowIso(), monGroupId);
-            }
-          }
+      this.endWakeTurn(targetSession);
+      for (const d of pending) {
+        if (d.event?.type === "group.all_idle") {
+          this.cancelDeliveries([d.id], "Obsolete wake");
+          continue;
         }
-        toClaim = normal;
-      } else if (monitors.length > 0) {
-        // Claim only the newest group.all_idle delivery (cancel any older duplicates),
-        // and verify the monitored group still has no active progress before waking Monitor.
-        const latest = monitors[monitors.length - 1];
-        for (const dup of monitors.slice(0, -1)) {
-          this.db
-            .query(
-              `UPDATE deliveries SET status = 'cancelled', last_error = 'superseded by newer monitor trigger' WHERE id = ?`,
-            )
-            .run(dup.id);
-        }
-        const monGroupId = latest.event?.group_id;
-        let stillStalled = true;
-        if (monGroupId) {
-          const mg = this.getGroup(monGroupId);
-          const progressing = this.countProgressingSessionsTx(monGroupId);
-          const extWaits = this.countExternalWaitsTx(monGroupId);
-          const otherPending = this.countActionablePendingDeliveriesTx(monGroupId, true);
-          if (!mg || mg.stopped || !mg.monitor_enabled || progressing > 0 || extWaits > 0 || otherPending > 0) {
-            stillStalled = false;
-          }
-        }
-        if (!stillStalled) {
-          this.db
-            .query(
-              `UPDATE deliveries SET status = 'cancelled', last_error = 'group is progressing again' WHERE id = ?`,
-            )
-            .run(latest.id);
-          if (monGroupId) {
-            this.db
-              .query(
-                `UPDATE groups SET monitor_wakes_without_work = MAX(0, monitor_wakes_without_work - 1), updated_at = ? WHERE id = ?`,
-              )
-              .run(nowIso(), monGroupId);
-          }
-          return;
-        }
-        toClaim = [latest];
-      }
-
-      for (const d of toClaim) {
         this.db
           .query(`UPDATE deliveries SET status = 'delivering', attempts = attempts + 1 WHERE id = ?`)
           .run(d.id);
@@ -1749,6 +1647,9 @@ export class NestStore {
   }
 
   recoverInflightDeliveries(): number {
+    // A crash may have happened after Enter. Never replay an ambiguous wake or an old fixed target.
+    this.db.query(`UPDATE deliveries SET status = 'cancelled', last_error = 'Wake interrupted by restart'
+      WHERE status IN ('pending','delivering') AND event_seq IN (SELECT seq FROM events WHERE type='group.all_idle')`).run();
     const res = this.db
       .query(`UPDATE deliveries SET status = 'pending' WHERE status = 'delivering'`)
       .run();
@@ -1782,78 +1683,54 @@ export class NestStore {
     return rows.map((r) => r.target_session);
   }
 
-  // ---- Monitor All-Idle Epoch Evaluation ----
+  private groupIsQuiet(groupId: string): boolean {
+    return !this.countProgressingSessionsTx(groupId) && !this.countExternalWaitsTx(groupId)
+      && !this.countActionablePendingDeliveriesTx(groupId);
+  }
 
-  evaluateMonitorCandidates(): { groupId: string; monitorSessionId: string; event: EventRecord }[] {
-    const triggered: { groupId: string; monitorSessionId: string; event: EventRecord }[] = [];
-    const now = nowIso();
+  wakeIsCurrent(session: SessionRecord, epoch: number): boolean {
+    const g = this.getGroup(session.group_id);
+    const s = this.getSession(session.id);
+    return Boolean(g?.monitor_enabled && !g.stopped && g.last_activity_seq === epoch &&
+      s?.group_id === g.id && s.state === "idle" &&
+      s.transport === "rex" && s.mode !== "passive" && s.host_status === "online" &&
+      s.host === session.host && s.rex_session_id === session.rex_session_id &&
+      s.rex_block_id === session.rex_block_id && this.groupIsQuiet(g.id));
+  }
 
-    const tx = this.db.transaction(() => {
-      const groups = this.db
-        .query(
-          `SELECT * FROM groups
-           WHERE monitor_enabled = 1
-             AND stopped = 0
-             AND monitor_session_id IS NOT NULL
-             AND last_monitor_seq < last_activity_seq
-             AND monitor_wakes_without_work < monitor_max_wakes`,
-        )
-        .all() as Record<string, unknown>[];
-
-      for (const r of groups) {
-        const g = this.mapGroup(r);
-        const monId = g.monitor_session_id!;
-        const mon = this.getSession(monId);
-        if (!mon || mon.state === "retired" || mon.transport === "none") continue;
-        if (!this.checkCapacity(mon.group_id, mon).allowed) continue;
-        if (mon.state === "working" || mon.state === "blocked" || mon.state === "unknown") continue;
-
-        // Ensure no session in this group is actively working, live non-OSC unknown,
-        // or waiting on human approval/auth/question. Non-human stalls (quota/error/other) DO allow Monitor to fire!
-        if (this.countProgressingSessionsTx(g.id) > 0) continue;
-
-        // Ensure there are zero actionable pending/delivering deliveries in this group
-        // (deliveries stuck targeting quota/error-blocked sessions must NOT block Monitor!)
-        if (this.countActionablePendingDeliveriesTx(g.id, false) > 0) continue;
-
-        // Ensure no session in this group is waiting on an external process exit subscription
-        if (this.countExternalWaitsTx(g.id) > 0) continue;
-
-        const stalledCount = (
-          this.db
-            .query(
-              `SELECT COUNT(*) AS c FROM sessions
-               WHERE group_id = ? AND state = 'blocked'
-                 AND (blocked_kind IS NULL OR blocked_kind NOT IN ('permission', 'question', 'auth'))`,
-            )
-            .get(g.id) as { c: number }
-        ).c;
-
-        // Trigger ONCE for this activity epoch!
-        this.db
-          .query(
-            `UPDATE groups SET
-              last_monitor_seq = last_activity_seq,
-              monitor_wakes_without_work = monitor_wakes_without_work + 1,
-              updated_at = ?
-             WHERE id = ?`,
-          )
-          .run(now, g.id);
-
-        const ev = this.insertEventTx("group.all_idle", "system", g.id, {
-          group_id: g.id,
-          epoch_seq: g.last_activity_seq,
-          monitor_session_id: monId,
-          stalled_blocked_sessions: stalledCount,
-        });
-        this.insertDeliveryTx(ev.seq, monId, "pending");
-        triggered.push({ groupId: g.id, monitorSessionId: monId, event: ev });
+  claimIdleWake(groupId: string, canDeliver: (s: SessionRecord) => boolean) {
+    const g = this.getGroup(groupId);
+    if (!g?.monitor_enabled || g.stopped || g.last_monitor_seq >= g.last_activity_seq || !this.groupIsQuiet(groupId)) return;
+    // Probe live transports outside the SQLite write transaction.
+    const rows = this.db.query(`SELECT id FROM sessions WHERE group_id = ? AND state = 'idle'
+      AND transport = 'rex' AND mode != 'passive' ORDER BY last_activity_at DESC, rowid DESC`)
+      .all(groupId) as { id: string }[];
+    let session: SessionRecord | undefined;
+    for (const row of rows) {
+      const candidate = this.getSession(row.id);
+      if (candidate?.host_status === "online" && canDeliver(candidate)) {
+        session = candidate;
+        break;
       }
-    });
-
-    tx();
-    for (const t of triggered) this.notifyListeners(t.event);
-    return triggered;
+    }
+    if (!session) return;
+    const epoch = g.last_activity_seq;
+    const claim = this.db.transaction(() => {
+      if (!this.wakeIsCurrent(session, epoch)) return;
+      const changed = this.db.query(`UPDATE groups SET last_monitor_seq = ?, updated_at = ?
+        WHERE id = ? AND monitor_enabled = 1 AND stopped = 0 AND last_activity_seq = ? AND last_monitor_seq < ?`)
+        .run(epoch, nowIso(), groupId, epoch, epoch);
+      if (!changed.changes) return;
+      const event = this.insertEventTx("group.all_idle", "system", groupId, {
+        group_id: groupId, epoch_seq: epoch, target_session: session.id,
+      });
+      const id = this.insertDeliveryTx(event.seq, session.id, "delivering");
+      this.db.query("UPDATE deliveries SET attempts = 1 WHERE id = ?").run(id);
+      this.db.query("UPDATE sessions SET wake_turn = 1 WHERE id = ?").run(session.id);
+      return { session, epoch, event, id };
+    }).immediate();
+    if (claim) this.notifyListeners(claim.event);
+    return claim;
   }
 
   // ---- Generic Named Exclusive Locks ----

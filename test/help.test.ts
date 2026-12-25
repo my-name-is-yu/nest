@@ -13,3 +13,7 @@ test("command help returns just the selected syntax, including continuations and
   expect(help("list")).toBe(help("ls"));
   expect(help("group").split("\n").every(line => line.startsWith("nest group "))).toBe(true);
 });
+
+test("group help exposes only the on/off wake switches", () => {
+  expect(help("group").match(/--monitor[\w-]*/g)).toEqual(["--monitor-on", "--monitor-off"]);
+});
