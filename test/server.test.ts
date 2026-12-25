@@ -415,7 +415,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
 
 test("agy post context follows the existing inline allow rule without exposing settings", async () => {
   const env = await setupEnv();
-  const key = "nest_post_execution=outside_terminal_sandbox";
+  const key = "post=unsandboxed (allowed)";
   const session = async (id: string, overrides = {}) => {
     const result = await req(env, "POST", "/api/sessions/spawn", {
       token: env.adminToken, body: { id, harness: "agy", prompt: "init", ...overrides },
@@ -429,7 +429,10 @@ test("agy post context follows the existing inline allow rule without exposing s
     agy: { permission_args: ["--settings", settings] },
   });
   configure(JSON.stringify({ permissions: { allow }, private: "never-display" }));
-  expect(await session("worker")).toContain(key);
+  const header = await session("worker");
+  expect(header).toContain(key);
+  expect(header).not.toMatch(/url=|home=/);
+  expect(header).toContain("cli=/usr/local/bin/nest");
   expect(await session("limited", { trust_tier: "untrusted" })).not.toContain(key);
   expect(await session("other", { harness: "codex" })).not.toContain(key);
   const worker = env.store.getSession("worker")!;

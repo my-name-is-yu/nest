@@ -78,7 +78,7 @@ header with `post` as its first argument. The rule applies to that command prefi
 with any post arguments. This allows that command to run outside agy’s terminal
 sandbox. Other tools keep their normal approval rules.
 
-For this exact inline rule, Nest includes `nest_post_execution=outside_terminal_sandbox`
+For this exact inline rule, Nest includes `post=unsandboxed (allowed)`
 in local agy session and event headers on either Rex host. This tells agy where
 the private endpoint is reachable before its first attempt. It adds no grant,
 automatic resend, or extra setting. Execution remains the agent’s choice.

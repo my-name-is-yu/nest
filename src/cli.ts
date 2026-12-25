@@ -10,8 +10,8 @@ interface GlobalFlags {
   json: boolean;
 }
 
-function usage(): void {
-  console.log(`nest — Shared session substrate CLI
+function usage(command?: string): void {
+  const help = `nest help [command]
 
 Usage: nest [global flags] <command> [args]
 
@@ -73,7 +73,13 @@ Groups, Safety & Monitor:
             [--monitor-max-wakes N] [--reset]
   group stop <group_id> [--reason "..."] [--detach]
   group resume <group_id> [--reset]
-  stop-all`);
+  stop-all`;
+  if (!command) return console.log(help);
+  const name = command === "list" ? "ls" : command;
+  const lines = help.replace(/\n {4,}/g, " ").split("\n")
+    .filter(line => line.startsWith("  ") && line.trimStart().split(" ")[0] === name);
+  if (!lines.length) throw new Error(`Unknown command: ${command}. Run nest help.`);
+  console.log(lines.map(line => "nest " + line.trim().replace("ls / list", "ls")).join("\n"));
 }
 
 function extractGlobalFlags(argv: string[]): { flags: GlobalFlags; rest: string[] } {
@@ -259,7 +265,7 @@ async function main() {
   const { flags, rest } = extractGlobalFlags(process.argv.slice(2));
   const cmd = rest[0];
   if (!cmd || cmd === "help" || cmd === "-h" || cmd === "--help") {
-    usage();
+    usage(rest[1]);
     return;
   }
   const args = rest.slice(1);
