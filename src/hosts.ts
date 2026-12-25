@@ -88,17 +88,6 @@ export class HostRegistry {
     return [...this.configs.values()];
   }
 
-  /** Resolve the Nest API URL that agents running on `host` (and optional `env`) should call back to. */
-  resolveNestUrl(
-    host: HostConfig,
-    localUrl: string,
-    publicUrl?: string | null,
-    envConfig?: EnvironmentConfig | null,
-  ): string {
-    const eff = this.resolveEffectiveNestUrl(host, envConfig, localUrl, publicUrl);
-    return eff.url ?? localUrl.replace(/\/+$/, "");
-  }
-
   /**
    * Resolve callback URL and reachability across both Host and Environment axes.
    * For non-local environments (e.g. Codex Cloud running from a local Rex host),

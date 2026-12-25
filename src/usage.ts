@@ -520,16 +520,6 @@ export class UsageService {
     });
   }
 
-  listProviders(): string[] {
-    const set = new Set<string>(["openai", "google"]);
-    for (const h of this.harnesses.list()) {
-      if (h.provider && h.provider.trim()) {
-        set.add(h.provider.trim().toLowerCase());
-      }
-    }
-    return [...set];
-  }
-
   async query(providerFilter?: string): Promise<UsageResponse> {
     const fetchedAt = new Date().toISOString();
     const targets = providerFilter

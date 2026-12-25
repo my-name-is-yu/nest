@@ -729,13 +729,6 @@ export class NestStore {
     return { session: this.getSession(claimedSessionId)!, token: mintedToken };
   }
 
-  getSessionByNativeId(harness: string, nativeId: string): SessionRecord | null {
-    const row = this.db
-      .query(`${SESSION_SELECT} WHERE harness = ? AND native_id = ?`)
-      .get(harness, nativeId) as Record<string, unknown> | null;
-    return row ? this.mapSession(row) : null;
-  }
-
   getSessionByRexBlock(rexBlockId: string, host?: string): SessionRecord | null {
     const row = (
       host
