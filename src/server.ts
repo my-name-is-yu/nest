@@ -258,6 +258,14 @@ ${locks
 
         const principal = authenticate(req, url);
 
+        if (method === "GET" && path === "/api/whoami") {
+          return jsonResp({
+            kind: principal.kind,
+            session_id: principal.sessionId ?? null,
+            trust_tier: principal.trustTier,
+          });
+        }
+
         // ---- Harnesses, Hosts & Provider Usage (Pull-only; strict public allowlist redacts secrets) ----
         if (method === "GET" && path === "/api/harnesses") {
           return jsonResp({
@@ -383,6 +391,7 @@ ${locks
                 : principal.trustTier,
             created_by: principal.sessionId || String(body.created_by || "human"),
             issue_token: principal.kind === "admin" && body.issue_token !== false,
+            create_only: Boolean(body.create_only),
           });
           if (reg.token) saveSessionToken(cfg.paths, reg.session.id, reg.token);
           if (reg.session.rex_session_id) cfg.dispatcher.rex.watchSession(reg.session.rex_session_id, reg.session.host);

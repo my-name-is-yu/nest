@@ -28,6 +28,14 @@ Daemon:
   daemon stop
   daemon status
 
+MCP (Optional, loopback / Secure MCP Tunnel):
+  mcp serve [--host 127.0.0.1] [--port 7432] [--url <URL>]
+  mcp start [--host 127.0.0.1] [--port 7432] [--url <URL>]
+  mcp stop
+  mcp status [--host 127.0.0.1] [--port 7432]
+  mcp stdio [--url <URL>]
+  mcp tunnel-config [--tunnel-id <id>] [--mcp-url <URL>] [--health-addr <addr>] [--out <file>]
+
 Sessions, Hosts, Harnesses & Provider Usage:
   ls / list [--group <id>] [--host <name>] [--all]
   register --id <name> [--group <g>] [--host <name>] [--harness <h>] [--provider <p>]
@@ -259,6 +267,89 @@ async function handleDaemon(flags: GlobalFlags, args: string[]): Promise<void> {
   throw new Error(`Unknown daemon subcommand: ${sub}`);
 }
 
+async function handleMcp(flags: GlobalFlags, args: string[]): Promise<void> {
+  const sub = args[0] || "status";
+  const paths = getNestPaths();
+  const mcpScript = resolve(import.meta.dir, "./mcp.ts");
+  const extraArgs = args.slice(1);
+  const urlArgs = ["--url", flags.url];
+
+  if (sub === "serve" || sub === "stdio" || sub === "tunnel-config") {
+    const child = spawn("bun", [mcpScript, sub, ...urlArgs, ...extraArgs], { stdio: "inherit" });
+    const code = await new Promise<number>((r) => child.on("exit", (c) => r(c ?? 0)));
+    if (code !== 0) process.exitCode = code;
+    return;
+  }
+
+  if (sub === "start") {
+    const logFd = openSync(paths.mcpLogPath, "a");
+    const child = spawn("bun", [mcpScript, "serve", ...urlArgs, ...extraArgs], {
+      detached: true,
+      stdio: ["ignore", logFd, logFd],
+    });
+    child.unref();
+
+    const { opts } = parseOpts(extraArgs);
+    const host = opts.host && opts.host !== "0.0.0.0" ? String(opts.host) : process.env.NEST_MCP_HOST || "127.0.0.1";
+    const port = opts.port ? String(opts.port) : process.env.NEST_MCP_PORT || "7432";
+    const healthUrl = `http://${host}:${port}/healthz`;
+    for (let i = 0; i < 40; i++) {
+      try {
+        const r = await fetch(healthUrl);
+        if (r.ok) {
+          const info = (await r.json()) as Record<string, unknown>;
+          if (flags.json) {
+            console.log(JSON.stringify({ pid: child.pid, mcp_url: `http://${host}:${port}/mcp`, ...info }));
+          } else {
+            console.log(
+              `nest-mcp started (pid ${child.pid}, http://${host}:${port}/mcp, nest_reachable=${info.nest_reachable})\nlog: ${paths.mcpLogPath}`,
+            );
+          }
+          return;
+        }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    throw new Error(`nest-mcp did not become healthy at ${healthUrl}; check ${paths.mcpLogPath}`);
+  }
+
+  if (sub === "stop") {
+    if (!existsSync(paths.mcpPidPath)) {
+      console.log("nest-mcp is not running (no pid file)");
+      return;
+    }
+    const pid = Number(readFileSync(paths.mcpPidPath, "utf8").trim());
+    try {
+      process.kill(pid, "SIGTERM");
+      console.log(`nest-mcp stopped (pid ${pid})`);
+    } catch {
+      console.log(`nest-mcp pid ${pid} not found; cleaning stale pid file`);
+    }
+    try { unlinkSync(paths.mcpPidPath); } catch {}
+    return;
+  }
+
+  if (sub === "status") {
+    const { opts } = parseOpts(extraArgs);
+    const host = opts.host && opts.host !== "0.0.0.0" ? String(opts.host) : process.env.NEST_MCP_HOST || "127.0.0.1";
+    const port = opts.port ? String(opts.port) : process.env.NEST_MCP_PORT || "7432";
+    const healthUrl = `http://${host}:${port}/healthz`;
+    try {
+      const r = await fetch(healthUrl);
+      const d = (await r.json()) as Record<string, unknown>;
+      if (flags.json) console.log(JSON.stringify({ running: r.ok, mcp_url: `http://${host}:${port}/mcp`, ...d }));
+      else console.log(`running (http://${host}:${port}/mcp) nest_url=${d.nest_url} nest_reachable=${d.nest_reachable}`);
+    } catch {
+      if (flags.json) console.log(JSON.stringify({ running: false, mcp_url: `http://${host}:${port}/mcp` }));
+      else console.log(`not running (http://${host}:${port}/mcp)`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  throw new Error(`Unknown mcp subcommand: ${sub}`);
+}
+
 async function main() {
   const { flags, rest } = extractGlobalFlags(process.argv.slice(2));
   const cmd = rest[0];
@@ -270,6 +361,11 @@ async function main() {
 
   if (cmd === "daemon") {
     await handleDaemon(flags, args);
+    return;
+  }
+
+  if (cmd === "mcp") {
+    await handleMcp(flags, args);
     return;
   }
 

@@ -10,9 +10,13 @@ export interface NestPaths {
   hostsPath: string;
   environmentsPath: string;
   adminTokenPath: string;
+  mcpTokenPath: string;
+  mcpDbPath: string;
   tokensDir: string;
   pidPath: string;
   logPath: string;
+  mcpPidPath: string;
+  mcpLogPath: string;
 }
 
 export function resolveNestHome(): string {
@@ -31,9 +35,13 @@ export function getNestPaths(customHome?: string): NestPaths {
     hostsPath: process.env.NEST_HOSTS || join(home, "hosts.json"),
     environmentsPath: process.env.NEST_ENVIRONMENTS || join(home, "environments.json"),
     adminTokenPath: join(home, "admin.token"),
+    mcpTokenPath: join(home, "mcp.token"),
+    mcpDbPath: process.env.NEST_MCP_DB || join(home, "mcp-state.sqlite"),
     tokensDir,
     pidPath: join(home, "nestd.pid"),
     logPath: join(home, "nestd.log"),
+    mcpPidPath: join(home, "nest-mcp.pid"),
+    mcpLogPath: join(home, "nest-mcp.log"),
   };
 }
 
@@ -46,6 +54,18 @@ export function ensureAdminToken(paths: NestPaths): string {
   const token = randomBytes(24).toString("hex");
   writeFileSync(paths.adminTokenPath, token + "\n", { mode: 0o600 });
   try { chmodSync(paths.adminTokenPath, 0o600); } catch {}
+  return token;
+}
+
+export function ensureMcpToken(paths: NestPaths): string {
+  if (process.env.NEST_MCP_TOKEN) return process.env.NEST_MCP_TOKEN.trim();
+  if (existsSync(paths.mcpTokenPath)) {
+    const existing = readFileSync(paths.mcpTokenPath, "utf8").trim();
+    if (existing.length >= 16) return existing;
+  }
+  const token = randomBytes(24).toString("hex");
+  writeFileSync(paths.mcpTokenPath, token + "\n", { mode: 0o600 });
+  try { chmodSync(paths.mcpTokenPath, 0o600); } catch {}
   return token;
 }
 

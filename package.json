@@ -8,6 +8,7 @@
   },
   "scripts": {
     "daemon": "bun src/daemon.ts",
+    "mcp": "bun src/mcp.ts",
     "cli": "bun src/cli.ts",
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit"
