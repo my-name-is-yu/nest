@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
@@ -27,7 +28,7 @@ interface McpTestEnv {
 
 const envs: McpTestEnv[] = [];
 
-async function setupMcpEnv(): Promise<McpTestEnv> {
+async function setupMcpEnv(mentionEvents?: Parameters<typeof createNestMcpServer>[0]["mentionEvents"]): Promise<McpTestEnv> {
   const dir = mkdtempSync(join(tmpdir(), "nest-mcp-test-"));
   const paths = getNestPaths(dir);
   const adminToken = ensureAdminToken(paths);
@@ -64,7 +65,7 @@ async function setupMcpEnv(): Promise<McpTestEnv> {
   const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:0", "/usr/local/bin/nest", {
     enableRex: false,
     customHandler: handler,
-    usageRunner: () => ({ ok: false, stdout: "", stderr: "no probe in test" }),
+    usageRunner: { queryOpenAI: async () => ({}), queryGoogle: async () => ({}) },
   });
   await dispatcher.start();
 
@@ -79,6 +80,7 @@ async function setupMcpEnv(): Promise<McpTestEnv> {
   const nestUrl = `http://127.0.0.1:${nestServer.port}`;
 
   const mcpServer = createNestMcpServer({
+    mentionEvents,
     host: "127.0.0.1",
     port: 0,
     nestUrl,
@@ -713,4 +715,90 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     expect(nodeCheck.status).toBe(0);
     expect(nodeCheck.stdout).toContain("nest mcp serve");
   });
+});
+
+test("owner-only MCP mention subscriptions verify, sign, filter and stop", async () => {
+  const disabled = await setupMcpEnv();
+  expect((await mcpCall(disabled, "events/list")).json.error).toBeDefined();
+  const origin = "https://receiver.example";
+  const key = Buffer.alloc(32, 1);
+  const received: any[] = [];
+  let valid = false;
+  const env = await setupMcpEnv({ origin, send: async (url, headers, body) => {
+    const data = JSON.parse(body);
+    received.push({ url, headers, body, data });
+    return { status: 200, body: JSON.stringify({ challenge: valid ? data.challenge : "wrong" }) };
+  } });
+  const rpc = async (method: string, params = {}) => (await mcpCall(env, method, params)).json as any;
+  expect((await rpc("initialize")).result.capabilities.events).toEqual({});
+  expect((await rpc("events/list")).result.events[0].name).toBe("nest.mentioned");
+  const meta = { "openai/session": "owner", "openai/subject": "person" };
+  const other = { "openai/session": "other" };
+  const params = { name: "nest.mentioned", _meta: meta, arguments: {},
+    delivery: { mode: "webhook", url: origin + "/hook", secret: "whsec_" + key.toString("base64") } };
+  const subscribe = (overrides = {}) => rpc("events/subscribe", { ...params, ...overrides });
+  expect((await subscribe()).error).toBeDefined();
+  expect((await callTool(env, "nest_register_session", { id: "dot-test" }, meta)).isError).toBe(false);
+  expect((await subscribe({ _meta: { "openai/session": "owner" } })).error).toBeDefined();
+  expect((await subscribe({ arguments: { session_id: "x" } })).error).toBeDefined();
+  expect((await subscribe({ delivery: { ...params.delivery, url: "https://localhost/" } })).error).toBeDefined();
+  expect(received).toHaveLength(0);
+  expect((await subscribe()).error.code).toBe(-32015);
+  valid = true;
+  const post = async (body: string) => {
+    expect((await callTool(env, "nest_post", { title: "Test", body }, other)).isError).toBe(false);
+    await env.mcpServer.bridge.events!.tick();
+  };
+  await post("@dot-test before");
+  const sub = (await subscribe()).result;
+  expect((await subscribe()).result.id).toBe(sub.id);
+  expect(received).toHaveLength(2);
+  await rpc("events/unsubscribe", { ...params, _meta: other });
+  await post("unrelated");
+  await post("@dot-test private text");
+  expect(received).toHaveLength(3);
+  const { headers, body, data } = received[2];
+  expect(data.data).toEqual({ topic_id: 3, post_id: 3 });
+  expect(body).not.toContain("private");
+  const ts = headers.find((h: string) => h.startsWith("webhook-timestamp: ")).split(": ")[1];
+  const sig = createHmac("sha256", key).update(data.eventId + "." + ts + "." + body).digest("base64");
+  expect(headers).toContain("webhook-signature: v1," + sig);
+  expect(headers).toContain("X-MCP-Subscription-Id: " + sub.id);
+  expect((await rpc("events/unsubscribe", params)).result).toEqual({});
+  await post("@dot-test stopped");
+  expect(received).toHaveLength(3);
+});
+
+test("mention subscriptions survive restart and stop on expiration or retirement", async () => {
+  const origin = "https://receiver.example";
+  let deliveries = 0;
+  const mentionEvents = { origin, send: async (_url: URL, _headers: string[], body: string) => {
+    if (JSON.parse(body).eventId) deliveries++;
+    return { status: 200, body };
+  } };
+  const env = await setupMcpEnv(mentionEvents);
+  const meta = { "openai/session": "owner" };
+  await callTool(env, "nest_register_session", { id: "dot-test" }, meta);
+  const subscribe = async (ttlMs: number) => {
+    const res = await mcpCall(env, "events/subscribe", { name: "nest.mentioned", _meta: meta, ttlMs,
+      delivery: { mode: "webhook", url: origin + "/hook", secret: "whsec_" + Buffer.alloc(32).toString("base64") } });
+    expect(res.json.result).toBeDefined();
+  };
+  const mention = async () => {
+    await callTool(env, "nest_post", { title: "Test", body: "@dot-test" }, { "openai/session": "other" });
+    await env.mcpServer.bridge.events!.tick();
+  };
+  await subscribe(30);
+  await Bun.sleep(50);
+  await mention();
+  expect(deliveries).toBe(0);
+  await subscribe(60000);
+  env.mcpServer.stop();
+  env.mcpServer = createNestMcpServer({ ...env, host: "127.0.0.1", port: 0, mentionEvents });
+  env.mcpUrl = `http://127.0.0.1:${env.mcpServer.port}/mcp`;
+  await mention();
+  expect(deliveries).toBe(1);
+  expect((await callTool(env, "nest_retire_session", {}, meta)).isError).toBe(false);
+  await mention();
+  expect(deliveries).toBe(1);
 });
