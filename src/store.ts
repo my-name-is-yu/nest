@@ -1,7 +1,9 @@
 import { Database } from "bun:sqlite";
 import { chmodSync } from "node:fs";
+import { resolve } from "node:path";
 import { generateToken, hashToken, shouldHoldDelivery } from "./auth.ts";
 import type {
+  BlockedKind,
   DeliveryRecord,
   DeliveryStatus,
   EventRecord,
@@ -103,10 +105,6 @@ export class NestStore {
         id TEXT PRIMARY KEY,
         max_sessions INTEGER NOT NULL DEFAULT 8,
         max_spawn_depth INTEGER NOT NULL DEFAULT 3,
-        max_deliveries INTEGER NOT NULL DEFAULT 200,
-        max_turns INTEGER NOT NULL DEFAULT 0,
-        deliveries_used INTEGER NOT NULL DEFAULT 0,
-        turns_used INTEGER NOT NULL DEFAULT 0,
         stopped INTEGER NOT NULL DEFAULT 0,
         monitor_session_id TEXT,
         monitor_enabled INTEGER NOT NULL DEFAULT 0,
@@ -121,21 +119,25 @@ export class NestStore {
         id TEXT PRIMARY KEY,
         group_id TEXT NOT NULL REFERENCES groups(id),
         harness TEXT NOT NULL,
+        provider TEXT,
         mode TEXT NOT NULL,
         transport TEXT NOT NULL,
         native_id TEXT,
+        resume_command_json TEXT,
         rex_session_id TEXT,
         rex_block_id TEXT,
         cwd TEXT NOT NULL DEFAULT '',
         model TEXT,
         description TEXT NOT NULL DEFAULT '',
         state TEXT NOT NULL DEFAULT 'idle',
+        blocked_kind TEXT,
+        state_reason TEXT,
         trust_tier TEXT NOT NULL DEFAULT 'standard',
         created_by TEXT NOT NULL DEFAULT 'human',
         spawn_depth INTEGER NOT NULL DEFAULT 0,
         last_read_seq INTEGER NOT NULL DEFAULT 0,
         auth_token_hash TEXT,
-        turns_used INTEGER NOT NULL DEFAULT 0,
+        last_activity_at TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -228,6 +230,19 @@ export class NestStore {
       );
     `);
 
+    // Non-destructive column migrations for pre-existing Nest SQLite DBs
+    const cols = new Set(
+      (this.db.query(`PRAGMA table_info(sessions)`).all() as { name: string }[]).map((c) => c.name),
+    );
+    if (!cols.has("resume_command_json")) this.db.exec(`ALTER TABLE sessions ADD COLUMN resume_command_json TEXT`);
+    if (!cols.has("provider")) this.db.exec(`ALTER TABLE sessions ADD COLUMN provider TEXT`);
+    if (!cols.has("blocked_kind")) this.db.exec(`ALTER TABLE sessions ADD COLUMN blocked_kind TEXT`);
+    if (!cols.has("state_reason")) this.db.exec(`ALTER TABLE sessions ADD COLUMN state_reason TEXT`);
+    if (!cols.has("last_activity_at")) {
+      this.db.exec(`ALTER TABLE sessions ADD COLUMN last_activity_at TEXT NOT NULL DEFAULT ''`);
+      this.db.exec(`UPDATE sessions SET last_activity_at = updated_at WHERE last_activity_at = ''`);
+    }
+
     this.ensureGroup("default");
   }
 
@@ -265,8 +280,6 @@ export class NestStore {
     patch: Partial<{
       max_sessions: number;
       max_spawn_depth: number;
-      max_deliveries: number;
-      max_turns: number;
       stopped: boolean;
       monitor_session_id: string | null;
       monitor_enabled: boolean;
@@ -279,8 +292,6 @@ export class NestStore {
     const now = nowIso();
     const maxSessions = patch.max_sessions ?? cur.max_sessions;
     const maxDepth = patch.max_spawn_depth ?? cur.max_spawn_depth;
-    const maxDeliveries = patch.max_deliveries ?? cur.max_deliveries;
-    const maxTurns = patch.max_turns ?? cur.max_turns;
     const stopped = patch.stopped !== undefined ? (patch.stopped ? 1 : 0) : cur.stopped ? 1 : 0;
     const monSession =
       patch.monitor_session_id !== undefined ? patch.monitor_session_id : cur.monitor_session_id;
@@ -293,15 +304,12 @@ export class NestStore {
           ? 1
           : 0;
     const monMaxWakes = patch.monitor_max_wakes ?? cur.monitor_max_wakes;
-    const delUsed = patch.reset_counters ? 0 : cur.deliveries_used;
-    const turnsUsed = patch.reset_counters ? 0 : cur.turns_used;
     const wakesWithoutWork = patch.reset_counters || patch.stopped === false ? 0 : cur.monitor_wakes_without_work;
 
     this.db
       .query(
         `UPDATE groups SET
-          max_sessions = ?, max_spawn_depth = ?, max_deliveries = ?, max_turns = ?,
-          deliveries_used = ?, turns_used = ?, stopped = ?,
+          max_sessions = ?, max_spawn_depth = ?, stopped = ?,
           monitor_session_id = ?, monitor_enabled = ?, monitor_max_wakes = ?,
           monitor_wakes_without_work = ?, updated_at = ?
          WHERE id = ?`,
@@ -309,10 +317,6 @@ export class NestStore {
       .run(
         maxSessions,
         maxDepth,
-        maxDeliveries,
-        maxTurns,
-        delUsed,
-        turnsUsed,
         stopped,
         monSession,
         monEnabled,
@@ -360,10 +364,6 @@ export class NestStore {
       id: String(r.id),
       max_sessions: Number(r.max_sessions),
       max_spawn_depth: Number(r.max_spawn_depth),
-      max_deliveries: Number(r.max_deliveries),
-      max_turns: Number(r.max_turns),
-      deliveries_used: Number(r.deliveries_used),
-      turns_used: Number(r.turns_used),
       stopped: Boolean(r.stopped),
       monitor_session_id: r.monitor_session_id ? String(r.monitor_session_id) : null,
       monitor_enabled: Boolean(r.monitor_enabled),
@@ -381,15 +381,19 @@ export class NestStore {
     id: string;
     group_id?: string;
     harness: string;
+    provider?: string | null;
     mode: SessionMode;
     transport: SessionTransport;
     native_id?: string | null;
+    resume_command?: string[] | null;
     rex_session_id?: string | null;
     rex_block_id?: string | null;
     cwd?: string;
     model?: string | null;
     description?: string;
     state?: SessionState;
+    blocked_kind?: BlockedKind | null;
+    state_reason?: string | null;
     trust_tier?: TrustTier;
     created_by?: string;
     spawn_depth?: number;
@@ -411,25 +415,32 @@ export class NestStore {
             `UPDATE sessions SET
               group_id = COALESCE(?, group_id),
               harness = COALESCE(?, harness),
+              provider = COALESCE(?, provider),
               mode = COALESCE(?, mode),
               transport = COALESCE(?, transport),
               native_id = COALESCE(?, native_id),
+              resume_command_json = COALESCE(?, resume_command_json),
               rex_session_id = COALESCE(?, rex_session_id),
               rex_block_id = COALESCE(?, rex_block_id),
               cwd = CASE WHEN ? != '' THEN ? ELSE cwd END,
               model = COALESCE(?, model),
               description = CASE WHEN ? != '' THEN ? ELSE description END,
               state = COALESCE(?, state),
+              blocked_kind = COALESCE(?, blocked_kind),
+              state_reason = COALESCE(?, state_reason),
               trust_tier = COALESCE(?, trust_tier),
+              last_activity_at = ?,
               updated_at = ?
              WHERE id = ?`,
           )
           .run(
             input.group_id ?? null,
             input.harness ?? null,
+            input.provider ?? null,
             input.mode ?? null,
             input.transport ?? null,
             input.native_id ?? null,
+            input.resume_command ? JSON.stringify(input.resume_command) : null,
             input.rex_session_id ?? null,
             input.rex_block_id ?? null,
             input.cwd ?? "",
@@ -438,7 +449,10 @@ export class NestStore {
             input.description ?? "",
             input.description ?? "",
             input.state ?? null,
+            input.blocked_kind ?? null,
+            input.state_reason ?? null,
             input.trust_tier ?? null,
+            now,
             now,
             id,
           );
@@ -455,35 +469,41 @@ export class NestStore {
         this.db
           .query(
             `INSERT INTO sessions (
-              id, group_id, harness, mode, transport, native_id,
+              id, group_id, harness, provider, mode, transport, native_id, resume_command_json,
               rex_session_id, rex_block_id, cwd, model, description,
-              state, trust_tier, created_by, spawn_depth, auth_token_hash,
-              created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              state, blocked_kind, state_reason, trust_tier, created_by, spawn_depth, auth_token_hash,
+              last_activity_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             id,
             groupId,
             input.harness,
+            input.provider ?? null,
             input.mode,
             input.transport,
             input.native_id ?? null,
+            input.resume_command ? JSON.stringify(input.resume_command) : null,
             input.rex_session_id ?? null,
             input.rex_block_id ?? null,
             input.cwd ?? "",
             input.model ?? null,
             input.description ?? "",
             input.state ?? "idle",
+            input.blocked_kind ?? null,
+            input.state_reason ?? null,
             input.trust_tier ?? "standard",
             input.created_by ?? "human",
             input.spawn_depth ?? 0,
             tokenHash,
             now,
             now,
+            now,
           );
         ev = this.insertEventTx("session.registered", input.created_by ?? id, groupId, {
           session_id: id,
           harness: input.harness,
+          provider: input.provider ?? null,
           mode: input.mode,
           transport: input.transport,
           cwd: input.cwd ?? "",
@@ -542,12 +562,27 @@ export class NestStore {
     return rows.map((r) => this.mapSession(r));
   }
 
+  listPeersInSameCwd(sessionId: string, harness: string, cwd: string): SessionRecord[] {
+    const target = cwd ? resolve(cwd) : "";
+    if (!target) return [];
+    const rows = this.db
+      .query(`SELECT * FROM sessions WHERE id != ? AND harness = ? AND state != 'retired'`)
+      .all(sessionId, harness) as Record<string, unknown>[];
+    return rows
+      .map((r) => this.mapSession(r))
+      .filter((s) => s.cwd && resolve(s.cwd) === target);
+  }
+
   updateSession(
     id: string,
     patch: Partial<{
       description: string;
       state: SessionState;
+      provider: string | null;
+      blocked_kind: BlockedKind | null;
+      state_reason: string | null;
       native_id: string | null;
+      resume_command: string[] | null;
       rex_session_id: string | null;
       rex_block_id: string | null;
       cwd: string;
@@ -555,6 +590,7 @@ export class NestStore {
       group_id: string;
       transport: SessionTransport;
       mode: SessionMode;
+      touch_activity: boolean;
     }>,
     source = id,
   ): SessionRecord {
@@ -566,18 +602,48 @@ export class NestStore {
       if (patch.group_id) this.ensureGroup(patch.group_id);
       const nextState = patch.state ?? cur.state;
       const nextGroup = patch.group_id ?? cur.group_id;
+      const nextResumeCmd =
+        patch.resume_command !== undefined ? patch.resume_command : cur.resume_command;
+      const nextProvider = patch.provider !== undefined ? patch.provider : cur.provider;
+
+      // Auto-clear blocked_kind / state_reason when leaving blocked/stopped unless explicitly supplied
+      let nextBlockedKind: BlockedKind | null =
+        patch.blocked_kind !== undefined ? patch.blocked_kind : cur.blocked_kind;
+      let nextStateReason: string | null =
+        patch.state_reason !== undefined ? patch.state_reason : cur.state_reason;
+      if (patch.state && patch.state !== "blocked" && patch.blocked_kind === undefined) {
+        nextBlockedKind = null;
+      }
+      if (patch.state === "working" && patch.state_reason === undefined) {
+        nextStateReason = null;
+      }
+      if (patch.state === "idle" && cur.state === "working" && patch.state_reason === undefined) {
+        nextStateReason = null;
+      }
+
+      const activityMoved =
+        patch.touch_activity === true ||
+        (patch.state !== undefined && patch.state !== cur.state) ||
+        (patch.description !== undefined && patch.description !== cur.description);
+      const nextLastActivityAt = activityMoved ? now : cur.last_activity_at || now;
+
       this.db
         .query(
           `UPDATE sessions SET
-            description = ?, state = ?, native_id = ?, rex_session_id = ?,
+            description = ?, state = ?, provider = ?, blocked_kind = ?, state_reason = ?,
+            native_id = ?, resume_command_json = ?, rex_session_id = ?,
             rex_block_id = ?, cwd = ?, model = ?, group_id = ?,
-            transport = ?, mode = ?, updated_at = ?
+            transport = ?, mode = ?, last_activity_at = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
           patch.description !== undefined ? patch.description : cur.description,
           nextState,
+          nextProvider,
+          nextBlockedKind,
+          nextStateReason,
           patch.native_id !== undefined ? patch.native_id : cur.native_id,
+          nextResumeCmd ? JSON.stringify(nextResumeCmd) : null,
           patch.rex_session_id !== undefined ? patch.rex_session_id : cur.rex_session_id,
           patch.rex_block_id !== undefined ? patch.rex_block_id : cur.rex_block_id,
           patch.cwd !== undefined ? patch.cwd : cur.cwd,
@@ -585,17 +651,29 @@ export class NestStore {
           nextGroup,
           patch.transport !== undefined ? patch.transport : cur.transport,
           patch.mode !== undefined ? patch.mode : cur.mode,
+          nextLastActivityAt,
           now,
           id,
         );
-      if (patch.state && patch.state !== cur.state) {
+      if (
+        (patch.state && patch.state !== cur.state) ||
+        (nextState === "blocked" && nextBlockedKind !== cur.blocked_kind)
+      ) {
         ev = this.insertEventTx("session.state_changed", source, nextGroup, {
           session_id: id,
           from: cur.state,
           to: nextState,
+          ...(nextBlockedKind ? { blocked_kind: nextBlockedKind } : {}),
+          ...(nextStateReason ? { reason: nextStateReason } : {}),
         });
-        // Entering working counts as real group activity unless this is the Monitor doing a check
-        if (nextState === "working") {
+        const isHumanWait =
+          nextState === "blocked" &&
+          (nextBlockedKind === "permission" || nextBlockedKind === "question" || nextBlockedKind === "auth");
+        const isNonHumanStall = nextState === "blocked" && !isHumanWait;
+        const isUnexpectedStop = nextState === "stopped" && source === "rex_exit";
+        // Bump group activity epoch on real work OR newly observed non-human stalls/crashes
+        // (Monitor's own activity is automatically filtered inside bumpGroupActivityTx)
+        if (nextState === "working" || isNonHumanStall || isUnexpectedStop) {
           this.bumpGroupActivityTx(nextGroup, ev.seq, id);
         }
       }
@@ -603,48 +681,6 @@ export class NestStore {
     tx();
     if (ev) this.notifyListeners(ev);
     return this.getSession(id)!;
-  }
-
-  recordSessionTurn(
-    id: string,
-    deltaTurns = 1,
-  ): { groupBudgetExceeded: boolean; group: GroupRecord } | null {
-    const s = this.getSession(id);
-    if (!s) return null;
-    const now = nowIso();
-    const turns = Math.max(1, deltaTurns);
-    let exceeded = false;
-    let budgetEv: EventRecord | null = null;
-
-    const tx = this.db.transaction(() => {
-      this.db
-        .query(`UPDATE sessions SET turns_used = turns_used + ?, updated_at = ? WHERE id = ?`)
-        .run(turns, now, id);
-      this.db
-        .query(`UPDATE groups SET turns_used = turns_used + ?, updated_at = ? WHERE id = ?`)
-        .run(turns, now, s.group_id);
-      const g = this.getGroup(s.group_id)!;
-      if (g.max_turns > 0 && g.turns_used >= g.max_turns && !g.stopped) {
-        exceeded = true;
-        this.db.query(`UPDATE groups SET stopped = 1, updated_at = ? WHERE id = ?`).run(now, s.group_id);
-        this.db
-          .query(
-            `UPDATE deliveries SET status = 'cancelled', last_error = 'budget exceeded: max_turns'
-             WHERE status IN ('pending', 'held')
-               AND target_session IN (SELECT id FROM sessions WHERE group_id = ?)`,
-          )
-          .run(s.group_id);
-        budgetEv = this.insertEventTx("budget.exceeded", "system", s.group_id, {
-          group_id: s.group_id,
-          metric: "max_turns",
-          used: g.turns_used,
-          limit: g.max_turns,
-        });
-      }
-    });
-    tx();
-    if (budgetEv) this.notifyListeners(budgetEv);
-    return { groupBudgetExceeded: exceeded, group: this.getGroup(s.group_id)! };
   }
 
   checkCanSpawn(groupId: string, parentDepth: number): { allowed: boolean; reason?: string } {
@@ -666,18 +702,6 @@ export class NestStore {
         reason: `Active sessions (${countRow.c}) reached group "${groupId}" max_sessions (${g.max_sessions})`,
       };
     }
-    if (g.max_turns > 0 && g.turns_used >= g.max_turns) {
-      return {
-        allowed: false,
-        reason: `Group "${groupId}" turns_used (${g.turns_used}) reached max_turns (${g.max_turns})`,
-      };
-    }
-    if (g.max_deliveries > 0 && g.deliveries_used >= g.max_deliveries) {
-      return {
-        allowed: false,
-        reason: `Group "${groupId}" deliveries_used (${g.deliveries_used}) reached max_deliveries (${g.max_deliveries})`,
-      };
-    }
     return { allowed: true };
   }
 
@@ -686,20 +710,24 @@ export class NestStore {
       id: String(r.id),
       group_id: String(r.group_id),
       harness: String(r.harness),
+      provider: r.provider ? String(r.provider) : null,
       mode: r.mode as SessionMode,
       transport: r.transport as SessionTransport,
       native_id: r.native_id ? String(r.native_id) : null,
+      resume_command: r.resume_command_json ? (JSON.parse(String(r.resume_command_json)) as string[]) : null,
       rex_session_id: r.rex_session_id ? String(r.rex_session_id) : null,
       rex_block_id: r.rex_block_id ? String(r.rex_block_id) : null,
       cwd: String(r.cwd ?? ""),
       model: r.model ? String(r.model) : null,
       description: String(r.description ?? ""),
       state: r.state as SessionState,
+      blocked_kind: r.blocked_kind ? (String(r.blocked_kind) as BlockedKind) : null,
+      state_reason: r.state_reason ? String(r.state_reason) : null,
       trust_tier: r.trust_tier as TrustTier,
       created_by: String(r.created_by ?? "human"),
       spawn_depth: Number(r.spawn_depth ?? 0),
       last_read_seq: Number(r.last_read_seq ?? 0),
-      turns_used: Number(r.turns_used ?? 0),
+      last_activity_at: String(r.last_activity_at || r.updated_at),
       created_at: String(r.created_at),
       updated_at: String(r.updated_at),
     };
@@ -797,6 +825,9 @@ export class NestStore {
         mentions: resolvedMentions,
       });
       emitted.push(postEv);
+      if (authorSession) {
+        this.db.query(`UPDATE sessions SET last_activity_at = ?, updated_at = ? WHERE id = ?`).run(now, now, authorSession.id);
+      }
       if (authorGroup) {
         this.bumpGroupActivityTx(authorGroup, postEv.seq, input.author);
       }
@@ -1260,9 +1291,42 @@ export class NestStore {
     }));
   }
 
+  /**
+   * Sessions considered actively progressing or intentionally waiting on human input:
+   * - working: actively running
+   * - unknown: live non-OSC-7501 session whose idle state cannot be confirmed
+   * - blocked with human-approval kind (permission/question/auth): waiting for human action
+   * Non-human stalls (blocked with quota/error/other), idle, and stopped sessions do NOT block Monitor.
+   */
+  private countProgressingSessionsTx(groupId: string): number {
+    return (
+      this.db
+        .query(
+          `SELECT COUNT(*) AS c FROM sessions
+           WHERE group_id = ?
+             AND (
+               state IN ('working', 'unknown')
+               OR (state = 'blocked' AND blocked_kind IN ('permission', 'question', 'auth'))
+             )`,
+        )
+        .get(groupId) as { c: number }
+    ).c;
+  }
+
+  private countExternalWaitsTx(groupId: string): number {
+    return (
+      this.db
+        .query(
+          `SELECT COUNT(*) AS c FROM subscriptions
+           WHERE event_type IN ('process.exited', 'rex_block_exit')
+             AND session_id IN (SELECT id FROM sessions WHERE group_id = ? AND state != 'retired')`,
+        )
+        .get(groupId) as { c: number }
+    ).c;
+  }
+
   claimPendingBatch(targetSession: string, maxBatch = 10): DeliveryRecord[] {
     const claimed: DeliveryRecord[] = [];
-    let budgetEv: EventRecord | null = null;
     const tx = this.db.transaction(() => {
       const s = this.getSession(targetSession);
       if (!s || s.state === "retired") return;
@@ -1271,41 +1335,6 @@ export class NestStore {
         this.db
           .query(`UPDATE deliveries SET status = 'cancelled', last_error = 'group stopped' WHERE target_session = ? AND status = 'pending'`)
           .run(targetSession);
-        return;
-      }
-      if (g.max_deliveries > 0 && g.deliveries_used >= g.max_deliveries) {
-        this.db.query(`UPDATE groups SET stopped = 1, updated_at = ? WHERE id = ?`).run(nowIso(), g.id);
-        this.db
-          .query(
-            `UPDATE deliveries SET status = 'cancelled', last_error = 'budget exceeded: max_deliveries'
-             WHERE status IN ('pending', 'held')
-               AND target_session IN (SELECT id FROM sessions WHERE group_id = ?)`,
-          )
-          .run(g.id);
-        budgetEv = this.insertEventTx("budget.exceeded", "system", g.id, {
-          group_id: g.id,
-          metric: "max_deliveries",
-          used: g.deliveries_used,
-          limit: g.max_deliveries,
-        });
-        return;
-      }
-
-      if (g.max_turns > 0 && g.turns_used >= g.max_turns) {
-        this.db.query(`UPDATE groups SET stopped = 1, updated_at = ? WHERE id = ?`).run(nowIso(), g.id);
-        this.db
-          .query(
-            `UPDATE deliveries SET status = 'cancelled', last_error = 'budget exceeded: max_turns'
-             WHERE status IN ('pending', 'held')
-               AND target_session IN (SELECT id FROM sessions WHERE group_id = ?)`,
-          )
-          .run(g.id);
-        budgetEv = this.insertEventTx("budget.exceeded", "system", g.id, {
-          group_id: g.id,
-          metric: "max_turns",
-          used: g.turns_used,
-          limit: g.max_turns,
-        });
         return;
       }
 
@@ -1343,7 +1372,7 @@ export class NestStore {
         toClaim = normal;
       } else if (monitors.length > 0) {
         // Claim only the newest group.all_idle delivery (cancel any older duplicates),
-        // and verify the monitored group is still all-idle before waking Monitor.
+        // and verify the monitored group still has no active progress before waking Monitor.
         const latest = monitors[monitors.length - 1];
         for (const dup of monitors.slice(0, -1)) {
           this.db
@@ -1353,16 +1382,11 @@ export class NestStore {
             .run(dup.id);
         }
         const monGroupId = latest.event?.group_id;
-        let stillAllIdle = true;
+        let stillStalled = true;
         if (monGroupId) {
           const mg = this.getGroup(monGroupId);
-          const activeCount = (
-            this.db
-              .query(
-                `SELECT COUNT(*) AS c FROM sessions WHERE group_id = ? AND state IN ('working', 'blocked')`,
-              )
-              .get(monGroupId) as { c: number }
-          ).c;
+          const progressing = this.countProgressingSessionsTx(monGroupId);
+          const extWaits = this.countExternalWaitsTx(monGroupId);
           const otherPending = (
             this.db
               .query(
@@ -1374,14 +1398,14 @@ export class NestStore {
               )
               .get(monGroupId) as { c: number }
           ).c;
-          if (!mg || mg.stopped || !mg.monitor_enabled || activeCount > 0 || otherPending > 0) {
-            stillAllIdle = false;
+          if (!mg || mg.stopped || !mg.monitor_enabled || progressing > 0 || extWaits > 0 || otherPending > 0) {
+            stillStalled = false;
           }
         }
-        if (!stillAllIdle) {
+        if (!stillStalled) {
           this.db
             .query(
-              `UPDATE deliveries SET status = 'cancelled', last_error = 'group no longer all-idle' WHERE id = ?`,
+              `UPDATE deliveries SET status = 'cancelled', last_error = 'group is progressing again' WHERE id = ?`,
             )
             .run(latest.id);
           if (monGroupId) {
@@ -1404,42 +1428,19 @@ export class NestStore {
       }
     });
     tx();
-    if (budgetEv) this.notifyListeners(budgetEv);
     return claimed;
   }
 
-  completeDeliveries(ids: number[], groupId: string): void {
+  completeDeliveries(ids: number[], _groupId?: string): void {
     if (ids.length === 0) return;
     const now = nowIso();
-    let budgetEv: EventRecord | null = null;
     const tx = this.db.transaction(() => {
       const q = this.db.query(
         `UPDATE deliveries SET status = 'delivered', delivered_at = ?, last_error = NULL WHERE id = ?`,
       );
       for (const id of ids) q.run(now, id);
-      this.db
-        .query(`UPDATE groups SET deliveries_used = deliveries_used + 1, updated_at = ? WHERE id = ?`)
-        .run(now, groupId);
-      const g = this.getGroup(groupId)!;
-      if (g.max_deliveries > 0 && g.deliveries_used >= g.max_deliveries && !g.stopped) {
-        this.db.query(`UPDATE groups SET stopped = 1, updated_at = ? WHERE id = ?`).run(now, groupId);
-        this.db
-          .query(
-            `UPDATE deliveries SET status = 'cancelled', last_error = 'budget exceeded: max_deliveries'
-             WHERE status IN ('pending', 'held')
-               AND target_session IN (SELECT id FROM sessions WHERE group_id = ?)`,
-          )
-          .run(groupId);
-        budgetEv = this.insertEventTx("budget.exceeded", "system", groupId, {
-          group_id: groupId,
-          metric: "max_deliveries",
-          used: g.deliveries_used,
-          limit: g.max_deliveries,
-        });
-      }
     });
     tx();
-    if (budgetEv) this.notifyListeners(budgetEv);
   }
 
   requeueOrFailDeliveries(ids: number[], error: string, permanent = false): void {
@@ -1528,22 +1529,11 @@ export class NestStore {
         const monId = g.monitor_session_id!;
         const mon = this.getSession(monId);
         if (!mon || mon.state === "retired" || mon.transport === "none") continue;
-        if (mon.state === "working" || mon.state === "blocked") continue;
+        if (mon.state === "working" || mon.state === "blocked" || mon.state === "unknown") continue;
 
-        // Budget check before monitor wake
-        if (g.max_deliveries > 0 && g.deliveries_used >= g.max_deliveries) continue;
-        if (g.max_turns > 0 && g.turns_used >= g.max_turns) continue;
-
-        // Ensure ALL non-retired sessions in group are idle or stopped (none working or blocked)
-        const activeCount = (
-          this.db
-            .query(
-              `SELECT COUNT(*) AS c FROM sessions
-               WHERE group_id = ? AND state IN ('working', 'blocked')`,
-            )
-            .get(g.id) as { c: number }
-        ).c;
-        if (activeCount > 0) continue;
+        // Ensure no session in this group is actively working, live non-OSC unknown,
+        // or waiting on human approval/auth/question. Non-human stalls (quota/error/other) DO allow Monitor to fire!
+        if (this.countProgressingSessionsTx(g.id) > 0) continue;
 
         // Ensure there are zero pending/delivering deliveries in this group
         const pendingDel = (
@@ -1558,16 +1548,17 @@ export class NestStore {
         if (pendingDel > 0) continue;
 
         // Ensure no session in this group is waiting on an external process exit subscription
-        const extWaits = (
+        if (this.countExternalWaitsTx(g.id) > 0) continue;
+
+        const stalledCount = (
           this.db
             .query(
-              `SELECT COUNT(*) AS c FROM subscriptions
-               WHERE event_type IN ('process.exited', 'rex_block_exit')
-                 AND session_id IN (SELECT id FROM sessions WHERE group_id = ? AND state != 'retired')`,
+              `SELECT COUNT(*) AS c FROM sessions
+               WHERE group_id = ? AND state = 'blocked'
+                 AND (blocked_kind IS NULL OR blocked_kind NOT IN ('permission', 'question', 'auth'))`,
             )
             .get(g.id) as { c: number }
         ).c;
-        if (extWaits > 0) continue;
 
         // Trigger ONCE for this activity epoch!
         this.db
@@ -1584,6 +1575,7 @@ export class NestStore {
           group_id: g.id,
           epoch_seq: g.last_activity_seq,
           monitor_session_id: monId,
+          stalled_blocked_sessions: stalledCount,
         });
         this.insertDeliveryTx(ev.seq, monId, "pending");
         triggered.push({ groupId: g.id, monitorSessionId: monId, event: ev });

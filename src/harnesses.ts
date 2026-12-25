@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { basename } from "node:path";
 import type { HarnessConfig, SessionRecord } from "./types.ts";
 
 /**
@@ -9,6 +10,7 @@ import type { HarnessConfig, SessionRecord } from "./types.ts";
 export const BUILTIN_HARNESSES: Record<string, HarnessConfig> = {
   codex: {
     name: "codex",
+    provider: "openai",
     start_cmd: ["codex", "-a", "never"],
     resume_cmd: ["codex", "resume", "{{native_id}}", "-a", "never"],
     resume_last_cmd: ["codex", "resume", "--last", "-a", "never"],
@@ -27,9 +29,17 @@ export const BUILTIN_HARNESSES: Record<string, HarnessConfig> = {
       "Sign in required",
       "Approve command\\?",
     ],
+    quota_patterns: [
+      "hit your usage limit",
+      "usage limit reached",
+      "rate limit reached",
+      "spend limit reached",
+      "insufficient_quota",
+    ],
   },
   agy: {
     name: "agy",
+    provider: "google",
     start_cmd: ["agy", "--no-server", "--mode", "auto"],
     resume_cmd: ["agy", "--no-server", "--mode", "auto", "-r", "{{native_id}}"],
     resume_last_cmd: ["agy", "--no-server", "--mode", "auto", "--continue"],
@@ -47,9 +57,18 @@ export const BUILTIN_HARNESSES: Record<string, HarnessConfig> = {
       "Do you trust the contents of this project\\?",
       "Sign in required",
     ],
+    quota_patterns: [
+      "quota exceeded",
+      "out of quota",
+      "usage limit",
+      "rate limit",
+      "limit reached",
+      "RESOURCE_EXHAUSTED",
+    ],
   },
   claude: {
     name: "claude",
+    provider: "anthropic",
     start_cmd: ["claude"],
     resume_cmd: ["claude", "--resume", "{{native_id}}"],
     resume_last_cmd: ["claude", "--continue"],
@@ -65,6 +84,11 @@ export const BUILTIN_HARNESSES: Record<string, HarnessConfig> = {
       "Trust this folder",
       "Do you trust the files in this folder",
       "Allow .*\\?",
+    ],
+    quota_patterns: [
+      "usage limit",
+      "rate limit",
+      "limit reached",
     ],
   },
 };
@@ -157,12 +181,24 @@ export class HarnessRegistry {
     cfg: HarnessConfig,
     session: SessionRecord,
     mode: "start" | "resume",
+    opts?: { peerCountInSameCwd?: number },
   ): string[] {
     let template: string[];
+    let usedOsc7577Command = false;
+
     if (mode === "resume") {
-      if (session.native_id && cfg.resume_cmd && cfg.resume_cmd.length > 0) {
+      if (session.resume_command && session.resume_command.length > 0 && this.isSafeResumeCommand(cfg, session.resume_command)) {
+        template = [...session.resume_command];
+        usedOsc7577Command = true;
+      } else if (session.native_id && cfg.resume_cmd && cfg.resume_cmd.length > 0) {
         template = [...cfg.resume_cmd];
       } else if (cfg.resume_last_cmd && cfg.resume_last_cmd.length > 0) {
+        const peers = opts?.peerCountInSameCwd ?? 0;
+        if (peers > 0 && !cfg.allow_shared_cwd_resume_last) {
+          throw new Error(
+            `Refusing unsafe resume_last_cmd for "${session.id}": ${peers} other ${session.harness} session(s) share cwd "${session.cwd}" and no OSC 7577 resume_command or native_id is recorded`,
+          );
+        }
         template = [...cfg.resume_last_cmd];
       } else {
         template = [...cfg.start_cmd];
@@ -171,7 +207,7 @@ export class HarnessRegistry {
       template = [...cfg.start_cmd];
     }
 
-    if (session.model && cfg.model_args && cfg.model_args.length > 0) {
+    if (!usedOsc7577Command && session.model && cfg.model_args && cfg.model_args.length > 0) {
       template.push(...cfg.model_args);
     }
 
@@ -181,8 +217,17 @@ export class HarnessRegistry {
         (a) => a !== "--dangerously-skip-permissions" && a !== "--dangerously-bypass-approvals-and-sandbox",
       );
       if (cfg.untrusted_args && cfg.untrusted_args.length > 0) {
-        template.push(...cfg.untrusted_args);
+        for (let i = 0; i < cfg.untrusted_args.length; i++) {
+          const arg = cfg.untrusted_args[i];
+          if (!template.includes(arg)) {
+            template.push(arg);
+          }
+        }
       }
+    }
+
+    if (usedOsc7577Command) {
+      return template;
     }
 
     const vars: Record<string, string> = {
@@ -196,5 +241,17 @@ export class HarnessRegistry {
     return template.map((arg) =>
       arg.replace(/\{\{(\w+)\}\}/g, (_, key: string) => vars[key] ?? ""),
     );
+  }
+
+  /** Ensure an OSC 7577 resume_command invokes the expected harness executable before running it. */
+  isSafeResumeCommand(cfg: HarnessConfig, argv: string[]): boolean {
+    if (!Array.isArray(argv) || argv.length === 0 || !argv[0]) return false;
+    const bin = basename(argv[0]).toLowerCase();
+    const allowed = new Set(
+      [cfg.name, basename(cfg.start_cmd[0] || ""), ...(cfg.app_names ?? [])]
+        .filter(Boolean)
+        .map((n) => n.toLowerCase()),
+    );
+    return allowed.has(bin);
   }
 }

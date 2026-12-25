@@ -280,7 +280,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
     expect(env.dispatcher.hasRetryTimer()).toBe(false);
   });
 
-  test("Regression P1: resume enforces trust_tier boundary, peer attribution, and budget caps", async () => {
+  test("Regression P1: resume enforces trust_tier boundary, peer attribution, and group stop gate", async () => {
     const env = await setupEnv();
 
     const wRes = await req(env, "POST", "/api/sessions/spawn", {
@@ -310,7 +310,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
     expect(badResume.status).toBe(403);
     expect(env.delivered.length).toBe(0);
 
-    // 2. standard peer CAN resume another standard session, routed through factual [nest event] with attribution & budget count
+    // 2. standard peer CAN resume another standard session, routed through factual [nest event] with attribution
     const peerResume = await req(env, "POST", "/api/sessions/worker/resume", {
       token: peerToken,
       body: { prompt: "check run 5" },
@@ -319,23 +319,22 @@ describe("Nest HTTP Server & Dispatcher", () => {
     expect(env.delivered.length).toBe(1);
     expect(env.delivered[0].message).toContain("[nest event] session.resume from=peer");
     expect(env.delivered[0].message).toContain("check run 5");
-    expect(env.store.getGroup("sec")!.deliveries_used).toBe(1);
 
-    // 3. Budget cap (max_deliveries=1) blocks subsequent resume with 429
-    await req(env, "PATCH", "/api/groups/sec", {
+    // 3. Stopped group blocks subsequent resume with 409
+    await req(env, "POST", "/api/groups/sec/stop", {
       token: env.adminToken,
-      body: { max_deliveries: 1 },
+      body: { reason: "pause" },
     });
-    const cappedResume = await req(env, "POST", "/api/sessions/peer/resume", {
+    const stoppedResume = await req(env, "POST", "/api/sessions/peer/resume", {
       token: workerToken,
-      body: { prompt: "over cap" },
+      body: { prompt: "while stopped" },
     });
-    expect(cappedResume.status).toBe(429);
+    expect(stoppedResume.status).toBe(409);
 
-    // 4. Admin can resume directly once budget is raised
-    await req(env, "PATCH", "/api/groups/sec", {
+    // 4. Admin can resume directly once group is resumed
+    await req(env, "POST", "/api/groups/sec/resume", {
       token: env.adminToken,
-      body: { max_deliveries: 10 },
+      body: {},
     });
     const adminResume = await req(env, "POST", "/api/sessions/worker/resume", {
       token: env.adminToken,
@@ -384,5 +383,21 @@ describe("Nest HTTP Server & Dispatcher", () => {
       .listDeliveries({ target_session: "mon" })
       .find((d) => d.event?.type === "mention");
     expect(mentionDeliveryRow?.status).toBe("delivered");
+
+    // Raw OSC 7577 resume_command (which may hold secret flags) is redacted from HTTP /api/sessions responses
+    env.store.updateSession("worker", { resume_command: ["codex", "resume", "secret-token-flag"] }, "rex");
+    const lsResp = await req(env, "GET", "/api/sessions", { token: workerToken });
+    const wJson = (lsResp.json.sessions as Record<string, unknown>[]).find((s) => s.id === "worker")!;
+    expect(wJson.has_resume_command).toBe(true);
+    expect(wJson.resume_command).toBeUndefined();
+    expect(wJson.provider).toBe("openai");
+    expect(typeof wJson.last_activity_at).toBe("string");
+
+    // Pull-only GET /api/usage is accessible to regular session tokens (unsupported provider returns unavailable)
+    const usageResp = await req(env, "GET", "/api/usage?provider=anthropic", { token: workerToken });
+    expect(usageResp.status).toBe(200);
+    const providers = usageResp.json.providers as Record<string, unknown>[];
+    expect(providers[0].provider).toBe("anthropic");
+    expect(providers[0].status).toBe("unavailable");
   });
 });

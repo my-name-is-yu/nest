@@ -23,6 +23,8 @@ interface MockBlock {
   oscState: string | null;
   oscApp: string | null;
   oscMsg: string | null;
+  oscUpdatedAt: string;
+  resumeRecords: Record<string, unknown>[];
   fgName: string | null;
   cwd: string;
   capture: string;
@@ -47,7 +49,16 @@ function createMockRex() {
   const sessions = new Map<string, { id: string; label: string; blockIds: string[] }>();
   const blocks = new Map<string, MockBlock>();
   const closedBlocks: string[] = [];
-  let nextBlockDefaults: Partial<MockBlock> = { oscState: "idle", capture: "› Ask Codex to do anything\n" };
+  let nextBlockDefaults: Partial<MockBlock> = {
+    oscState: "idle",
+    oscUpdatedAt: "2026-12-25T13:00:00.000000+09:00",
+    resumeRecords: [],
+    capture: "› Ask Codex to do anything\n",
+  };
+  let processErrorOverride: RexExecResult | null = null;
+  let closeErrorOverride: RexExecResult | null = null;
+  let onSendKeyHook: ((blk: MockBlock, key: string) => void) | null = null;
+  let spawnCount = 0;
 
   const runner: RexRunner = {
     execSync(args, opts): RexExecResult {
@@ -65,6 +76,7 @@ function createMockRex() {
         };
       }
       if (cmd === "new") {
+        spawnCount++;
         const label = args[1];
         const cwdIdx = args.indexOf("--cwd");
         const cwd = cwdIdx >= 0 ? args[cwdIdx + 1] : "/tmp";
@@ -80,6 +92,8 @@ function createMockRex() {
           oscState: nextBlockDefaults.oscState ?? "idle",
           oscApp: nextBlockDefaults.oscApp ?? "codex",
           oscMsg: nextBlockDefaults.oscMsg ?? null,
+          oscUpdatedAt: nextBlockDefaults.oscUpdatedAt ?? "2026-12-25T13:00:00.000000+09:00",
+          resumeRecords: nextBlockDefaults.resumeRecords ? [...nextBlockDefaults.resumeRecords] : [],
           fgName: nextBlockDefaults.fgName ?? "codex",
           cwd,
           capture: nextBlockDefaults.capture ?? "› Ask Codex to do anything\n",
@@ -90,6 +104,7 @@ function createMockRex() {
         return { status: 0, stdout: JSON.stringify({ session_id: sid }), stderr: "" };
       }
       if (cmd === "window" && args[1] === "new") {
+        spawnCount++;
         const sIdx = args.indexOf("-s");
         const sid = args[sIdx + 1];
         const cwdIdx = args.indexOf("--cwd");
@@ -105,6 +120,8 @@ function createMockRex() {
           oscState: nextBlockDefaults.oscState ?? "idle",
           oscApp: nextBlockDefaults.oscApp ?? "codex",
           oscMsg: nextBlockDefaults.oscMsg ?? null,
+          oscUpdatedAt: nextBlockDefaults.oscUpdatedAt ?? "2026-12-25T13:00:00.000000+09:00",
+          resumeRecords: nextBlockDefaults.resumeRecords ? [...nextBlockDefaults.resumeRecords] : [],
           fgName: nextBlockDefaults.fgName ?? "codex",
           cwd,
           capture: nextBlockDefaults.capture ?? "› Ask Codex to do anything\n",
@@ -124,7 +141,11 @@ function createMockRex() {
         return { status: 0, stdout: "", stderr: "" };
       }
       if (cmd === "block" && args[1] === "close") {
+        if (closeErrorOverride) return closeErrorOverride;
         const bid = args[2];
+        if (!blocks.has(bid)) {
+          return { status: 3, stdout: "", stderr: `Error: block target "${bid}" not found` };
+        }
         closedBlocks.push(bid);
         blocks.delete(bid);
         return { status: 0, stdout: "", stderr: "" };
@@ -132,13 +153,19 @@ function createMockRex() {
       if (cmd === "block" && args[1] === "call") {
         const bid = args[args.indexOf("-b") + 1];
         const method = args[args.indexOf("-b") + 2];
+        if (method === "process" && processErrorOverride) return processErrorOverride;
         const blk = blocks.get(bid);
-        if (!blk) return { status: 1, stdout: "", stderr: "not found" };
+        if (!blk) {
+          return { status: 3, stdout: "", stderr: `Error: block target "${bid}" not found` };
+        }
         if (method === "program_status") {
           const recs = blk.oscState
-            ? [{ state: blk.oscState, app: blk.oscApp, msg: blk.oscMsg }]
+            ? [{ state: blk.oscState, app: blk.oscApp, msg: blk.oscMsg, updated_at: blk.oscUpdatedAt }]
             : [];
           return { status: 0, stdout: JSON.stringify({ records: recs }), stderr: "" };
+        }
+        if (method === "program_resume_records") {
+          return { status: 0, stdout: JSON.stringify({ records: blk.resumeRecords }), stderr: "" };
         }
         if (method === "process") {
           return {
@@ -169,6 +196,7 @@ function createMockRex() {
         const blk = blocks.get(bid);
         if (!blk) return { status: 1, stdout: "", stderr: "no block" };
         blk.sentKeys.push(key);
+        onSendKeyHook?.(blk, key);
         return { status: 0, stdout: "", stderr: "" };
       }
       return { status: 0, stdout: "", stderr: "" };
@@ -183,6 +211,16 @@ function createMockRex() {
     sessions,
     blocks,
     closedBlocks,
+    getSpawnCount: () => spawnCount,
+    setProcessError(err: RexExecResult | null) {
+      processErrorOverride = err;
+    },
+    setCloseError(err: RexExecResult | null) {
+      closeErrorOverride = err;
+    },
+    setOnSendKey(fn: ((blk: MockBlock, key: string) => void) | null) {
+      onSendKeyHook = fn;
+    },
     setNextBlock(d: Partial<MockBlock>) {
       nextBlockDefaults = { ...nextBlockDefaults, ...d };
     },
@@ -219,20 +257,24 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
       id: "s1",
       group_id: "g1",
       harness: "my-future-agent",
+      provider: null,
       mode: "managed" as const,
       transport: "rex" as const,
       native_id: "conv-99",
+      resume_command: null,
       rex_session_id: null,
       rex_block_id: null,
       cwd: "/tmp",
       model: "v5",
       description: "",
       state: "idle" as const,
+      blocked_kind: null,
+      state_reason: null,
       trust_tier: "untrusted" as const,
       created_by: "human",
       spawn_depth: 0,
       last_read_seq: 0,
-      turns_used: 0,
+      last_activity_at: "",
       created_at: "",
       updated_at: "",
     };
@@ -248,7 +290,7 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     ]);
   });
 
-  test("OSC 7501 working deferral, blocked startup modal auto-queue, and turn budget enforcement", async () => {
+  test("OSC 7501 working deferral, blocked startup modal auto-queue, OSC 7577 resume, and quota halt stall detection", async () => {
     const dir = mkdtempSync(join(tmpdir(), "nest-rex-unit-"));
     tempDirs.push(dir);
     const paths = getNestPaths(dir);
@@ -259,8 +301,9 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
       rexRunner: mock.runner,
       extraHarnesses: { agy: { startup_timeout_ms: 350 } },
     });
-    // Zero submit delay for fast unit tests
-    (dispatcher.rex as unknown as { submitDelayMs: number }).submitDelayMs = 0;
+    // Zero submit/verify delay for fast deterministic test
+    (dispatcher.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).submitDelayMs = 0;
+    (dispatcher.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).verifySubmitDelayMs = 0;
     await dispatcher.start();
 
     // 1. Spawn agy hitting "Trust this folder?" (blocked) -> MUST NOT type into modal; queues session.init!
@@ -310,7 +353,7 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     expect(blk1.sentTexts.length).toBe(1); // still deferred!
     expect(dispatcher.hasRetryTimer()).toBe(true);
 
-    // OSC 7501 emits "done" -> increments turns_used, drains deferred Follow-up task 2 immediately!
+    // OSC 7501 emits "done" -> drains deferred Follow-up task 2 immediately!
     blk1.oscState = "done";
     dispatcher.rex.handleRexEventLine(
       JSON.stringify({
@@ -329,11 +372,24 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
       }),
     );
     await dispatcher.drainOnce();
-    expect(store.getSession("agy-trust")!.turns_used).toBe(1);
     expect(blk1.sentTexts.length).toBe(2);
     expect(blk1.sentTexts[1]).toContain("Follow-up task 2");
 
-    // 3. OSC 7577 capture stores native_id automatically
+    // 3. Official Rex OSC 7577 program_resume_changed (no command in event) -> calls program_resume_records!
+    blk1.resumeRecords = [
+      {
+        source: "detected",
+        program: "agy",
+        command: ["agy", "--no-server", "--mode", "auto"],
+      },
+      {
+        chosen: true,
+        trusted: true,
+        program: "agy",
+        rule: "agy",
+        command: ["agy", "--no-server", "--mode", "auto", "-r", "conv-osc7577-abc"],
+      },
+    ];
     dispatcher.rex.handleRexEventLine(
       JSON.stringify({
         type: "session_event",
@@ -344,17 +400,55 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
             payload: {
               block_id: blk1.blockId,
               name: "program_resume_changed",
-              payload: { record: { id: "conv-osc7577-abc" } },
+              payload: {
+                reason: "report",
+                records: [
+                  { owner: { pid: 100, name: "agy" }, program: "agy", chosen: true, trusted: true, rule: "agy" },
+                ],
+              },
             },
           },
         },
       }),
     );
-    expect(store.getSession("agy-trust")!.native_id).toBe("conv-osc7577-abc");
+    expect(store.getSession("agy-trust")!.resume_command).toEqual([
+      "agy", "--no-server", "--mode", "auto", "-r", "conv-osc7577-abc",
+    ]);
 
-    // 4. max_turns=2 budget auto-stops group and closes managed block!
-    store.updateGroup("g1", { max_turns: 2 });
+    // owner_exited must NOT wipe out the captured resume command!
+    blk1.resumeRecords = [];
+    dispatcher.rex.handleRexEventLine(
+      JSON.stringify({
+        type: "session_event",
+        payload: {
+          session_id: blk1.sessionId,
+          event: {
+            type: "block_event",
+            payload: {
+              block_id: blk1.blockId,
+              name: "program_resume_changed",
+              payload: { reason: "owner_exited", records: [] },
+            },
+          },
+        },
+      }),
+    );
+    expect(store.getSession("agy-trust")!.resume_command).toEqual([
+      "agy", "--no-server", "--mode", "auto", "-r", "conv-osc7577-abc",
+    ]);
+
+    // 4. Quota exhaustion line on screen during working -> done marks blocked(quota) and wakes Monitor!
+    mock.setNextBlock({ oscState: "idle", oscApp: "codex", capture: "› Ask Codex\n" });
+    const spMon = await dispatcher.spawnSession(
+      { id: "mon-g1", harness: "codex", prompt: "standby", group_id: "g1" },
+      { kind: "admin", trustTier: "human" },
+    );
+    const monBlk = mock.blocks.get(spMon.session.rex_block_id!)!;
+    store.updateSession("mon-g1", { state: "idle" }, "test");
+    store.updateGroup("g1", { monitor_session_id: "mon-g1", monitor_enabled: true });
+
     blk1.oscState = "done";
+    blk1.capture = "Error: Quota exceeded for Gemini Models (5h limit reached).\n>\n";
     dispatcher.rex.handleRexEventLine(
       JSON.stringify({
         type: "session_event",
@@ -371,9 +465,13 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
         },
       }),
     );
-    await Bun.sleep(250);
-    expect(store.getGroup("g1")!.stopped).toBe(true);
-    expect(mock.closedBlocks).toContain(blk1.blockId);
+    await dispatcher.drainOnce();
+    const afterQuota = store.getSession("agy-trust")!;
+    expect(afterQuota.state).toBe("blocked");
+    expect(afterQuota.blocked_kind).toBe("quota");
+    expect(afterQuota.state_reason).toContain("Quota exceeded");
+    // Monitor was woken once despite agy-trust being in blocked(quota)!
+    expect(monBlk.sentTexts.some((t) => t.includes("[nest monitor] group=g1"))).toBe(true);
 
     dispatcher.stop();
     store.close();
@@ -399,7 +497,8 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
         },
       },
     });
-    (dispatcher.rex as unknown as { submitDelayMs: number }).submitDelayMs = 0;
+    (dispatcher.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).submitDelayMs = 0;
+    (dispatcher.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).verifySubmitDelayMs = 0;
     await dispatcher.start();
 
     // 1. Human-attached Codex pane with half-typed human input -> MUST defer to avoid clobbering input!
@@ -411,6 +510,8 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
       oscState: "idle",
       oscApp: "codex",
       oscMsg: null,
+      oscUpdatedAt: "2026-12-25T13:00:00.000000+09:00",
+      resumeRecords: [],
       fgName: "codex",
       cwd: "/Users/yuyoshimuta",
       capture: "› half typed human sentence...",
@@ -461,6 +562,204 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     await dispatcher.stopGroup("g2", "cleanup");
     expect(store.getSession("plain-1")!.state).toBe("stopped");
     expect(mock.closedBlocks).toContain(newBlk.blockId);
+
+    dispatcher.stop();
+    store.close();
+  });
+
+  test("Regression P1 #1: Shared cwd refuses unsafe --last fallback unless OSC 7577 resume_command or native_id is present", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nest-rex-p1-resume-"));
+    tempDirs.push(dir);
+    const paths = getNestPaths(dir);
+    const store = new NestStore(paths.dbPath);
+    const mock = createMockRex();
+
+    const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:7431", "/usr/local/bin/nest", {
+      rexRunner: mock.runner,
+    });
+    (dispatcher.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).submitDelayMs = 0;
+    (dispatcher.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).verifySubmitDelayMs = 0;
+    await dispatcher.start();
+
+    // Two Codex sessions sharing the exact same repo cwd!
+    const spA = await dispatcher.spawnSession(
+      { id: "repo-a", harness: "codex", prompt: "Work A", group_id: "g-repo", cwd: dir },
+      { kind: "admin", trustTier: "human" },
+    );
+    await dispatcher.spawnSession(
+      { id: "repo-b", harness: "codex", prompt: "Work B", group_id: "g-repo", cwd: dir },
+      { kind: "admin", trustTier: "human" },
+    );
+
+    // repo-a closes WITHOUT OSC 7577 resume_command or native_id -> MUST refuse --last fallback!
+    const blkA = spA.session.rex_block_id!;
+    mock.blocks.delete(blkA);
+    store.updateSession("repo-a", { state: "stopped" }, "test");
+    const spawnBefore = mock.getSpawnCount();
+
+    store.createPost({ author: "human", author_trust_tier: "human", body: "@repo-a resume please" });
+    await dispatcher.drainOnce();
+    expect(mock.getSpawnCount()).toBe(spawnBefore); // NO unsafe --last spawn!
+    const failedDels = store.listDeliveries({ status: "failed", target_session: "repo-a" });
+    expect(failedDels.length).toBe(1);
+    expect(failedDels[0].last_error).toContain("Refusing unsafe resume_last_cmd");
+
+    // Once OSC 7577 resume_command IS recorded, reopening in the SAME shared cwd succeeds with exact argv!
+    store.updateSession(
+      "repo-a",
+      { resume_command: ["codex", "resume", "019b-exact-conv-a", "-a", "never"] },
+      "rex",
+    );
+    store.createPost({ author: "human", author_trust_tier: "human", body: "@repo-a resume exact now" });
+    await dispatcher.drainOnce();
+    expect(mock.getSpawnCount()).toBe(spawnBefore + 1);
+    const reopenedBlk = mock.blocks.get(store.getSession("repo-a")!.rex_block_id!)!;
+    expect(reopenedBlk.cmd).toContain("019b-exact-conv-a");
+    expect(reopenedBlk.cmd).not.toContain("--last");
+
+    dispatcher.stop();
+    store.close();
+  });
+
+  test("Regression P1 #2: Fast turn (<verifySubmitDelayMs) with REAL delays does NOT resend Enter or revert to working", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nest-rex-p1-fast-"));
+    tempDirs.push(dir);
+    const paths = getNestPaths(dir);
+    const store = new NestStore(paths.dbPath);
+    const mock = createMockRex();
+
+    const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:7431", "/usr/local/bin/nest", {
+      rexRunner: mock.runner,
+    });
+    // Enable REAL non-zero delays so the submit verification path actually executes!
+    (dispatcher.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).submitDelayMs = 15;
+    (dispatcher.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).verifySubmitDelayMs = 120;
+    await dispatcher.start();
+
+    let fastMode = true;
+    let tsTick = 1;
+    mock.setOnSendKey((blk, key) => {
+      if (key !== "enter" || !fastMode) return;
+      // Simulate agent starting working at +10ms and finishing done at +30ms (BEFORE 120ms check!)
+      setTimeout(() => {
+        blk.oscState = "working";
+        blk.oscUpdatedAt = `2026-12-25T13:00:0${++tsTick}.000000+09:00`;
+        dispatcher.rex.handleRexEventLine(
+          JSON.stringify({
+            type: "session_event",
+            payload: {
+              session_id: blk.sessionId,
+              event: {
+                type: "block_event",
+                payload: {
+                  block_id: blk.blockId,
+                  name: "program_status_changed",
+                  payload: { record: { state: "working", app: "codex", updated_at: blk.oscUpdatedAt } },
+                },
+              },
+            },
+          }),
+        );
+      }, 10);
+      setTimeout(() => {
+        blk.oscState = "done";
+        blk.oscUpdatedAt = `2026-12-25T13:00:0${++tsTick}.000000+09:00`;
+        dispatcher.rex.handleRexEventLine(
+          JSON.stringify({
+            type: "session_event",
+            payload: {
+              session_id: blk.sessionId,
+              event: {
+                type: "block_event",
+                payload: {
+                  block_id: blk.blockId,
+                  name: "program_status_changed",
+                  payload: { record: { state: "done", app: "codex", updated_at: blk.oscUpdatedAt } },
+                },
+              },
+            },
+          }),
+        );
+      }, 30);
+    });
+
+    // Fast Turn 1 on spawn -> must finish as idle with exactly 1 Enter key!
+    const sp = await dispatcher.spawnSession(
+      { id: "fast-codex", harness: "codex", prompt: "quick task 1", group_id: "g-fast" },
+      { kind: "admin", trustTier: "human" },
+    );
+    const blk = mock.blocks.get(sp.session.rex_block_id!)!;
+    expect(blk.sentKeys).toEqual(["enter"]);
+    expect(store.getSession("fast-codex")!.state).toBe("idle");
+
+    // Fast Turn 2 via mention delivery -> must ALSO stay idle with 1 additional Enter (total 2)!
+    store.createPost({ author: "human", author_trust_tier: "human", body: "@fast-codex quick task 2" });
+    await dispatcher.drainOnce();
+    expect(blk.sentKeys).toEqual(["enter", "enter"]);
+    expect(store.getSession("fast-codex")!.state).toBe("idle");
+
+    // Flip side: when paste-burst truly swallows Enter (zero OSC status change), retry Enter DOES fire!
+    fastMode = false;
+    store.createPost({ author: "human", author_trust_tier: "human", body: "@fast-codex swallowed enter" });
+    await dispatcher.drainOnce();
+    expect(blk.sentKeys.length).toBe(4); // initial Enter + 1 retry Enter!
+
+    dispatcher.stop();
+    store.close();
+  });
+
+  test("Regression P1 #3 & #4: Process query timeout never duplicates session; failed block close never marks stopped", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nest-rex-p1-errors-"));
+    tempDirs.push(dir);
+    const paths = getNestPaths(dir);
+    const store = new NestStore(paths.dbPath);
+    const mock = createMockRex();
+
+    const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:7431", "/usr/local/bin/nest", {
+      rexRunner: mock.runner,
+    });
+    (dispatcher.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).submitDelayMs = 0;
+    (dispatcher.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).verifySubmitDelayMs = 0;
+    await dispatcher.start();
+
+    const sp = await dispatcher.spawnSession(
+      { id: "safe-1", harness: "codex", prompt: "init", group_id: "g-err" },
+      { kind: "admin", trustTier: "human" },
+    );
+    const origBlockId = sp.session.rex_block_id!;
+    store.updateSession("safe-1", { state: "idle" }, "test");
+
+    // #3: Process RPC timeout -> MUST defer without spawning duplicate!
+    const spawnsBefore = mock.getSpawnCount();
+    mock.setProcessError({ status: 1, stdout: "", stderr: "", timedOut: true, error: "ETIMEDOUT" });
+    store.createPost({ author: "human", author_trust_tier: "human", body: "@safe-1 ping during timeout" });
+    await dispatcher.drainOnce();
+    expect(mock.getSpawnCount()).toBe(spawnsBefore);
+    expect(store.getSession("safe-1")!.rex_block_id).toBe(origBlockId);
+    const pend = store.listDeliveries({ status: "pending", target_session: "safe-1" });
+    expect(pend.length).toBe(1);
+    expect(pend[0].last_error).toContain("deferring without reopen");
+
+    // Clear timeout -> delivers cleanly to original block!
+    mock.setProcessError(null);
+    await dispatcher.drainOnce();
+    expect(mock.blocks.get(origBlockId)!.sentTexts.length).toBe(2);
+    expect(store.getSession("safe-1")!.state).toBe("working");
+
+    // #4: Failed block close -> MUST NOT mark session as stopped in DB!
+    mock.setCloseError({ status: 1, stdout: "", stderr: "server error: close refused" });
+    const stopFail = await dispatcher.stopGroup("g-err", "budget");
+    expect(stopFail.failed_sessions.length).toBe(1);
+    expect(stopFail.failed_sessions[0].session_id).toBe("safe-1");
+    expect(store.getSession("safe-1")!.state).toBe("working"); // NOT falsely marked stopped!
+    expect(store.listEvents(0, 100).some((e) => e.group_id === "g-err" && e.type === "session.stop_failed")).toBe(true);
+
+    // Clear close error -> retry stop succeeds and marks stopped!
+    mock.setCloseError(null);
+    const stopOk = await dispatcher.stopGroup("g-err", "budget-retry");
+    expect(stopOk.failed_sessions.length).toBe(0);
+    expect(stopOk.stopped_sessions).toContain("safe-1");
+    expect(store.getSession("safe-1")!.state).toBe("stopped");
 
     dispatcher.stop();
     store.close();

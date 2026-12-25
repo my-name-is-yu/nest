@@ -208,43 +208,38 @@ describe("NestStore — 5 Primitives & Monitor", () => {
     store.close();
   });
 
-  test("Group budgets (max_sessions, max_spawn_depth, max_deliveries, max_turns) and stopGroup", () => {
+  test("Group physical safety limits (max_sessions, max_spawn_depth) and stopGroup/resumeGroup", () => {
     const store = new NestStore(":memory:");
     store.updateGroup("g1", {
       max_sessions: 2,
       max_spawn_depth: 1,
-      max_deliveries: 2,
-      max_turns: 2,
     });
 
-    store.registerSession({ id: "s1", group_id: "g1", harness: "codex", mode: "managed", transport: "rex", spawn_depth: 0 });
+    store.registerSession({ id: "s1", group_id: "g1", harness: "codex", provider: "openai", mode: "managed", transport: "rex", spawn_depth: 0 });
     expect(store.checkCanSpawn("g1", 0).allowed).toBe(true);
     expect(store.checkCanSpawn("g1", 1).allowed).toBe(false); // depth 2 > 1
 
-    store.registerSession({ id: "s2", group_id: "g1", harness: "codex", mode: "managed", transport: "rex", spawn_depth: 1 });
+    store.registerSession({ id: "s2", group_id: "g1", harness: "codex", provider: "openai", mode: "managed", transport: "rex", spawn_depth: 1 });
     expect(store.checkCanSpawn("g1", 0).allowed).toBe(false); // 2 >= max_sessions(2)
 
-    // Delivery cap triggers auto-stop
-    store.createPost({ author: "s1", author_trust_tier: "standard", body: "@s2 ping 1" });
-    const b1 = store.claimPendingBatch("s2");
-    store.completeDeliveries(b1.map((d) => d.id), "g1");
+    // Unlimited deliveries proceed without artificial per-group delivery throttling
+    for (let i = 1; i <= 5; i++) {
+      store.createPost({ author: "s1", author_trust_tier: "standard", body: `@s2 ping ${i}` });
+      const b = store.claimPendingBatch("s2");
+      expect(b.length).toBe(1);
+      store.completeDeliveries(b.map((d) => d.id), "g1");
+    }
     expect(store.getGroup("g1")!.stopped).toBe(false);
 
-    store.createPost({ author: "s1", author_trust_tier: "standard", body: "@s2 ping 2" });
-    const b2 = store.claimPendingBatch("s2");
-    store.completeDeliveries(b2.map((d) => d.id), "g1");
-    expect(store.getGroup("g1")!.stopped).toBe(true);
+    // Manual group stop cancels pending deliveries & blocks further spawns until resumed
+    store.createPost({ author: "s1", author_trust_tier: "standard", body: "@s2 pending before stop" });
+    const stopped = store.stopGroup("g1", "manual safety");
+    expect(stopped.group.stopped).toBe(true);
+    expect(stopped.cancelled_deliveries).toBe(1);
+    expect(store.checkCanSpawn("g1", 0).allowed).toBe(false);
 
-    // Resume + reset counters, then test max_turns auto-stop
     store.resumeGroup("g1", true);
     expect(store.getGroup("g1")!.stopped).toBe(false);
-    expect(store.getGroup("g1")!.deliveries_used).toBe(0);
-    expect(store.getGroup("g1")!.turns_used).toBe(0);
-
-    expect(store.recordSessionTurn("s1", 1)?.groupBudgetExceeded).toBe(false);
-    const u = store.recordSessionTurn("s1", 1);
-    expect(u?.groupBudgetExceeded).toBe(true);
-    expect(store.getGroup("g1")!.stopped).toBe(true);
     store.close();
   });
 
@@ -364,6 +359,71 @@ describe("NestStore — 5 Primitives & Monitor", () => {
     const trigAfter = store.evaluateMonitorCandidates();
     expect(trigAfter.length).toBe(1);
     expect(trigAfter[0].monitorSessionId).toBe("mon");
+    store.close();
+  });
+
+  test("Regression P2 #5: Non-OSC session in state=unknown holds back Monitor all.idle until idle or stopped", () => {
+    const store = new NestStore(":memory:");
+    store.registerSession({ id: "mon", group_id: "g-unk", harness: "codex", mode: "managed", transport: "rex", state: "idle" });
+    store.registerSession({ id: "osc-w", group_id: "g-unk", harness: "codex", mode: "managed", transport: "rex", state: "idle" });
+    store.registerSession({ id: "non-osc", group_id: "g-unk", harness: "claude", mode: "managed", transport: "rex", state: "unknown" });
+    store.updateGroup("g-unk", { monitor_session_id: "mon", monitor_enabled: true });
+
+    // Trigger group activity
+    store.updateSession("osc-w", { state: "working" });
+    store.updateSession("osc-w", { state: "idle" });
+
+    // non-osc is still alive in state=unknown -> Monitor MUST NOT fire prematurely!
+    expect(store.evaluateMonitorCandidates()).toEqual([]);
+
+    // Once non-osc explicitly reports idle (or exits -> stopped), Monitor fires once!
+    store.updateSession("non-osc", { state: "idle" });
+    const fired = store.evaluateMonitorCandidates();
+    expect(fired.length).toBe(1);
+    expect(fired[0].monitorSessionId).toBe("mon");
+    store.close();
+  });
+
+  test("Monitor stall detection distinguishes quota/error blocks & crashes from human approval waits", () => {
+    const store = new NestStore(":memory:");
+    store.registerSession({ id: "mon", group_id: "res", harness: "agy", provider: "google", mode: "managed", transport: "rex", state: "idle" });
+    store.registerSession({ id: "codex-w", group_id: "res", harness: "codex", provider: "openai", mode: "managed", transport: "rex", state: "working" });
+    store.registerSession({ id: "helper-w", group_id: "res", harness: "agy", provider: "google", mode: "managed", transport: "rex", state: "idle" });
+    store.updateGroup("res", { monitor_session_id: "mon", monitor_enabled: true });
+
+    // 1. Human permission wait (blocked_kind='permission') -> Monitor MUST NOT fire!
+    store.updateSession("codex-w", { state: "blocked", blocked_kind: "permission", state_reason: "Trust this folder?" });
+    expect(store.evaluateMonitorCandidates()).toEqual([]);
+
+    // Human auth/question wait -> Monitor MUST NOT fire either!
+    store.updateSession("codex-w", { state: "blocked", blocked_kind: "auth", state_reason: "Sign in required" });
+    expect(store.evaluateMonitorCandidates()).toEqual([]);
+    store.updateSession("codex-w", { state: "blocked", blocked_kind: "question", state_reason: "Which branch?" });
+    expect(store.evaluateMonitorCandidates()).toEqual([]);
+
+    // 2. Provider quota exhaustion (blocked_kind='quota') while rest are idle -> Monitor FIRES ONCE!
+    store.updateSession("codex-w", { state: "blocked", blocked_kind: "quota", state_reason: "You've hit your usage limit" });
+    const trig1 = store.evaluateMonitorCandidates();
+    expect(trig1.length).toBe(1);
+    expect(trig1[0].monitorSessionId).toBe("mon");
+    expect(trig1[0].event.payload.stalled_blocked_sessions).toBe(1);
+
+    // claimPendingBatch MUST keep this Monitor delivery (NOT cancel it due to quota-blocked session!)
+    const batch = store.claimPendingBatch("mon", 10);
+    expect(batch.length).toBe(1);
+    expect(batch[0].event?.type).toBe("group.all_idle");
+    store.completeDeliveries(batch.map((d) => d.id), "res");
+
+    // Monitor finishes checking without starting new work -> MUST NOT re-trigger!
+    store.updateSession("mon", { state: "working" });
+    store.updateSession("mon", { state: "idle" });
+    expect(store.evaluateMonitorCandidates()).toEqual([]);
+
+    // 3. Unexpected worker crash (rex_exit -> stopped) bumps epoch and wakes Monitor once!
+    store.updateSession("helper-w", { state: "stopped", state_reason: "exited (code 137)" }, "rex_exit");
+    const trig2 = store.evaluateMonitorCandidates();
+    expect(trig2.length).toBe(1);
+    expect(store.getSession("helper-w")!.state_reason).toBe("exited (code 137)");
     store.close();
   });
 });

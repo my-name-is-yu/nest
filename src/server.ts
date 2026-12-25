@@ -2,7 +2,23 @@ import { canActAs, constantTimeHexEqual, hashToken } from "./auth.ts";
 import type { Dispatcher } from "./dispatcher.ts";
 import { saveSessionToken, type NestPaths } from "./paths.ts";
 import { HttpError, type NestStore } from "./store.ts";
-import type { AuthPrincipal, DeliveryStatus, EventRecord, SessionMode, SessionState, SessionTransport, TrustTier } from "./types.ts";
+import type {
+  AuthPrincipal,
+  BlockedKind,
+  DeliveryStatus,
+  EventRecord,
+  SessionMode,
+  SessionRecord,
+  SessionState,
+  SessionTransport,
+  TrustTier,
+} from "./types.ts";
+
+/** Redact raw OSC 7577 resume_command argv from HTTP responses (per Rex spec, commands may hold secrets). */
+function publicSession(s: SessionRecord) {
+  const { resume_command, ...rest } = s;
+  return { ...rest, has_resume_command: Boolean(resume_command && resume_command.length > 0) };
+}
 
 export interface ServerConfig {
   host: string;
@@ -108,21 +124,21 @@ button{font-family:inherit;padding:5px 10px;cursor:pointer}
 </div>
 
 <h2>Sessions (${sessions.length})</h2>
-<table><tr><th>ID</th><th>Group</th><th>Harness / Mode / Transport</th><th>State</th><th>Rex Session / Block</th><th>Description</th></tr>
+<table><tr><th>ID</th><th>Group</th><th>Harness / Provider / Mode</th><th>State</th><th>Last Activity</th><th>Rex Block</th><th>Reason / Description</th></tr>
 ${sessions
   .map(
     (s) =>
-      `<tr><td><b>${escHtml(s.id)}</b></td><td>${escHtml(s.group_id)}</td><td>${escHtml(s.harness)} / ${escHtml(s.mode)} / ${escHtml(s.transport)}</td><td><span class="badge ${escHtml(s.state)}">${escHtml(s.state)}</span></td><td>${escHtml(s.rex_block_id ? `${s.rex_session_id ?? ""} / ${s.rex_block_id}` : "-")}</td><td>${escHtml(s.description)}</td></tr>`,
+      `<tr><td><b>${escHtml(s.id)}</b></td><td>${escHtml(s.group_id)}</td><td>${escHtml(s.harness)}${s.provider ? ` (${escHtml(s.provider)})` : ""} / ${escHtml(s.mode)} / ${escHtml(s.transport)}</td><td><span class="badge ${escHtml(s.state)}">${escHtml(s.state)}${s.blocked_kind ? `:${escHtml(s.blocked_kind)}` : ""}</span></td><td>${escHtml(s.last_activity_at)}</td><td>${escHtml(s.rex_block_id ? `${s.rex_session_id ?? ""} / ${s.rex_block_id}` : "-")}</td><td>${s.state_reason ? `<b>[${escHtml(s.state_reason)}]</b> ` : ""}${escHtml(s.description)}</td></tr>`,
   )
   .join("")}
 </table>
 
-<h2>Groups & Budgets</h2>
-<table><tr><th>Group</th><th>Sessions/Depth</th><th>Deliveries</th><th>Turns</th><th>Monitor</th><th>Stopped</th><th>Action</th></tr>
+<h2>Groups & Safety Limits</h2>
+<table><tr><th>Group</th><th>Sessions / Depth</th><th>Monitor</th><th>Stopped</th><th>Action</th></tr>
 ${groups
   .map(
     (g) =>
-      `<tr><td><b>${escHtml(g.id)}</b></td><td>max ${g.max_sessions} / d${g.max_spawn_depth}</td><td>${g.deliveries_used}/${g.max_deliveries}</td><td>${g.turns_used}${g.max_turns ? "/" + g.max_turns : ""}</td><td>${g.monitor_enabled ? escHtml(g.monitor_session_id || "-") : "off"}</td><td>${g.stopped ? "YES" : "no"}</td><td><form method="POST" action="/ui/group-toggle${tokQ}" style="border:0;padding:0;margin:0"><input type="hidden" name="group_id" value="${escHtml(g.id)}"><input type="hidden" name="action" value="${g.stopped ? "resume" : "stop"}"><button type="submit">${g.stopped ? "Resume" : "Stop"}</button></form></td></tr>`,
+      `<tr><td><b>${escHtml(g.id)}</b></td><td>max ${g.max_sessions} / d${g.max_spawn_depth}</td><td>${g.monitor_enabled ? escHtml(g.monitor_session_id || "-") : "off"}</td><td>${g.stopped ? "YES" : "no"}</td><td><form method="POST" action="/ui/group-toggle${tokQ}" style="border:0;padding:0;margin:0"><input type="hidden" name="group_id" value="${escHtml(g.id)}"><input type="hidden" name="action" value="${g.stopped ? "resume" : "stop"}"><button type="submit">${g.stopped ? "Resume" : "Stop"}</button></form></td></tr>`,
   )
   .join("")}
 </table>
@@ -189,12 +205,18 @@ ${locks
 
         const principal = authenticate(req, url);
 
-        // ---- Harnesses ----
+        // ---- Harnesses & Provider Usage (Pull-only) ----
         if (method === "GET" && path === "/api/harnesses") {
           return jsonResp({
             config_path: cfg.paths.harnessesPath,
             harnesses: cfg.dispatcher.harnesses.list(),
           });
+        }
+
+        if (method === "GET" && path === "/api/usage") {
+          const provider = url.searchParams.get("provider") || undefined;
+          const report = await cfg.dispatcher.usage.query(provider);
+          return jsonResp(report);
         }
 
         // Minimal HTML UI (admin only)
@@ -244,10 +266,12 @@ ${locks
           const groupId = url.searchParams.get("group") || undefined;
           const includeRetired = url.searchParams.get("include_retired") === "1";
           return jsonResp({
-            sessions: cfg.store.listSessions({
-              group_id: groupId,
-              include_retired: includeRetired,
-            }),
+            sessions: cfg.store
+              .listSessions({
+                group_id: groupId,
+                include_retired: includeRetired,
+              })
+              .map(publicSession),
           });
         }
 
@@ -258,10 +282,18 @@ ${locks
           if (principal.kind === "session" && principal.sessionId !== id) {
             throw new HttpError(403, "Session token cannot register/overwrite another session id");
           }
+          const harnessName = String(body.harness || "external");
+          const inferredProvider =
+            body.provider !== undefined
+              ? body.provider
+                ? String(body.provider)
+                : null
+              : (cfg.dispatcher.harnesses.get(harnessName)?.provider ?? null);
           const reg = cfg.store.registerSession({
             id,
             group_id: body.group_id ? String(body.group_id) : undefined,
-            harness: String(body.harness || "external"),
+            harness: harnessName,
+            provider: inferredProvider,
             mode: (body.mode as SessionMode) || "passive",
             transport: (body.transport as SessionTransport) || "none",
             native_id: body.native_id !== undefined ? (body.native_id ? String(body.native_id) : null) : undefined,
@@ -271,6 +303,8 @@ ${locks
             model: body.model ? String(body.model) : undefined,
             description: body.description ? String(body.description) : undefined,
             state: body.state as SessionState | undefined,
+            blocked_kind: body.blocked_kind ? (String(body.blocked_kind) as BlockedKind) : undefined,
+            state_reason: body.state_reason !== undefined ? (body.state_reason ? String(body.state_reason) : null) : undefined,
             trust_tier:
               principal.kind === "admin"
                 ? ((body.trust_tier as TrustTier | undefined) ?? "standard")
@@ -280,7 +314,7 @@ ${locks
           });
           if (reg.token) saveSessionToken(cfg.paths, reg.session.id, reg.token);
           if (reg.session.rex_session_id) cfg.dispatcher.rex.watchSession(reg.session.rex_session_id);
-          return jsonResp(reg, reg.created ? 201 : 200);
+          return jsonResp({ ...reg, session: publicSession(reg.session) }, reg.created ? 201 : 200);
         }
 
         if (method === "POST" && path === "/api/sessions/spawn") {
@@ -302,7 +336,7 @@ ${locks
             },
             principal,
           );
-          return jsonResp(res, 201);
+          return jsonResp({ ...res, session: publicSession(res.session) }, 201);
         }
 
         const sessMatch = path.match(/^\/api\/sessions\/([^/]+)$/);
@@ -311,7 +345,7 @@ ${locks
           if (method === "GET") {
             const s = cfg.store.getSession(id);
             if (!s) throw new HttpError(404, `Session "${id}" not found`);
-            return jsonResp({ session: s });
+            return jsonResp({ session: publicSession(s) });
           }
           if (method === "PATCH") {
             if (!canActAs(principal, id)) {
@@ -323,6 +357,19 @@ ${locks
               {
                 description: body.description !== undefined ? String(body.description) : undefined,
                 state: body.state as SessionState | undefined,
+                provider: body.provider !== undefined ? (body.provider ? String(body.provider) : null) : undefined,
+                blocked_kind:
+                  body.blocked_kind !== undefined
+                    ? body.blocked_kind
+                      ? (String(body.blocked_kind) as BlockedKind)
+                      : null
+                    : undefined,
+                state_reason:
+                  body.state_reason !== undefined
+                    ? body.state_reason
+                      ? String(body.state_reason)
+                      : null
+                    : undefined,
                 native_id: body.native_id !== undefined ? (body.native_id ? String(body.native_id) : null) : undefined,
                 rex_session_id: body.rex_session_id !== undefined ? (body.rex_session_id ? String(body.rex_session_id) : null) : undefined,
                 rex_block_id: body.rex_block_id !== undefined ? (body.rex_block_id ? String(body.rex_block_id) : null) : undefined,
@@ -332,7 +379,7 @@ ${locks
               principal.sessionId || "human",
             );
             if (updated.rex_session_id) cfg.dispatcher.rex.watchSession(updated.rex_session_id);
-            return jsonResp({ session: updated });
+            return jsonResp({ session: publicSession(updated) });
           }
         }
 
@@ -345,7 +392,7 @@ ${locks
             principal,
             body.prompt ? String(body.prompt) : undefined,
           );
-          return jsonResp(res);
+          return jsonResp({ ...res, session: publicSession(res.session) });
         }
 
         if (method === "POST" && path === "/api/sync") {
@@ -560,8 +607,6 @@ ${locks
             const g = cfg.store.updateGroup(gid, {
               max_sessions: body.max_sessions !== undefined ? Number(body.max_sessions) : undefined,
               max_spawn_depth: body.max_spawn_depth !== undefined ? Number(body.max_spawn_depth) : undefined,
-              max_deliveries: body.max_deliveries !== undefined ? Number(body.max_deliveries) : undefined,
-              max_turns: body.max_turns !== undefined ? Number(body.max_turns) : undefined,
               monitor_session_id:
                 body.monitor_session_id !== undefined
                   ? body.monitor_session_id

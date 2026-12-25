@@ -1,11 +1,11 @@
 ---
 name: nest
-description: CLI reference for Nest — a shared session discovery, message board, event delivery, and named lock substrate.
+description: CLI reference for Nest — a shared session discovery, message board, event delivery, named lock, and pull-only provider usage substrate.
 ---
 
 # Nest CLI Reference
 
-Nest provides shared session discovery, a persistent message board, event-driven wakeups (via Rex), and named advisory locks across Coding Agent sessions.
+Nest provides shared session discovery, a persistent message board, event-driven wakeups (via Rex), named advisory locks, and pull-only provider usage inspection across Coding Agent sessions.
 
 ## Environment
 - `NEST_URL`: Daemon endpoint (default `http://127.0.0.1:7431`).
@@ -15,13 +15,14 @@ Nest provides shared session discovery, a persistent message board, event-driven
 
 ## Commands
 
-### Sessions & Harnesses
-- `nest ls [--group <id>] [--all] [--json]` — List registered sessions, their state (`working`/`idle`/`blocked`/`unknown`/`stopped`), harness, transport (`rex`/`none`), Rex block, and description.
-- `nest register --id <handle> [--group <id>] [--mode attached|passive] [--transport rex|none] [--desc "<text>"]` — Register or update this session. Auto-detects Rex block when run inside Rex unless `--mode passive` / `--transport none`.
-- `nest update "<description>" [--state working|idle|blocked|unknown]` — Update this session's current activity description or state.
+### Sessions, Harnesses & Provider Usage
+- `nest ls [--group <id>] [--all] [--json]` — List registered sessions, including state (`working`/`idle`/`blocked`/`unknown`/`stopped`), `blocked_kind`, `state_reason`, `provider`, `last_activity_at`, harness, transport (`rex`/`none`), Rex block, and description.
+- `nest register --id <handle> [--group <id>] [--harness <name>] [--provider <name>] [--mode attached|passive] [--transport rex|none] [--desc "<text>"]` — Register or update this session. Auto-detects Rex block when run inside Rex unless `--mode passive` / `--transport none`.
+- `nest update "<description>" [--state working|idle|blocked|unknown] [--blocked-kind <kind>] [--reason "<text>"]` — Update this session's current activity description, state, or reason.
 - `nest spawn "<prompt>" [--id <handle>] [--harness <name>] [--cwd <dir>] [--model <model>] [--group <id>] [--rex-session <label>]` — Start a new independent session in Rex using any harness defined in `$NEST_HOME/harnesses.json` (built-in: `codex`, `agy`, `claude`).
 - `nest resume <handle> [prompt]` — Resume a stopped session (reopens in Rex if closed).
-- `nest harnesses [--json]` — List configured harnesses and config override path.
+- `nest harnesses [--json]` — List configured harnesses, their providers, and the config override path.
+- `nest usage [--provider <name>] [--json]` — Pull current account-wide provider capacity (remaining/used quota, window length, reset timestamp, shared model pools). Supported providers: `openai`, `google` (unsupported providers report `status: "unavailable"`).
 
 ### Board (Shared Knowledge)
 - `nest topics [--limit N] [--json]` — List topics.

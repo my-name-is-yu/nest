@@ -1,16 +1,21 @@
 export type SessionMode = "managed" | "attached" | "passive";
 export type SessionTransport = "rex" | "none";
 export type SessionState = "working" | "idle" | "blocked" | "unknown" | "stopped" | "retired";
+export type BlockedKind = "permission" | "question" | "auth" | "quota" | "error" | "other";
 export type TrustTier = "human" | "standard" | "untrusted";
 
 export interface HarnessConfig {
   name: string;
+  /** Optional provider identifier (independent from harness, e.g. "openai", "google", "anthropic"). */
+  provider?: string;
   /** Command argv template to launch a fresh interactive TUI inside Rex. */
   start_cmd: string[];
-  /** Command argv template to resume a known {{native_id}} (e.g. OSC 7577 or --native-id). */
+  /** Command argv template to resume a known {{native_id}} (e.g. --native-id). */
   resume_cmd?: string[];
-  /** Fallback command argv template to resume most recent session in cwd when native_id is unknown. */
+  /** Fallback command argv template to resume most recent session in cwd when exact resume identity is unknown. */
   resume_last_cmd?: string[];
+  /** Allow resume_last_cmd even when other sessions of the same harness share cwd (default false to avoid cross-session history hijack). */
+  allow_shared_cwd_resume_last?: boolean;
   /** Optional CLI flag for model selection (e.g. ["-m", "{{model}}"] or ["--model", "{{model}}"]). */
   model_args?: string[];
   /** Extra args appended when session trust_tier === "untrusted". */
@@ -35,28 +40,34 @@ export interface HarnessConfig {
   app_names?: string[];
   /** Regex matching an empty/idle input line in `rex capture` (guards attached sessions against typing over human input). */
   empty_prompt_pattern?: string;
-  /** Regexes matching approval/trust/auth modals in `rex capture` (guards both OSC-7501 and non-OSC-7501 harnesses). */
+  /** Regexes matching human approval/trust/auth modals in `rex capture` (guards both OSC-7501 and non-OSC-7501 harnesses). */
   blocked_patterns?: string[];
+  /** Regexes matching provider quota/rate-limit halt messages in OSC status msg or `rex capture`. */
+  quota_patterns?: string[];
 }
 
 export interface SessionRecord {
   id: string;
   group_id: string;
   harness: string;
+  provider: string | null;
   mode: SessionMode;
   transport: SessionTransport;
   native_id: string | null;
+  resume_command: string[] | null;
   rex_session_id: string | null;
   rex_block_id: string | null;
   cwd: string;
   model: string | null;
   description: string;
   state: SessionState;
+  blocked_kind: BlockedKind | null;
+  state_reason: string | null;
   trust_tier: TrustTier;
   created_by: string;
   spawn_depth: number;
   last_read_seq: number;
-  turns_used: number;
+  last_activity_at: string;
   created_at: string;
   updated_at: string;
 }
@@ -65,10 +76,6 @@ export interface GroupRecord {
   id: string;
   max_sessions: number;
   max_spawn_depth: number;
-  max_deliveries: number;
-  max_turns: number;
-  deliveries_used: number;
-  turns_used: number;
   stopped: boolean;
   monitor_session_id: string | null;
   monitor_enabled: boolean;
@@ -77,6 +84,49 @@ export interface GroupRecord {
   last_activity_seq: number;
   last_monitor_seq: number;
   updated_at: string;
+}
+
+export interface UsageWindow {
+  id: string;
+  label: string;
+  window: string;
+  window_minutes: number | null;
+  used_percent: number | null;
+  remaining_percent: number | null;
+  resets_at: string | null;
+}
+
+export interface UsagePool {
+  id: string;
+  name: string;
+  description?: string;
+  models?: string[];
+  plan_type?: string | null;
+  ordinary_usage_allowed?: boolean | null;
+  limit_reached: boolean;
+  limit_reached_type?: string | null;
+  windows: UsageWindow[];
+  credits?: {
+    has_credits: boolean;
+    unlimited: boolean;
+    balance: string | null;
+  } | null;
+}
+
+export interface ProviderUsageReport {
+  provider: string;
+  harnesses: string[];
+  status: "ok" | "unavailable" | "error";
+  fetched_at: string;
+  source?: string;
+  description?: string;
+  pools: UsagePool[];
+  error?: string;
+}
+
+export interface UsageResponse {
+  fetched_at: string;
+  providers: ProviderUsageReport[];
 }
 
 export interface TopicRecord {
@@ -172,4 +222,4 @@ export interface DeliverResult {
 }
 
 export const MONITOR_REVALUATION_PROMPT =
-  "対象グループの全セッションが待機状態になりました（未配送イベントなし）。現在の目的に照らして、未完了の作業や新たに着手する価値のある作業があるか判断してください。何もなければそのまま終了してください。";
+  "対象グループで進行中の作業がなくなりました（未配送イベント・外部プロセス待ち・人間承認待ちなし）。現在の目的に照らして、未完了の作業や新たに着手する価値のある作業があるか判断してください。何もなければそのまま終了してください。";

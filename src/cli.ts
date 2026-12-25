@@ -28,18 +28,19 @@ Daemon:
   daemon stop
   daemon status
 
-Sessions & Harnesses:
+Sessions, Harnesses & Provider Usage:
   ls / list [--group <id>] [--all]
-  register --id <name> [--group <g>] [--harness <h>] [--mode attached|passive]
+  register --id <name> [--group <g>] [--harness <h>] [--provider <p>] [--mode attached|passive]
            [--transport rex|none] [--native-id <id>]
            [--rex-session <sid>] [--rex-block <bid>] [--cwd <dir>] [--desc <text>]
-  update "<description>" [--state working|idle|blocked|unknown]
+  update "<description>" [--state working|idle|blocked|unknown] [--blocked-kind <k>] [--reason <text>]
   spawn "<prompt>" [--id <name>] [--harness <name>] [--group <g>]
         [--cwd <dir>] [--model <m>] [--desc <text>] [--rex-session <label>]
   resume <id> [prompt]
   retire <id>
   sync [--group <g>]
   harnesses
+  usage [--provider <name>]
 
 Board (Pull):
   post [body] [--topic <id> | --title <title>] [--reply-to <post_id>]
@@ -60,11 +61,11 @@ Locks:
   lock release <name> [--force]
   lock ls
 
-Groups, Budget & Monitor:
+Groups, Safety & Monitor:
   group ls
   group show <group_id>
-  group set <group_id> [--max-sessions N] [--max-depth N] [--max-deliveries N]
-            [--max-turns N] [--monitor <session>] [--monitor-on|--monitor-off]
+  group set <group_id> [--max-sessions N] [--max-depth N]
+            [--monitor <session>] [--monitor-on|--monitor-off]
             [--monitor-max-wakes N] [--reset]
   group stop <group_id> [--reason "..."]
   group resume <group_id> [--reset]
@@ -273,8 +274,11 @@ async function main() {
     const sessions = (d.sessions as Record<string, unknown>[]) || [];
     if (sessions.length === 0) return console.log("No sessions registered.");
     for (const s of sessions) {
+      const stateLabel = s.blocked_kind ? `${s.state}:${s.blocked_kind}` : String(s.state);
+      const provPart = s.provider ? `(${s.provider})` : "";
+      const reasonPart = s.state_reason ? ` reason="${s.state_reason}"` : "";
       console.log(
-        `${String(s.id).padEnd(20)} [${String(s.state).padEnd(7)}] group=${s.group_id} ${s.harness}/${s.mode}/${s.transport}  ${s.description || ""}`,
+        `${String(s.id).padEnd(20)} [${stateLabel.padEnd(13)}] group=${s.group_id} ${s.harness}${provPart}/${s.mode}/${s.transport} active=${s.last_activity_at}${reasonPart}  ${s.description || ""}`,
       );
     }
     return;
@@ -286,8 +290,37 @@ async function main() {
     console.log(`Config override path: ${d.config_path}`);
     for (const h of (d.harnesses as Record<string, unknown>[]) || []) {
       console.log(
-        `${String(h.name).padEnd(12)} osc7501=${h.osc7501 !== false} cmd=${JSON.stringify(h.start_cmd)}`,
+        `${String(h.name).padEnd(12)} provider=${String(h.provider || "-").padEnd(10)} osc7501=${h.osc7501 !== false} cmd=${JSON.stringify(h.start_cmd)}`,
       );
+    }
+    return;
+  }
+
+  if (cmd === "usage") {
+    const { pos, opts } = parseOpts(args);
+    const provider = opts.provider ? String(opts.provider) : pos[0] ? String(pos[0]) : undefined;
+    const qs = provider ? `?provider=${encodeURIComponent(provider)}` : "";
+    const d = await api(flags, "GET", `/api/usage${qs}`);
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    const providers = (d.providers as Record<string, unknown>[]) || [];
+    for (const p of providers) {
+      const harnesses = Array.isArray(p.harnesses) && p.harnesses.length ? (p.harnesses as string[]).join(",") : "none";
+      console.log(`[${p.provider}] status=${p.status} harnesses=${harnesses}${p.error ? ` (${p.error})` : ""}`);
+      for (const pool of (p.pools as Record<string, unknown>[]) || []) {
+        const models = Array.isArray(pool.models) && pool.models.length ? ` models=[${(pool.models as string[]).join(", ")}]` : "";
+        const plan = pool.plan_type ? ` plan=${pool.plan_type}` : "";
+        console.log(`  pool: ${pool.name}${plan} limit_reached=${pool.limit_reached}${models}`);
+        for (const w of (pool.windows as Record<string, unknown>[]) || []) {
+          const rem = w.remaining_percent !== null && w.remaining_percent !== undefined ? `${w.remaining_percent}%` : "?";
+          const used = w.used_percent !== null && w.used_percent !== undefined ? `${w.used_percent}%` : "?";
+          const reset = w.resets_at ? ` resets_at=${w.resets_at}` : "";
+          console.log(`    ${String(w.window).padEnd(7)} remaining=${rem.padEnd(6)} used=${used.padEnd(6)}${reset}`);
+        }
+        const cred = pool.credits as Record<string, unknown> | null | undefined;
+        if (cred && cred.has_credits) {
+          console.log(`    credits: unlimited=${cred.unlimited} balance=${cred.balance ?? "-"}`);
+        }
+      }
     }
     return;
   }
@@ -321,6 +354,7 @@ async function main() {
       id,
       group_id: opts.group ? String(opts.group) : undefined,
       harness: defaultHarness,
+      provider: opts.provider ? String(opts.provider) : undefined,
       mode: defaultMode,
       transport: defaultTransport,
       native_id: opts["native-id"] ? String(opts["native-id"]) : envCid,
@@ -337,6 +371,8 @@ async function main() {
       cwd: opts.cwd ? String(opts.cwd) : process.cwd(),
       description: opts.desc ? String(opts.desc) : undefined,
       state: opts.state ? String(opts.state) : undefined,
+      blocked_kind: opts["blocked-kind"] ? String(opts["blocked-kind"]) : undefined,
+      state_reason: opts.reason ? String(opts.reason) : undefined,
       trust_tier: opts["trust-tier"] ? String(opts["trust-tier"]) : undefined,
     });
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
@@ -353,6 +389,8 @@ async function main() {
     const d = await api(flags, "PATCH", `/api/sessions/${encodeURIComponent(id)}`, {
       description: desc || undefined,
       state: opts.state ? String(opts.state) : undefined,
+      blocked_kind: opts["blocked-kind"] ? String(opts["blocked-kind"]) : undefined,
+      state_reason: opts.reason !== undefined ? String(opts.reason) : undefined,
     });
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
     console.log(`updated ${id}`);
@@ -620,7 +658,7 @@ async function main() {
       if (flags.json) return console.log(JSON.stringify(d, null, 2));
       for (const g of (d.groups as Record<string, unknown>[]) || []) {
         console.log(
-          `${String(g.id).padEnd(16)} stopped=${g.stopped} del=${g.deliveries_used}/${g.max_deliveries} turns=${g.turns_used}/${g.max_turns || "∞"} max_sess=${g.max_sessions} mon=${g.monitor_enabled ? g.monitor_session_id : "off"}`,
+          `${String(g.id).padEnd(16)} stopped=${g.stopped} max_sess=${g.max_sessions} max_depth=${g.max_spawn_depth} mon=${g.monitor_enabled ? g.monitor_session_id : "off"}`,
         );
       }
       return;
@@ -636,8 +674,6 @@ async function main() {
       const patch: Record<string, unknown> = {};
       if (opts["max-sessions"]) patch.max_sessions = Number(opts["max-sessions"]);
       if (opts["max-depth"]) patch.max_spawn_depth = Number(opts["max-depth"]);
-      if (opts["max-deliveries"]) patch.max_deliveries = Number(opts["max-deliveries"]);
-      if (opts["max-turns"]) patch.max_turns = Number(opts["max-turns"]);
       if (opts.monitor) patch.monitor_session_id = String(opts.monitor);
       if (opts["monitor-on"]) patch.monitor_enabled = true;
       if (opts["monitor-off"]) patch.monitor_enabled = false;
@@ -652,6 +688,8 @@ async function main() {
         reason: opts.reason ? String(opts.reason) : "manual",
       });
       console.log(JSON.stringify(d, null, 2));
+      const failed = Array.isArray(d.failed_sessions) ? d.failed_sessions : [];
+      if (failed.length > 0) process.exit(1);
       return;
     }
     if (sub === "resume") {
@@ -667,6 +705,8 @@ async function main() {
   if (cmd === "stop-all") {
     const d = await api(flags, "POST", "/api/stop-all", { reason: "cli stop-all" });
     console.log(JSON.stringify(d, null, 2));
+    const failed = Array.isArray(d.failed_sessions) ? d.failed_sessions : [];
+    if (failed.length > 0) process.exit(1);
     return;
   }
 

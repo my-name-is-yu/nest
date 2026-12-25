@@ -4,9 +4,11 @@ import { HarnessRegistry } from "./harnesses.ts";
 import { saveSessionToken, type NestPaths } from "./paths.ts";
 import { RexRuntime, type RexRunner } from "./rex.ts";
 import { HttpError, NestStore } from "./store.ts";
+import { UsageService, type UsageProbeRunner } from "./usage.ts";
 import {
   MONITOR_REVALUATION_PROMPT,
   type AuthPrincipal,
+  type BlockedKind,
   type DeliveryRecord,
   type DeliverResult,
   type HarnessConfig,
@@ -23,15 +25,17 @@ export interface CustomTransportHandler {
     rex_session_id?: string | null;
     rex_block_id?: string | null;
     state: "working" | "idle" | "blocked" | "unknown";
+    blocked_kind?: BlockedKind | null;
     blocked_reason?: string;
   }>;
   deliver: (session: SessionRecord, message: string, deliveries: DeliveryRecord[]) => Promise<DeliverResult>;
-  stop?: (session: SessionRecord) => Promise<void> | void;
+  stop?: (session: SessionRecord) => Promise<{ ok: boolean; error?: string } | void> | { ok: boolean; error?: string } | void;
 }
 
 export class Dispatcher {
   public harnesses: HarnessRegistry;
   public rex: RexRuntime;
+  public usage: UsageService;
 
   private draining = false;
   private drainScheduled = false;
@@ -50,40 +54,51 @@ export class Dispatcher {
     private opts?: {
       enableRex?: boolean;
       rexRunner?: RexRunner;
+      usageRunner?: UsageProbeRunner;
       extraHarnesses?: Record<string, Partial<HarnessConfig>>;
       customHandler?: CustomTransportHandler;
     },
   ) {
     this.customHandler = opts?.customHandler ?? null;
     this.harnesses = new HarnessRegistry(paths.harnessesPath, opts?.extraHarnesses);
+    this.usage = new UsageService(this.harnesses, opts?.usageRunner);
 
     this.rex = new RexRuntime(
       store,
       this.harnesses,
       {
-        onStateChange: (sessionId, state, source) => {
+        onStateChange: (sessionId, state, source, meta) => {
           try {
             const cur = this.store.getSession(sessionId);
-            if (cur && cur.state !== "retired" && cur.state !== state) {
-              this.store.updateSession(sessionId, { state }, source);
+            if (!cur || cur.state === "retired") return;
+            const patch: Parameters<NestStore["updateSession"]>[1] = {};
+            if (cur.state !== state) patch.state = state;
+            if (meta?.blockedKind !== undefined && meta.blockedKind !== cur.blocked_kind) {
+              patch.blocked_kind = meta.blockedKind;
+            }
+            if (meta?.stateReason !== undefined && meta.stateReason !== cur.state_reason) {
+              patch.state_reason = meta.stateReason;
+            }
+            if (Object.keys(patch).length > 0) {
+              this.store.updateSession(sessionId, patch, source);
             }
           } catch {}
-        },
-        onTurnComplete: (sessionId) => {
-          const res = this.store.recordSessionTurn(sessionId);
-          if (res?.groupBudgetExceeded) {
-            void this.interruptGroupSessions(res.group.id);
-          }
         },
         onNativeId: (sessionId, nativeId) => {
           try {
             this.store.updateSession(sessionId, { native_id: nativeId }, "rex");
           } catch {}
         },
-        onSessionBlocked: (sessionId, reason) => {
+        onResumeCommand: (sessionId, command) => {
+          try {
+            this.store.updateSession(sessionId, { resume_command: command }, "rex");
+          } catch {}
+        },
+        onSessionBlocked: (sessionId, reason, kind) => {
           const s = this.store.getSession(sessionId);
           this.store.emitRawEvent("session.blocked", "rex", s?.group_id ?? null, {
             session_id: sessionId,
+            blocked_kind: kind,
             reason,
           });
         },
@@ -345,6 +360,7 @@ export class Dispatcher {
       id,
       group_id: groupId,
       harness: harnessCfg.name,
+      provider: harnessCfg.provider ?? null,
       mode: "managed",
       transport: "rex",
       cwd: req.cwd || parent?.cwd || process.cwd(),
@@ -379,6 +395,8 @@ export class Dispatcher {
           ...(spawnRes.rex_session_id ? { rex_session_id: spawnRes.rex_session_id } : {}),
           ...(spawnRes.rex_block_id ? { rex_block_id: spawnRes.rex_block_id } : {}),
           state: spawnRes.state,
+          blocked_kind: spawnRes.state === "blocked" ? (spawnRes.blocked_kind ?? "permission") : null,
+          state_reason: spawnRes.blocked_reason ?? null,
         },
         creator,
       );
@@ -424,12 +442,6 @@ export class Dispatcher {
 
     const g = this.store.getGroup(s.group_id)!;
     if (g.stopped) throw new HttpError(409, `Group "${s.group_id}" is stopped`);
-    if (g.max_deliveries > 0 && g.deliveries_used >= g.max_deliveries) {
-      throw new HttpError(429, `Group "${s.group_id}" reached max_deliveries (${g.max_deliveries})`);
-    }
-    if (g.max_turns > 0 && g.turns_used >= g.max_turns) {
-      throw new HttpError(429, `Group "${s.group_id}" reached max_turns (${g.max_turns})`);
-    }
 
     if (s.transport === "none") {
       if (!canActAs(principal, s.id)) {
@@ -469,35 +481,78 @@ export class Dispatcher {
     return { session: this.store.getSession(s.id)! };
   }
 
-  async interruptGroupSessions(groupId: string): Promise<void> {
+  async interruptGroupSessions(
+    groupId: string,
+    reason = "manual",
+  ): Promise<{ stopped: string[]; failed: { session_id: string; error: string }[] }> {
     const sessions = this.store.listSessions({ group_id: groupId });
+    const stopped: string[] = [];
+    const failed: { session_id: string; error: string }[] = [];
+
     for (const s of sessions) {
+      let ok = true;
+      let errMsg: string | undefined;
+
       if (this.customHandler?.stop) {
-        await this.customHandler.stop(s);
+        const res = await this.customHandler.stop(s);
+        if (res && res.ok === false) {
+          ok = false;
+          errMsg = res.error || "custom stop failed";
+        }
       } else if (s.transport === "rex") {
-        await this.rex.stopSession(s);
+        const res = await this.rex.stopSession(s);
+        if (!res.ok) {
+          ok = false;
+          errMsg = res.error || "rex block close failed";
+        }
       }
-      const cur = this.store.getSession(s.id);
-      if (cur && s.mode === "managed" && cur.state !== "retired" && cur.state !== "stopped") {
-        this.store.updateSession(s.id, { state: "stopped" }, "system");
+
+      if (s.mode !== "managed") continue;
+
+      if (ok) {
+        const cur = this.store.getSession(s.id);
+        if (cur && cur.state !== "retired" && cur.state !== "stopped") {
+          this.store.updateSession(
+            s.id,
+            { state: "stopped", blocked_kind: null, state_reason: `group stopped: ${reason}` },
+            "system",
+          );
+        }
+        stopped.push(s.id);
+      } else {
+        const failReason = errMsg || "stop failed";
+        failed.push({ session_id: s.id, error: failReason });
+        this.store.emitRawEvent("session.stop_failed", "system", groupId, {
+          session_id: s.id,
+          error: failReason,
+        });
       }
     }
+    return { stopped, failed };
   }
 
   async stopGroup(groupId: string, reason = "manual") {
     const res = this.store.stopGroup(groupId, reason);
-    await this.interruptGroupSessions(groupId);
-    return res;
+    const outcome = await this.interruptGroupSessions(groupId, reason);
+    return {
+      ...res,
+      stopped_sessions: outcome.stopped,
+      failed_sessions: outcome.failed,
+    };
   }
 
   async stopAll(reason = "stop-all") {
     const groups = this.store.listGroups();
     const stopped: string[] = [];
+    const failed: { group_id: string; session_id: string; error: string }[] = [];
     for (const g of groups) {
-      await this.stopGroup(g.id, reason);
+      const r = await this.stopGroup(g.id, reason);
       stopped.push(g.id);
+      for (const f of r.failed_sessions) {
+        failed.push({ group_id: g.id, ...f });
+      }
     }
-    return { stopped_groups: stopped };
+    return { stopped_groups: stopped, failed_sessions: failed };
   }
 
   syncAll(opts?: { importRex?: boolean; groupId?: string }) {
