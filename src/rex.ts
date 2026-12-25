@@ -37,7 +37,11 @@ export interface RexCallbacks {
     sessionId: string,
     state: SessionState,
     source: string,
-    meta?: { blockedKind?: BlockedKind | null; stateReason?: string | null },
+    meta?: {
+      blockedKind?: BlockedKind | null;
+      stateReason?: string | null;
+      stopOutcome?: StopOutcomeKind | null;
+    },
   ): void;
   onNativeId(sessionId: string, nativeId: string): void;
   onResumeCommand(sessionId: string, command: string[]): void;
@@ -635,11 +639,38 @@ export class RexRuntime {
       const session = this.store.getSessionByRexBlock(blockId, hostName) ?? this.store.getSessionByRexBlock(blockId);
       const exitCode = eventData.exit_code ?? null;
       if (session && session.state !== "retired") {
+        const envCfg = this.environments.resolve(session.environment);
+        const isNonLocalEnv = Boolean(envCfg && envCfg.kind !== "local");
         const reason = exitCode !== null ? `exited (code ${exitCode})` : "exited";
-        this.cb.onStateChange(session.id, "stopped", "rex_exit", {
-          blockedKind: null,
-          stateReason: reason,
-        });
+        if (isNonLocalEnv) {
+          // Local CLI exit alone does NOT prove a Cloud/remote execution stopped!
+          // Never overwrite an affirmative stop or falsely promote an active/unknown Cloud turn to "stopped".
+          if (!(session.state === "stopped" && session.stop_outcome === "stopped")) {
+            const preservedOutcome: StopOutcomeKind =
+              session.stop_outcome === "status_unavailable" ||
+              session.stop_outcome === "stop_unconfirmed" ||
+              session.stop_outcome === "detached"
+                ? session.stop_outcome
+                : session.state === "idle"
+                  ? "detached"
+                  : "stop_unconfirmed";
+            const remoteReason =
+              preservedOutcome === "detached"
+                ? `detached: local CLI ${reason} while idle; remote status not re-verified`
+                : `${preservedOutcome}: local CLI ${reason} before remote ${envCfg!.name} confirmed stop`;
+            this.cb.onStateChange(session.id, "unknown", "rex_exit", {
+              blockedKind: null,
+              stateReason: remoteReason,
+              stopOutcome: preservedOutcome,
+            });
+          }
+        } else {
+          this.cb.onStateChange(session.id, "stopped", "rex_exit", {
+            blockedKind: null,
+            stateReason: reason,
+            stopOutcome: "stopped",
+          });
+        }
         this.cb.onActivityReady();
       }
       this.cb.onExternalEvent("rex_block_exit", blockId, {
@@ -732,6 +763,7 @@ export class RexRuntime {
     rexBlockId: string,
     hostName = "local",
   ): {
+    status: "ok" | "not_found" | "error";
     exists: boolean;
     state: SessionState | null;
     rawState: string | null;
@@ -739,23 +771,76 @@ export class RexRuntime {
     kind: string | null;
     msg: string | null;
     updatedAt: string | null;
+    error?: string;
   } {
     const r = this.execHost(
       hostName,
       ["block", "call", "-s", rexSessionId, "-b", rexBlockId, "program_status", "{}"],
       { timeout: 5000 },
     );
-    if (r.status !== 0 || !r.stdout.trim()) {
-      return { exists: false, state: null, rawState: null, app: null, kind: null, msg: null, updatedAt: null };
+    if (r.status !== 0) {
+      if (this.isNotFoundError(r)) {
+        return {
+          status: "not_found",
+          exists: false,
+          state: null,
+          rawState: null,
+          app: null,
+          kind: null,
+          msg: null,
+          updatedAt: null,
+        };
+      }
+      const errMsg = r.timedOut
+        ? "program_status timed out"
+        : r.stderr.trim() || r.error || r.stdout.trim() || `program_status exit ${r.status}`;
+      if (hostName !== "local" && this.isTransportError(r)) {
+        this.store.setHostState(hostName, false, errMsg);
+        this.scheduleHostReconnect(hostName, 5000);
+      }
+      return {
+        status: "error",
+        exists: false,
+        state: null,
+        rawState: null,
+        app: null,
+        kind: null,
+        msg: null,
+        updatedAt: null,
+        error: errMsg,
+      };
+    }
+    if (!r.stdout.trim()) {
+      return {
+        status: "error",
+        exists: false,
+        state: null,
+        rawState: null,
+        app: null,
+        kind: null,
+        msg: null,
+        updatedAt: null,
+        error: "empty program_status response from Rex",
+      };
     }
     try {
       const d = JSON.parse(r.stdout) as { records?: Record<string, unknown>[] };
       const rec = d.records?.[0];
       if (!rec) {
-        return { exists: true, state: null, rawState: null, app: null, kind: null, msg: null, updatedAt: null };
+        return {
+          status: "ok",
+          exists: true,
+          state: null,
+          rawState: null,
+          app: null,
+          kind: null,
+          msg: null,
+          updatedAt: null,
+        };
       }
       const rawState = String(rec.state ?? "");
       return {
+        status: "ok",
         exists: true,
         state: this.mapOscState(rawState),
         rawState,
@@ -765,7 +850,17 @@ export class RexRuntime {
         updatedAt: rec.updated_at ? String(rec.updated_at) : null,
       };
     } catch {
-      return { exists: true, state: null, rawState: null, app: null, kind: null, msg: null, updatedAt: null };
+      return {
+        status: "error",
+        exists: false,
+        state: null,
+        rawState: null,
+        app: null,
+        kind: null,
+        msg: null,
+        updatedAt: null,
+        error: "invalid program_status JSON from Rex",
+      };
     }
   }
 
@@ -1539,13 +1634,63 @@ export class RexRuntime {
     return { status: "delivered" };
   }
 
+  private isAffirmativelyIdleOsc(st: { status: "ok" | "not_found" | "error"; state: SessionState | null; rawState: string | null }): boolean {
+    return (
+      st.status === "ok" &&
+      (st.state === "idle" ||
+        st.rawState === "idle" ||
+        st.rawState === "done" ||
+        st.rawState === "error" ||
+        st.rawState === "failed")
+    );
+  }
+
+  private preservedOutcomeWithoutBlock(
+    session: SessionRecord,
+    isNonLocalEnv: boolean,
+  ): RexStopOutcome {
+    const prior =
+      session.stop_outcome ??
+      (session.state_reason?.startsWith("detached:")
+        ? "detached"
+        : session.state_reason?.startsWith("status_unavailable:")
+          ? "status_unavailable"
+          : session.state_reason?.startsWith("stop_unconfirmed:")
+            ? "stop_unconfirmed"
+            : null);
+
+    if (prior === "detached" || prior === "status_unavailable" || prior === "stop_unconfirmed") {
+      return {
+        ok: true,
+        outcome: prior,
+        alreadyGone: true,
+        ...(session.state_reason ? { error: session.state_reason } : {}),
+      };
+    }
+    if (isNonLocalEnv) {
+      if (session.state === "stopped" && session.stop_outcome === "stopped") {
+        return { ok: true, outcome: "stopped", alreadyGone: true };
+      }
+      return {
+        ok: true,
+        outcome: "stop_unconfirmed",
+        alreadyGone: true,
+        error: `No local Rex block attached for ${session.environment}; remote stop cannot be confirmed`,
+      };
+    }
+    return { ok: true, outcome: "stopped", alreadyGone: true };
+  }
+
   async stopSession(
     session: SessionRecord,
     opts?: { detachOnly?: boolean },
   ): Promise<RexStopOutcome> {
     if (session.mode !== "managed") return { ok: true, outcome: "stopped" };
+    const envConfig = this.environments.resolve(session.environment);
+    const isNonLocalEnv = Boolean(envConfig && envConfig.kind !== "local");
+
     if (!session.rex_session_id || !session.rex_block_id) {
-      return { ok: true, outcome: "stopped", alreadyGone: true };
+      return this.preservedOutcomeWithoutBlock(session, isNonLocalEnv);
     }
     if (!this.available) {
       return { ok: false, outcome: "stop_failed", error: "Rex server is not available" };
@@ -1568,8 +1713,6 @@ export class RexRuntime {
     }
 
     const cfg = this.harnesses.get(session.harness);
-    const envConfig = this.environments.resolve(session.environment);
-    const isNonLocalEnv = Boolean(envConfig && envConfig.kind !== "local");
 
     // Explicit detach: close only the local Rex terminal block without cancelling remote execution.
     if (opts?.detachOnly) {
@@ -1588,46 +1731,97 @@ export class RexRuntime {
       };
     }
 
-    let remoteStopConfirmed = true;
+    // For cloud/remote environments, ONLY an affirmative OSC observation of idle/done/error proves
+    // remote execution stopped. Timeouts, disconnects, local CLI exit, or missing Rex blocks NEVER prove stop.
+    let remoteStopConfirmed = !isNonLocalEnv;
+    let sawStatusError = false;
+    let lastStatusError = "";
+    let localExitedBeforeConfirm = false;
+    let allInterruptKeysFailed = false;
+    let interruptError = "";
+
     const preSt = isNonLocalEnv
       ? this.getBlockProgramStatus(session.rex_session_id, session.rex_block_id, hostName)
       : null;
-    const wasWorking = isNonLocalEnv
-      ? (preSt?.state === "working" || (!preSt?.rawState && session.state === "working"))
-      : false;
+
+    // A stale pre-submit "idle" OSC record while Nest knows a turn is in flight (`session.state === "working"`)
+    // MUST NOT count as affirmative stop confirmation!
+    let staleIdleUpdatedAt: string | null = null;
+    if (isNonLocalEnv && preSt) {
+      if (this.isAffirmativelyIdleOsc(preSt)) {
+        if (session.state !== "working") {
+          remoteStopConfirmed = true;
+        } else {
+          staleIdleUpdatedAt = preSt.updatedAt;
+        }
+      } else if (preSt.status === "not_found") {
+        // Local Rex block already disappeared before we could inspect Cloud state
+        return {
+          ok: true,
+          outcome: "stop_unconfirmed",
+          alreadyGone: true,
+          error: `Local Rex block disappeared before remote ${envConfig!.name} stop could be confirmed`,
+        };
+      } else if (preSt.status === "error") {
+        sawStatusError = true;
+        lastStatusError = preSt.error || "program_status query failed";
+      }
+    }
 
     const keys = isNonLocalEnv
       ? ["escape", "escape", ...(cfg?.interrupt_keys ?? ["ctrl+c"]).filter((k) => k !== "escape")]
       : (cfg?.interrupt_keys ?? ["escape", "ctrl+c"]);
-    for (const k of keys) {
-      this.execHost(
-        hostName,
-        ["send-key", "-s", session.rex_session_id, "-b", session.rex_block_id, k],
-        { timeout: 3000 },
-      );
+
+    if (!isNonLocalEnv || !remoteStopConfirmed) {
+      let keySuccessCount = 0;
+      for (const k of keys) {
+        const kr = this.execHost(
+          hostName,
+          ["send-key", "-s", session.rex_session_id, "-b", session.rex_block_id, k],
+          { timeout: 3000 },
+        );
+        if (kr.status === 0) {
+          keySuccessCount++;
+        } else if (!this.isNotFoundError(kr)) {
+          interruptError = kr.stderr.trim() || kr.error || `send-key ${k} failed (exit ${kr.status})`;
+        }
+      }
+      allInterruptKeysFailed = keys.length > 0 && keySuccessCount === 0 && Boolean(interruptError);
     }
 
-    // For cloud/remote environments, verify whether the active remote turn actually acknowledged cancel
-    // before closing the local Rex TUI block. Never fabricate "stopped" if it remained working.
     const waitLimit = envConfig?.interrupt_wait_ms ?? 2500;
     if (isNonLocalEnv) {
-      remoteStopConfirmed = !wasWorking;
-      if (wasWorking) {
+      if (!remoteStopConfirmed && !allInterruptKeysFailed) {
         const deadline = Date.now() + waitLimit;
         while (Date.now() < deadline) {
           await Bun.sleep(250);
           const st = this.getBlockProgramStatus(session.rex_session_id, session.rex_block_id, hostName);
-          const proc = this.getBlockProcess(session.rex_session_id, session.rex_block_id, hostName);
           if (
-            !st.exists ||
-            st.state === "idle" ||
-            st.rawState === "done" ||
-            st.rawState === "error" ||
-            proc.status === "exited" ||
-            proc.status === "not_found"
+            this.isAffirmativelyIdleOsc(st) &&
+            (!staleIdleUpdatedAt || st.updatedAt !== staleIdleUpdatedAt)
           ) {
             remoteStopConfirmed = true;
             break;
+          }
+          if (st.status === "error") {
+            sawStatusError = true;
+            lastStatusError = st.error || "program_status query failed";
+            continue;
+          }
+          if (st.status === "not_found") {
+            // Local block disappeared without confirming Cloud stop
+            localExitedBeforeConfirm = true;
+            break;
+          }
+          const proc = this.getBlockProcess(session.rex_session_id, session.rex_block_id, hostName);
+          if (proc.status === "exited" || proc.status === "not_found") {
+            // Local CLI exited before Cloud confirmed stop -> NEVER treat as confirmed stop!
+            localExitedBeforeConfirm = true;
+            break;
+          }
+          if (proc.status === "error") {
+            sawStatusError = true;
+            lastStatusError = lastStatusError || proc.error || "process query failed";
           }
         }
       }
@@ -1660,12 +1854,30 @@ export class RexRuntime {
       };
     }
 
-    if (isNonLocalEnv && !remoteStopConfirmed) {
-      return {
-        ok: true,
-        outcome: "stop_unconfirmed",
-        error: `Local Rex block closed, but remote ${envConfig!.name} turn did not confirm stop within ${waitLimit}ms`,
-      };
+    if (isNonLocalEnv) {
+      if (allInterruptKeysFailed && !remoteStopConfirmed) {
+        return {
+          ok: false,
+          outcome: "stop_failed",
+          error: `Interrupt delivery failed (${interruptError}); local Rex block closed without stopping remote ${envConfig!.name}`,
+        };
+      }
+      if (!remoteStopConfirmed) {
+        if (sawStatusError) {
+          return {
+            ok: true,
+            outcome: "status_unavailable",
+            error: `Local Rex block closed, but remote ${envConfig!.name} stop status could not be observed (${lastStatusError || "timeout/disconnect"})`,
+          };
+        }
+        return {
+          ok: true,
+          outcome: "stop_unconfirmed",
+          error: localExitedBeforeConfirm
+            ? `Local CLI/Rex block exited before remote ${envConfig!.name} confirmed stop`
+            : `Local Rex block closed, but remote ${envConfig!.name} turn did not confirm stop within ${waitLimit}ms`,
+        };
+      }
     }
 
     return { ok: true, outcome: "stopped", ...(this.isNotFoundError(closeRes) ? { alreadyGone: true } : {}) };
@@ -1921,8 +2133,14 @@ console.log("__NEST_RES__" + JSON.stringify({
             const existing = this.store.getSessionByRexBlock(bid, hostName);
             if (existing) {
               this.watchSession(rsid, hostName);
+              const envCfg = this.environments.resolve(existing.environment);
+              const isNonLocalEnv = Boolean(envCfg && envCfg.kind !== "local");
               const nextState: SessionState | null = !proc.alive
-                ? "stopped"
+                ? isNonLocalEnv
+                  ? existing.state === "stopped" && existing.stop_outcome === "stopped"
+                    ? "stopped"
+                    : "unknown"
+                  : "stopped"
                 : st.state ?? (existing.state === "working" ? "unknown" : null);
               if (resumeCmd) {
                 this.store.updateSession(existing.id, { resume_command: resumeCmd }, "rex_sync");
@@ -1949,15 +2167,31 @@ console.log("__NEST_RES__" + JSON.stringify({
                         "rex_sync",
                       );
                     }
-                  } else if (existing.state !== nextState) {
-                    this.store.updateSession(
-                      existing.id,
-                      {
-                        state: nextState,
-                        ...(!proc.alive ? { state_reason: existing.state_reason || "exited" } : {}),
-                      },
-                      "rex_sync",
-                    );
+                  } else if (existing.state !== nextState || (!proc.alive && isNonLocalEnv && !existing.stop_outcome)) {
+                    if (!proc.alive && isNonLocalEnv && nextState === "unknown") {
+                      const outKind: StopOutcomeKind =
+                        existing.stop_outcome ?? (existing.state === "idle" ? "detached" : "stop_unconfirmed");
+                      this.store.updateSession(
+                        existing.id,
+                        {
+                          state: "unknown",
+                          stop_outcome: outKind,
+                          state_reason:
+                            existing.state_reason ||
+                            `${outKind}: local CLI exited; remote ${existing.environment} stop not confirmed`,
+                        },
+                        "rex_sync",
+                      );
+                    } else {
+                      this.store.updateSession(
+                        existing.id,
+                        {
+                          state: nextState,
+                          ...(!proc.alive ? { state_reason: existing.state_reason || "exited", stop_outcome: "stopped" } : {}),
+                        },
+                        "rex_sync",
+                      );
+                    }
                   }
                 }
               }

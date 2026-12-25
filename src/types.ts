@@ -4,13 +4,49 @@ export type SessionState = "working" | "idle" | "blocked" | "unknown" | "stopped
 export type BlockedKind = "permission" | "question" | "auth" | "quota" | "error" | "other";
 export type HostStatus = "online" | "offline";
 export type EnvironmentKind = "local" | "cloud" | "remote";
-export type StopOutcomeKind = "stopped" | "detached" | "stop_unconfirmed" | "stop_failed";
+export type StopOutcomeKind =
+  | "stopped"
+  | "detached"
+  | "stop_unconfirmed"
+  | "status_unavailable"
+  | "stop_failed";
 export type TrustTier = "human" | "standard" | "untrusted";
 
 export interface SessionStopResult {
   session_id: string;
   outcome: StopOutcomeKind;
   reason?: string;
+}
+
+export interface PublicEnvironmentView {
+  name: string;
+  kind: EnvironmentKind;
+  env_id?: string | null;
+  harnesses?: string[];
+  nest_url?: string;
+  nest_bin?: string;
+  interrupt_wait_ms?: number;
+  description?: string;
+  has_env_secret: boolean;
+}
+
+export interface PublicHarnessView {
+  name: string;
+  provider?: string;
+  start_cmd: string[];
+  resume_cmd?: string[];
+  resume_last_cmd?: string[];
+  model_args?: string[];
+  osc7501?: boolean;
+  startup_timeout_ms?: number;
+  startup_delay_ms?: number;
+  send_cooldown_ms?: number;
+  working_delivery?: "defer" | "send";
+  submit_key?: string;
+  interrupt_keys?: string[];
+  app_names?: string[];
+  env_keys?: string[];
+  env_modes?: Record<string, HarnessEnvMode>;
 }
 
 export interface EnvironmentConfig {
@@ -146,6 +182,7 @@ export interface SessionRecord {
   state: SessionState;
   blocked_kind: BlockedKind | null;
   state_reason: string | null;
+  stop_outcome: StopOutcomeKind | null;
   trust_tier: TrustTier;
   created_by: string;
   spawn_depth: number;

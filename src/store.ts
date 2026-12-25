@@ -16,6 +16,7 @@ import type {
   SessionRecord,
   SessionState,
   SessionTransport,
+  StopOutcomeKind,
   SubscriptionRecord,
   TopicRecord,
   TrustTier,
@@ -136,6 +137,7 @@ export class NestStore {
         state TEXT NOT NULL DEFAULT 'idle',
         blocked_kind TEXT,
         state_reason TEXT,
+        stop_outcome TEXT,
         trust_tier TEXT NOT NULL DEFAULT 'standard',
         created_by TEXT NOT NULL DEFAULT 'human',
         spawn_depth INTEGER NOT NULL DEFAULT 0,
@@ -258,6 +260,7 @@ export class NestStore {
     if (!cols.has("host")) this.db.exec(`ALTER TABLE sessions ADD COLUMN host TEXT NOT NULL DEFAULT 'local'`);
     if (!cols.has("environment")) this.db.exec(`ALTER TABLE sessions ADD COLUMN environment TEXT NOT NULL DEFAULT 'local'`);
     if (!cols.has("resume_command_json")) this.db.exec(`ALTER TABLE sessions ADD COLUMN resume_command_json TEXT`);
+    if (!cols.has("stop_outcome")) this.db.exec(`ALTER TABLE sessions ADD COLUMN stop_outcome TEXT`);
     if (!cols.has("provider")) this.db.exec(`ALTER TABLE sessions ADD COLUMN provider TEXT`);
     if (!cols.has("blocked_kind")) this.db.exec(`ALTER TABLE sessions ADD COLUMN blocked_kind TEXT`);
     if (!cols.has("state_reason")) this.db.exec(`ALTER TABLE sessions ADD COLUMN state_reason TEXT`);
@@ -803,6 +806,7 @@ export class NestStore {
       provider: string | null;
       blocked_kind: BlockedKind | null;
       state_reason: string | null;
+      stop_outcome: StopOutcomeKind | null;
       native_id: string | null;
       resume_command: string[] | null;
       rex_session_id: string | null;
@@ -828,19 +832,23 @@ export class NestStore {
         patch.resume_command !== undefined ? patch.resume_command : cur.resume_command;
       const nextProvider = patch.provider !== undefined ? patch.provider : cur.provider;
 
-      // Auto-clear blocked_kind / state_reason when leaving blocked/stopped unless explicitly supplied
+      // Auto-clear blocked_kind / state_reason / stop_outcome when returning to active work/idle
       let nextBlockedKind: BlockedKind | null =
         patch.blocked_kind !== undefined ? patch.blocked_kind : cur.blocked_kind;
       let nextStateReason: string | null =
         patch.state_reason !== undefined ? patch.state_reason : cur.state_reason;
+      let nextStopOutcome: StopOutcomeKind | null =
+        patch.stop_outcome !== undefined ? patch.stop_outcome : cur.stop_outcome;
       if (patch.state && patch.state !== "blocked" && patch.blocked_kind === undefined) {
         nextBlockedKind = null;
       }
-      if (patch.state === "working" && patch.state_reason === undefined) {
-        nextStateReason = null;
+      if (patch.state === "working") {
+        if (patch.state_reason === undefined) nextStateReason = null;
+        if (patch.stop_outcome === undefined) nextStopOutcome = null;
       }
-      if (patch.state === "idle" && cur.state === "working" && patch.state_reason === undefined) {
-        nextStateReason = null;
+      if (patch.state === "idle") {
+        if (cur.state === "working" && patch.state_reason === undefined) nextStateReason = null;
+        if (patch.stop_outcome === undefined) nextStopOutcome = null;
       }
 
       const activityMoved =
@@ -853,7 +861,7 @@ export class NestStore {
         .query(
           `UPDATE sessions SET
             description = ?, state = ?, provider = ?, blocked_kind = ?, state_reason = ?,
-            native_id = ?, resume_command_json = ?, rex_session_id = ?,
+            stop_outcome = ?, native_id = ?, resume_command_json = ?, rex_session_id = ?,
             rex_block_id = ?, cwd = ?, model = ?, group_id = ?,
             transport = ?, mode = ?, last_activity_at = ?, updated_at = ?
            WHERE id = ?`,
@@ -864,6 +872,7 @@ export class NestStore {
           nextProvider,
           nextBlockedKind,
           nextStateReason,
+          nextStopOutcome,
           patch.native_id !== undefined ? patch.native_id : cur.native_id,
           nextResumeCmd ? JSON.stringify(nextResumeCmd) : null,
           patch.rex_session_id !== undefined ? patch.rex_session_id : cur.rex_session_id,
@@ -950,6 +959,7 @@ export class NestStore {
       state: r.state as SessionState,
       blocked_kind: r.blocked_kind ? (String(r.blocked_kind) as BlockedKind) : null,
       state_reason: r.state_reason ? String(r.state_reason) : null,
+      stop_outcome: r.stop_outcome ? (String(r.stop_outcome) as StopOutcomeKind) : null,
       trust_tier: r.trust_tier as TrustTier,
       created_by: String(r.created_by ?? "human"),
       spawn_depth: Number(r.spawn_depth ?? 0),

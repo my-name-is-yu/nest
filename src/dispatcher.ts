@@ -107,6 +107,9 @@ export class Dispatcher {
             if (meta?.stateReason !== undefined && meta.stateReason !== cur.state_reason) {
               patch.state_reason = meta.stateReason;
             }
+            if (meta?.stopOutcome !== undefined && meta.stopOutcome !== cur.stop_outcome) {
+              patch.stop_outcome = meta.stopOutcome;
+            }
             if (Object.keys(patch).length > 0) {
               this.store.updateSession(sessionId, patch, source);
             }
@@ -625,6 +628,7 @@ export class Dispatcher {
     stopped: string[];
     detached: string[];
     unconfirmed: { session_id: string; reason: string }[];
+    status_unavailable: { session_id: string; reason: string }[];
     failed: { session_id: string; error: string }[];
     stop_results: SessionStopResult[];
   }> {
@@ -632,6 +636,7 @@ export class Dispatcher {
     const stopped: string[] = [];
     const detached: string[] = [];
     const unconfirmed: { session_id: string; reason: string }[] = [];
+    const statusUnavailable: { session_id: string; reason: string }[] = [];
     const failed: { session_id: string; error: string }[] = [];
     const stopResults: SessionStopResult[] = [];
 
@@ -661,40 +666,75 @@ export class Dispatcher {
 
       const cur = this.store.getSession(s.id);
       if (outcome === "stopped") {
-        if (cur && cur.state !== "retired" && cur.state !== "stopped") {
+        if (cur && cur.state !== "retired" && (cur.state !== "stopped" || cur.stop_outcome !== "stopped")) {
           this.store.updateSession(
             s.id,
-            { state: "stopped", blocked_kind: null, state_reason: `group stopped: ${reason}` },
+            {
+              state: "stopped",
+              stop_outcome: "stopped",
+              blocked_kind: null,
+              state_reason: `group stopped: ${reason}`,
+            },
             "system",
           );
         }
         stopped.push(s.id);
       } else if (outcome === "detached") {
+        const dReason = errMsg?.startsWith("detached:")
+          ? errMsg
+          : `detached: local Rex block closed (${reason})`;
         if (cur && cur.state !== "retired") {
           this.store.updateSession(
             s.id,
             {
               state: "unknown",
+              stop_outcome: "detached",
               rex_session_id: null,
               rex_block_id: null,
               blocked_kind: null,
-              state_reason: `detached: local Rex block closed (${reason})`,
+              state_reason: dReason,
             },
             "system",
           );
         }
         detached.push(s.id);
-      } else if (outcome === "stop_unconfirmed") {
-        const uReason = errMsg || "local Rex block closed without remote stop confirmation";
+      } else if (outcome === "status_unavailable") {
+        const sReason = errMsg?.startsWith("status_unavailable:")
+          ? errMsg
+          : `status_unavailable: ${errMsg || "status could not be observed (timeout/disconnect)"}`;
         if (cur && cur.state !== "retired") {
           this.store.updateSession(
             s.id,
             {
               state: "unknown",
+              stop_outcome: "status_unavailable",
               rex_session_id: null,
               rex_block_id: null,
               blocked_kind: null,
-              state_reason: `stop_unconfirmed: ${uReason}`,
+              state_reason: sReason,
+            },
+            "system",
+          );
+        }
+        statusUnavailable.push({ session_id: s.id, reason: sReason });
+        this.store.emitRawEvent("session.stop_status_unavailable", "system", groupId, {
+          session_id: s.id,
+          reason: sReason,
+        });
+      } else if (outcome === "stop_unconfirmed") {
+        const uReason = errMsg?.startsWith("stop_unconfirmed:")
+          ? errMsg
+          : `stop_unconfirmed: ${errMsg || "local Rex block closed without remote stop confirmation"}`;
+        if (cur && cur.state !== "retired") {
+          this.store.updateSession(
+            s.id,
+            {
+              state: "unknown",
+              stop_outcome: "stop_unconfirmed",
+              rex_session_id: null,
+              rex_block_id: null,
+              blocked_kind: null,
+              state_reason: uReason,
             },
             "system",
           );
@@ -706,6 +746,16 @@ export class Dispatcher {
         });
       } else {
         const failReason = errMsg || "stop failed";
+        if (cur && cur.state !== "retired") {
+          this.store.updateSession(
+            s.id,
+            {
+              stop_outcome: "stop_failed",
+              state_reason: `stop_failed: ${failReason}`,
+            },
+            "system",
+          );
+        }
         failed.push({ session_id: s.id, error: failReason });
         this.store.emitRawEvent("session.stop_failed", "system", groupId, {
           session_id: s.id,
@@ -713,7 +763,14 @@ export class Dispatcher {
         });
       }
     }
-    return { stopped, detached, unconfirmed, failed, stop_results: stopResults };
+    return {
+      stopped,
+      detached,
+      unconfirmed,
+      status_unavailable: statusUnavailable,
+      failed,
+      stop_results: stopResults,
+    };
   }
 
   async stopGroup(groupId: string, reason = "manual", opts?: { detachOnly?: boolean }) {
@@ -724,6 +781,7 @@ export class Dispatcher {
       stopped_sessions: outcome.stopped,
       detached_sessions: outcome.detached,
       unconfirmed_sessions: outcome.unconfirmed,
+      status_unavailable_sessions: outcome.status_unavailable,
       failed_sessions: outcome.failed,
       stop_results: outcome.stop_results,
     };
@@ -734,12 +792,14 @@ export class Dispatcher {
     const stopped: string[] = [];
     const detached: { group_id: string; session_id: string }[] = [];
     const unconfirmed: { group_id: string; session_id: string; reason: string }[] = [];
+    const statusUnavailable: { group_id: string; session_id: string; reason: string }[] = [];
     const failed: { group_id: string; session_id: string; error: string }[] = [];
     for (const g of groups) {
       const r = await this.stopGroup(g.id, reason);
       stopped.push(g.id);
       for (const sid of r.detached_sessions) detached.push({ group_id: g.id, session_id: sid });
       for (const u of r.unconfirmed_sessions) unconfirmed.push({ group_id: g.id, ...u });
+      for (const su of r.status_unavailable_sessions) statusUnavailable.push({ group_id: g.id, ...su });
       for (const f of r.failed_sessions) {
         failed.push({ group_id: g.id, ...f });
       }
@@ -748,6 +808,7 @@ export class Dispatcher {
       stopped_groups: stopped,
       detached_sessions: detached,
       unconfirmed_sessions: unconfirmed,
+      status_unavailable_sessions: statusUnavailable,
       failed_sessions: failed,
     };
   }

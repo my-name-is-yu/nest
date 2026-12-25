@@ -1,6 +1,48 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
-import type { EnvironmentConfig, HarnessConfig, SessionRecord } from "./types.ts";
+import type { EnvironmentConfig, HarnessConfig, HarnessEnvMode, PublicHarnessView, SessionRecord } from "./types.ts";
+
+/**
+ * Strict public allowlist projection for HarnessConfig.
+ * Never exposes raw `env` secret values or unrecognized future credential fields;
+ * reports only `env_keys` (variable names) alongside non-secret harness specs.
+ */
+export function toPublicHarness(cfg: HarnessConfig): PublicHarnessView {
+  const envKeys = cfg.env ? Object.keys(cfg.env).sort() : undefined;
+  let publicEnvModes: Record<string, HarnessEnvMode> | undefined;
+  if (cfg.env_modes) {
+    publicEnvModes = {};
+    for (const [k, m] of Object.entries(cfg.env_modes)) {
+      if (!m || !Array.isArray(m.start_cmd)) continue;
+      publicEnvModes[k] = {
+        start_cmd: [...m.start_cmd],
+        ...(m.resume_cmd ? { resume_cmd: [...m.resume_cmd] } : {}),
+        ...(m.resume_last_cmd ? { resume_last_cmd: [...m.resume_last_cmd] } : {}),
+        ...(m.env_id_args ? { env_id_args: [...m.env_id_args] } : {}),
+        ...(m.model_args ? { model_args: [...m.model_args] } : {}),
+        ...(m.startup_timeout_ms !== undefined ? { startup_timeout_ms: m.startup_timeout_ms } : {}),
+      };
+    }
+  }
+  return {
+    name: cfg.name,
+    ...(cfg.provider ? { provider: cfg.provider } : {}),
+    start_cmd: [...cfg.start_cmd],
+    ...(cfg.resume_cmd ? { resume_cmd: [...cfg.resume_cmd] } : {}),
+    ...(cfg.resume_last_cmd ? { resume_last_cmd: [...cfg.resume_last_cmd] } : {}),
+    ...(cfg.model_args ? { model_args: [...cfg.model_args] } : {}),
+    ...(cfg.osc7501 !== undefined ? { osc7501: cfg.osc7501 } : {}),
+    ...(cfg.startup_timeout_ms !== undefined ? { startup_timeout_ms: cfg.startup_timeout_ms } : {}),
+    ...(cfg.startup_delay_ms !== undefined ? { startup_delay_ms: cfg.startup_delay_ms } : {}),
+    ...(cfg.send_cooldown_ms !== undefined ? { send_cooldown_ms: cfg.send_cooldown_ms } : {}),
+    ...(cfg.working_delivery ? { working_delivery: cfg.working_delivery } : {}),
+    ...(cfg.submit_key ? { submit_key: cfg.submit_key } : {}),
+    ...(cfg.interrupt_keys ? { interrupt_keys: [...cfg.interrupt_keys] } : {}),
+    ...(cfg.app_names ? { app_names: [...cfg.app_names] } : {}),
+    ...(envKeys && envKeys.length > 0 ? { env_keys: envKeys } : {}),
+    ...(publicEnvModes ? { env_modes: publicEnvModes } : {}),
+  };
+}
 
 export class ResumeUnavailableError extends Error {
   readonly code = "resume_unavailable";
@@ -156,7 +198,8 @@ export class HarnessRegistry {
         >;
         this.merge(raw);
       } catch (err) {
-        console.error(`Warning: failed to load ${this.configPath}:`, err);
+        const msg = err instanceof Error ? err.message : "invalid JSON";
+        console.error(`Warning: failed to load ${this.configPath}: ${msg}`);
       }
     }
     if (extra) this.merge(extra);
@@ -190,8 +233,14 @@ export class HarnessRegistry {
     return this.configs.get(name.trim().toLowerCase()) ?? null;
   }
 
+  /** Internal full config list (server-internal ONLY; never serialize directly to external APIs). */
   list(): HarnessConfig[] {
     return [...this.configs.values()];
+  }
+
+  /** Safe allowlisted public projection suitable for HTTP APIs, CLI, and UI. */
+  listPublic(): PublicHarnessView[] {
+    return [...this.configs.values()].map(toPublicHarness);
   }
 
   matchByAppName(app?: string | null, procName?: string | null): HarnessConfig | null {

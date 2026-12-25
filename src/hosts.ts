@@ -39,7 +39,8 @@ export class HostRegistry {
         >;
         this.merge(raw);
       } catch (err) {
-        console.error(`Warning: failed to load ${this.configPath}:`, err);
+        const msg = err instanceof Error ? err.message : "invalid JSON";
+        console.error(`Warning: failed to load ${this.configPath}: ${msg}`);
       }
     }
     if (extra) this.merge(extra);

@@ -281,7 +281,11 @@ async function main() {
     const sessions = (d.sessions as Record<string, unknown>[]) || [];
     if (sessions.length === 0) return console.log("No sessions registered.");
     for (const s of sessions) {
-      const stateLabel = s.blocked_kind ? `${s.state}:${s.blocked_kind}` : String(s.state);
+      const stateLabel = s.blocked_kind
+        ? `${s.state}:${s.blocked_kind}`
+        : s.state === "unknown" && s.stop_outcome
+          ? `${s.state}:${s.stop_outcome}`
+          : String(s.state);
       const hostLabel = s.host_status === "offline" ? `${s.host}(offline)` : String(s.host || "local");
       const envPart = s.environment && s.environment !== "local" ? ` env=${s.environment}` : "";
       const provPart = s.provider ? `(${s.provider})` : "";
@@ -321,8 +325,9 @@ async function main() {
     for (const e of (d.environments as Record<string, unknown>[]) || []) {
       const harnesses = Array.isArray(e.harnesses) && e.harnesses.length ? (e.harnesses as string[]).join(",") : "all";
       const idPart = e.env_id ? ` env_id=${e.env_id}` : "";
+      const secPart = e.has_env_secret ? " secret=configured" : "";
       console.log(
-        `${String(e.name).padEnd(18)} kind=${String(e.kind).padEnd(7)} harnesses=${harnesses.padEnd(10)}${idPart}  ${e.description || ""}`,
+        `${String(e.name).padEnd(18)} kind=${String(e.kind).padEnd(7)} harnesses=${harnesses.padEnd(10)}${idPart}${secPart}  ${e.description || ""}`,
       );
     }
     return;

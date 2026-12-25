@@ -48,6 +48,7 @@ function makeDummySession(overrides: Partial<SessionRecord>): SessionRecord {
     state: "idle",
     blocked_kind: null,
     state_reason: null,
+    stop_outcome: null,
     trust_tier: "standard",
     created_by: "human",
     spawn_depth: 0,
@@ -71,6 +72,8 @@ class CloudMockRexRunner implements RexRunner {
   statusPollsAfterInterrupt = 0;
   interruptStarted = false;
   ignoreInterrupts = false;
+  timeoutProgramStatusOnInterrupt = false;
+  exitLocalCliOnInterrupt = false;
   seq = 0;
 
   execSync(args: string[], opts?: { timeout?: number; input?: string }): RexExecResult {
@@ -130,6 +133,13 @@ class CloudMockRexRunner implements RexRunner {
       const blk = this.blocks.get(bid);
       if (!blk) return { status: 3, stdout: "", stderr: `Error: block target "${bid}" not found` };
       if (method === "program_status") {
+        if (this.interruptStarted && this.timeoutProgramStatusOnInterrupt) {
+          return { status: 1, stdout: "", stderr: "context deadline exceeded", timedOut: true };
+        }
+        if (this.interruptStarted && this.exitLocalCliOnInterrupt) {
+          blk.alive = false;
+          return { status: 0, stdout: JSON.stringify({ records: [{ state: "working", app: "codex", updated_at: blk.updatedAt }] }), stderr: "" };
+        }
         if (this.interruptStarted && !this.ignoreInterrupts) {
           this.statusPollsAfterInterrupt++;
           // Simulate Cloud turn taking 2 poll ticks (~500ms) after Escape+Ctrl-C to finish cancelling
@@ -706,6 +716,433 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       srv2.stop(true);
       disp2.stop();
       store2.close();
+      store.close();
+    }
+  });
+
+  test("Regression Review #1: Cloud stop never reports stopped on program_status timeout, local CLI exit, re-run group stop, stop-all, or daemon restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nest-cloud-stop-exact-"));
+    cleanupDirs.push(dir);
+    const paths = getNestPaths(dir);
+    const adminToken = ensureAdminToken(paths);
+    const store = new NestStore(paths.dbPath);
+    const runner = new CloudMockRexRunner();
+
+    const makeDispatcher = (s: NestStore, r: CloudMockRexRunner) => {
+      const d = new Dispatcher(s, paths, "http://127.0.0.1:0", "/usr/local/bin/nest", {
+        rexRunner: r,
+        publicNestUrl: "https://yumac-mini.tail940ec4.ts.net:8445",
+        extraEnvironments: {
+          "cloud:fast-timeout": {
+            kind: "cloud",
+            env_id: "env_fast",
+            interrupt_wait_ms: 350,
+          },
+        },
+      });
+      (d.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).submitDelayMs = 0;
+      (d.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).verifySubmitDelayMs = 0;
+      return d;
+    };
+
+    const disp1 = makeDispatcher(store, runner);
+    await disp1.start();
+    const srv1 = createNestServer({
+      store,
+      dispatcher: disp1,
+      paths,
+      adminToken,
+      host: "127.0.0.1",
+      port: 0,
+    });
+    const base1 = `http://127.0.0.1:${srv1.port}`;
+    const headers = { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" };
+
+    try {
+      // Case 1①: Cloud ignores interrupt AND program_status times out -> MUST be status_unavailable, NEVER stopped!
+      await fetch(`${base1}/api/sessions/spawn`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          id: "cloud-timeout",
+          group_id: "g-timeout",
+          harness: "codex",
+          environment: "cloud:fast-timeout",
+          prompt: "long job",
+        }),
+      });
+      runner.timeoutProgramStatusOnInterrupt = true;
+      const toResp = await fetch(`${base1}/api/groups/g-timeout/stop`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ reason: "timeout-stop" }),
+      });
+      expect(toResp.status).toBe(200);
+      const toData = (await toResp.json()) as {
+        stopped_sessions: string[];
+        status_unavailable_sessions?: { session_id: string; reason: string }[];
+        stop_results: { session_id: string; outcome: string }[];
+      };
+      expect(toData.stopped_sessions).not.toContain("cloud-timeout");
+      expect(toData.stop_results.find((x) => x.session_id === "cloud-timeout")?.outcome).toBe("status_unavailable");
+      expect(toData.status_unavailable_sessions?.map((x) => x.session_id)).toEqual(["cloud-timeout"]);
+      expect(store.getSession("cloud-timeout")?.state).toBe("unknown");
+      expect(store.getSession("cloud-timeout")?.stop_outcome).toBe("status_unavailable");
+      runner.timeoutProgramStatusOnInterrupt = false;
+      runner.interruptStarted = false;
+
+      // Case 1③: Local CLI exits during interrupt BEFORE Cloud confirms idle/done -> MUST be stop_unconfirmed, NEVER stopped!
+      await fetch(`${base1}/api/sessions/spawn`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          id: "cloud-cli-exit",
+          group_id: "g-cli-exit",
+          harness: "codex",
+          environment: "cloud:fast-timeout",
+          prompt: "local cli dies",
+        }),
+      });
+      runner.exitLocalCliOnInterrupt = true;
+      const exitStopResp = await fetch(`${base1}/api/groups/g-cli-exit/stop`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ reason: "cli-exit-stop" }),
+      });
+      const exitStopData = (await exitStopResp.json()) as {
+        stopped_sessions: string[];
+        unconfirmed_sessions: { session_id: string }[];
+        stop_results: { session_id: string; outcome: string }[];
+      };
+      expect(exitStopData.stopped_sessions).not.toContain("cloud-cli-exit");
+      expect(exitStopData.unconfirmed_sessions.map((x) => x.session_id)).toEqual(["cloud-cli-exit"]);
+      expect(exitStopData.stop_results[0].outcome).toBe("stop_unconfirmed");
+      expect(store.getSession("cloud-cli-exit")?.state).toBe("unknown");
+      runner.exitLocalCliOnInterrupt = false;
+      runner.interruptStarted = false;
+
+      // Case 1④: rex_exit event on an active Cloud session MUST NOT mark state="stopped"!
+      const spEv = await fetch(`${base1}/api/sessions/spawn`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          id: "cloud-rex-exit-ev",
+          group_id: "g-ev",
+          harness: "codex",
+          environment: "cloud:fast-timeout",
+          prompt: "local tui crashes",
+        }),
+      });
+      const spEvData = (await spEv.json()) as { session: SessionRecord };
+      disp1.rex.handleRexEventLine(
+        JSON.stringify({
+          type: "session_event",
+          payload: {
+            session_id: spEvData.session.rex_session_id,
+            event: {
+              type: "block_event",
+              payload: {
+                block_id: spEvData.session.rex_block_id,
+                name: "child_exited",
+                payload: { exit_code: 1 },
+              },
+            },
+          },
+        }),
+        "local",
+      );
+      expect(store.getSession("cloud-rex-exit-ev")?.state).toBe("unknown");
+      expect(store.getSession("cloud-rex-exit-ev")?.stop_outcome).toBe("stop_unconfirmed");
+
+      // Case 1⑤: Stale pre-submit OSC "idle" while session.state === "working" MUST NOT be mistaken for confirmed stop!
+      const spStale = await fetch(`${base1}/api/sessions/spawn`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          id: "cloud-stale-idle",
+          group_id: "g-stale",
+          harness: "codex",
+          environment: "cloud:fast-timeout",
+          prompt: "cloud container still initializing",
+        }),
+      });
+      const spStaleData = (await spStale.json()) as { session: SessionRecord };
+      // Simulate OSC still showing stale pre-submit "idle" while Nest knows a turn is in flight
+      const staleBlk = runner.blocks.get(spStaleData.session.rex_block_id!)!;
+      staleBlk.oscState = "idle";
+      runner.ignoreInterrupts = true;
+      const staleStop = (await (
+        await fetch(`${base1}/api/groups/g-stale/stop`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ reason: "stale-idle-stop" }),
+        })
+      ).json()) as { stopped_sessions: string[]; unconfirmed_sessions: { session_id: string }[] };
+      expect(staleStop.stopped_sessions).toEqual([]);
+      expect(staleStop.unconfirmed_sessions.map((x) => x.session_id)).toEqual(["cloud-stale-idle"]);
+      runner.ignoreInterrupts = false;
+      runner.interruptStarted = false;
+
+      // Case 1②: stop_unconfirmed and detached MUST stay preserved across re-running group stop, stop-all, AND Daemon restart!
+      await fetch(`${base1}/api/sessions/spawn`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          id: "cloud-unconf",
+          group_id: "g-rerun",
+          harness: "codex",
+          environment: "cloud:fast-timeout",
+          prompt: "ignores interrupt",
+        }),
+      });
+      runner.ignoreInterrupts = true;
+      const firstStop = (await (
+        await fetch(`${base1}/api/groups/g-rerun/stop`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ reason: "first-stop" }),
+        })
+      ).json()) as { stopped_sessions: string[]; unconfirmed_sessions: { session_id: string }[] };
+      expect(firstStop.stopped_sessions).toEqual([]);
+      expect(firstStop.unconfirmed_sessions.map((x) => x.session_id)).toEqual(["cloud-unconf"]);
+      runner.ignoreInterrupts = false;
+      runner.interruptStarted = false;
+
+      // Also create a detached Cloud session
+      await fetch(`${base1}/api/sessions/spawn`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          id: "cloud-detached",
+          group_id: "g-det2",
+          harness: "codex",
+          environment: "cloud:fast-timeout",
+          prompt: "detach me",
+        }),
+      });
+      const detStop = (await (
+        await fetch(`${base1}/api/groups/g-det2/stop`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ reason: "detach", detach_only: true }),
+        })
+      ).json()) as { detached_sessions: string[]; stopped_sessions: string[] };
+      expect(detStop.detached_sessions).toEqual(["cloud-detached"]);
+      expect(detStop.stopped_sessions).toEqual([]);
+
+      // Re-run group stop immediately (rex_block_id is now null!) -> MUST NOT become stopped!
+      const secondStop = (await (
+        await fetch(`${base1}/api/groups/g-rerun/stop`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ reason: "second-stop" }),
+        })
+      ).json()) as { stopped_sessions: string[]; unconfirmed_sessions: { session_id: string }[] };
+      expect(secondStop.stopped_sessions).toEqual([]);
+      expect(secondStop.unconfirmed_sessions.map((x) => x.session_id)).toEqual(["cloud-unconf"]);
+      expect(store.getSession("cloud-unconf")?.state).toBe("unknown");
+      expect(store.getSession("cloud-unconf")?.stop_outcome).toBe("stop_unconfirmed");
+
+      // Re-run group stop on detached group -> MUST stay detached, NOT stopped!
+      const secondDet = (await (
+        await fetch(`${base1}/api/groups/g-det2/stop`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ reason: "second-stop-after-detach" }),
+        })
+      ).json()) as { stopped_sessions: string[]; detached_sessions: string[] };
+      expect(secondDet.stopped_sessions).toEqual([]);
+      expect(secondDet.detached_sessions).toEqual(["cloud-detached"]);
+      expect(store.getSession("cloud-detached")?.state).toBe("unknown");
+      expect(store.getSession("cloud-detached")?.stop_outcome).toBe("detached");
+    } finally {
+      srv1.stop(true);
+      disp1.stop();
+      store.close();
+    }
+
+    // Simulate FULL Daemon restart against the same SQLite DB + run stop-all and group stop!
+    const storeRestarted = new NestStore(paths.dbPath);
+    const runner2 = new CloudMockRexRunner();
+    const disp2 = makeDispatcher(storeRestarted, runner2);
+    await disp2.start();
+    const srv2 = createNestServer({
+      store: storeRestarted,
+      dispatcher: disp2,
+      paths,
+      adminToken,
+      host: "127.0.0.1",
+      port: 0,
+    });
+    const base2 = `http://127.0.0.1:${srv2.port}`;
+    try {
+      const stopAllResp = (await (
+        await fetch(`${base2}/api/stop-all`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ reason: "after-restart" }),
+        })
+      ).json()) as {
+        detached_sessions: { session_id: string }[];
+        unconfirmed_sessions: { session_id: string }[];
+        status_unavailable_sessions?: { session_id: string }[];
+      };
+      expect(stopAllResp.unconfirmed_sessions.map((x) => x.session_id)).toContain("cloud-unconf");
+      expect(stopAllResp.unconfirmed_sessions.map((x) => x.session_id)).toContain("cloud-cli-exit");
+      expect(stopAllResp.detached_sessions.map((x) => x.session_id)).toContain("cloud-detached");
+      expect(stopAllResp.status_unavailable_sessions?.map((x) => x.session_id)).toContain("cloud-timeout");
+
+      expect(storeRestarted.getSession("cloud-unconf")?.state).toBe("unknown");
+      expect(storeRestarted.getSession("cloud-detached")?.state).toBe("unknown");
+      expect(storeRestarted.getSession("cloud-timeout")?.state).toBe("unknown");
+    } finally {
+      srv2.stop(true);
+      disp2.stop();
+      storeRestarted.close();
+    }
+  });
+
+  test("Regression Review #2: Secret fields in environments.json & harnesses.json (including unknown future secret keys) NEVER leak via API, Web UI, events, or CLI", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nest-secret-redact-"));
+    cleanupDirs.push(dir);
+    const paths = getNestPaths(dir);
+    const adminToken = ensureAdminToken(paths);
+
+    // Write environments.json with env_secret AND arbitrary future secret keys!
+    writeFileSync(
+      paths.environmentsPath,
+      JSON.stringify({
+        "cloud:vault": {
+          kind: "cloud",
+          env_id: "env_vault_1",
+          nest_url: "https://yumac-mini.tail940ec4.ts.net:8445",
+          env_secret: "SUPER-SECRET-ENV-999",
+          vpn_auth_key: "tskey-auth-FUTURE-SECRET-777",
+          custom_api_token: "sk-FUTURE-SECRET-888",
+          description: "Secret-protected cloud env",
+        },
+      }),
+    );
+    writeFileSync(
+      paths.harnessesPath,
+      JSON.stringify({
+        "secret-agent": {
+          start_cmd: ["echo", "hi"],
+          provider: "custom",
+          env: {
+            SECRET_API_KEY: "HARNESS-ENV-SECRET-555",
+          },
+          env_modes: {
+            cloud: {
+              start_cmd: ["echo", "cloud"],
+              future_cloud_token: "CLOUD-MODE-SECRET-444",
+            },
+          },
+        },
+      }),
+    );
+
+    const store = new NestStore(paths.dbPath);
+    const runner = new CloudMockRexRunner();
+    const disp = new Dispatcher(store, paths, "http://127.0.0.1:0", "/usr/local/bin/nest", {
+      rexRunner: runner,
+    });
+    (disp.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).submitDelayMs = 0;
+    (disp.rex as unknown as { submitDelayMs: number; verifySubmitDelayMs: number }).verifySubmitDelayMs = 0;
+    await disp.start();
+
+    const srv = createNestServer({
+      store,
+      dispatcher: disp,
+      paths,
+      adminToken,
+      host: "127.0.0.1",
+      port: 0,
+    });
+    const base = `http://127.0.0.1:${srv.port}`;
+    const headers = { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" };
+
+    try {
+      // Spawn a session in cloud:vault so sessions/events/UI are all populated
+      const sp = await fetch(`${base}/api/sessions/spawn`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          id: "vault-1",
+          group_id: "g-vault",
+          harness: "codex",
+          environment: "cloud:vault",
+          prompt: "hello vault",
+        }),
+      });
+      expect(sp.status).toBe(201);
+
+      const endpoints = [
+        "/api/environments",
+        "/api/harnesses",
+        "/api/hosts",
+        "/api/sessions",
+        "/api/events",
+        "/",
+      ];
+      const forbidden = [
+        "SUPER-SECRET-ENV-999",
+        "tskey-auth-FUTURE-SECRET-777",
+        "sk-FUTURE-SECRET-888",
+        "HARNESS-ENV-SECRET-555",
+        "CLOUD-MODE-SECRET-444",
+      ];
+
+      for (const ep of endpoints) {
+        const res = await fetch(`${base}${ep}`, { headers });
+        expect(res.status).toBe(200);
+        const bodyText = await res.text();
+        for (const secret of forbidden) {
+          expect(bodyText).not.toContain(secret);
+        }
+      }
+
+      // Verify GET /api/environments uses strict allowlist + exposes only boolean has_env_secret
+      const envJson = (await (await fetch(`${base}/api/environments`, { headers })).json()) as {
+        environments: Record<string, unknown>[];
+      };
+      const vault = envJson.environments.find((e) => e.name === "cloud:vault")!;
+      expect(vault).toBeTruthy();
+      expect(vault.has_env_secret).toBe(true);
+      expect("env_secret" in vault).toBe(false);
+      expect("vpn_auth_key" in vault).toBe(false);
+      expect("custom_api_token" in vault).toBe(false);
+
+      const localEnv = envJson.environments.find((e) => e.name === "local")!;
+      expect(localEnv.has_env_secret).toBe(false);
+
+      // Verify GET /api/harnesses exposes env_keys (names only), NOT raw env secret values
+      const hJson = (await (await fetch(`${base}/api/harnesses`, { headers })).json()) as {
+        harnesses: Record<string, unknown>[];
+      };
+      const secAgent = hJson.harnesses.find((h) => h.name === "secret-agent")!;
+      expect(secAgent).toBeTruthy();
+      expect("env" in secAgent).toBe(false);
+      expect(secAgent.env_keys).toEqual(["SECRET_API_KEY"]);
+
+      // Verify internal claim check STILL enforces env_secret server-side!
+      const claimCode = runner.sentInputs[0].text.match(/claim=(nest_claim_[0-9a-f]+)/)?.[1]!;
+      expect(claimCode).toBeTruthy();
+      const missingSec = await fetch(`${base}/api/auth/claim`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: claimCode }),
+      });
+      expect(missingSec.status).toBe(401);
+      const validSec = await fetch(`${base}/api/auth/claim`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Nest-Env-Secret": "SUPER-SECRET-ENV-999" },
+        body: JSON.stringify({ code: claimCode }),
+      });
+      expect(validSec.status).toBe(200);
+    } finally {
+      srv.stop(true);
+      disp.stop();
       store.close();
     }
   });

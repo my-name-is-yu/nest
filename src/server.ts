@@ -145,7 +145,7 @@ button{font-family:inherit;padding:5px 10px;cursor:pointer}
 ${sessions
   .map(
     (s) =>
-      `<tr><td><b>${escHtml(s.id)}</b></td><td>${escHtml(s.group_id)}</td><td>${escHtml(s.host)}${s.host_status === "offline" ? " <b>(offline)</b>" : ""} / ${escHtml(s.environment)}</td><td>${escHtml(s.harness)}${s.provider ? ` (${escHtml(s.provider)})` : ""} / ${escHtml(s.mode)} / ${escHtml(s.transport)}</td><td><span class="badge ${escHtml(s.state)}">${escHtml(s.state)}${s.blocked_kind ? `:${escHtml(s.blocked_kind)}` : ""}</span></td><td>${escHtml(s.last_activity_at)}</td><td>${s.state_reason ? `<b>[${escHtml(s.state_reason)}]</b> ` : ""}${escHtml(s.description)}</td></tr>`,
+      `<tr><td><b>${escHtml(s.id)}</b></td><td>${escHtml(s.group_id)}</td><td>${escHtml(s.host)}${s.host_status === "offline" ? " <b>(offline)</b>" : ""} / ${escHtml(s.environment)}</td><td>${escHtml(s.harness)}${s.provider ? ` (${escHtml(s.provider)})` : ""} / ${escHtml(s.mode)} / ${escHtml(s.transport)}</td><td><span class="badge ${escHtml(s.state)}">${escHtml(s.state)}${s.blocked_kind ? `:${escHtml(s.blocked_kind)}` : s.state === "unknown" && s.stop_outcome ? `:${escHtml(s.stop_outcome)}` : ""}</span></td><td>${escHtml(s.last_activity_at)}</td><td>${s.state_reason ? `<b>[${escHtml(s.state_reason)}]</b> ` : ""}${escHtml(s.description)}</td></tr>`,
   )
   .join("")}
 </table>
@@ -258,11 +258,11 @@ ${locks
 
         const principal = authenticate(req, url);
 
-        // ---- Harnesses, Hosts & Provider Usage (Pull-only) ----
+        // ---- Harnesses, Hosts & Provider Usage (Pull-only; strict public allowlist redacts secrets) ----
         if (method === "GET" && path === "/api/harnesses") {
           return jsonResp({
             config_path: cfg.paths.harnessesPath,
-            harnesses: cfg.dispatcher.harnesses.list(),
+            harnesses: cfg.dispatcher.harnesses.listPublic(),
           });
         }
 
@@ -277,7 +277,7 @@ ${locks
         if (method === "GET" && path === "/api/environments") {
           return jsonResp({
             config_path: cfg.paths.environmentsPath,
-            environments: cfg.dispatcher.environments.list(),
+            environments: cfg.dispatcher.environments.listPublic(),
           });
         }
 

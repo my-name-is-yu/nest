@@ -1,5 +1,24 @@
 import { existsSync, readFileSync } from "node:fs";
-import type { EnvironmentConfig, EnvironmentKind } from "./types.ts";
+import type { EnvironmentConfig, EnvironmentKind, PublicEnvironmentView } from "./types.ts";
+
+/**
+ * Strict public allowlist projection for EnvironmentConfig.
+ * Explicitly picks ONLY safe non-secret fields so `env_secret` and any future secret/credential keys
+ * added to `environments.json` can NEVER leak into API, CLI, Web UI, events, or logs.
+ */
+export function toPublicEnvironment(cfg: EnvironmentConfig): PublicEnvironmentView {
+  return {
+    name: cfg.name,
+    kind: cfg.kind,
+    ...(cfg.env_id !== undefined ? { env_id: cfg.env_id } : {}),
+    ...(Array.isArray(cfg.harnesses) ? { harnesses: [...cfg.harnesses] } : {}),
+    ...(cfg.nest_url ? { nest_url: cfg.nest_url } : {}),
+    ...(cfg.nest_bin ? { nest_bin: cfg.nest_bin } : {}),
+    ...(typeof cfg.interrupt_wait_ms === "number" ? { interrupt_wait_ms: cfg.interrupt_wait_ms } : {}),
+    ...(cfg.description ? { description: cfg.description } : {}),
+    has_env_secret: Boolean(cfg.env_secret && cfg.env_secret.trim().length > 0),
+  };
+}
 
 export const BUILTIN_ENVIRONMENTS: Record<string, EnvironmentConfig> = {
   local: {
@@ -49,7 +68,8 @@ export class EnvironmentRegistry {
         >;
         this.merge(raw);
       } catch (err) {
-        console.error(`Warning: failed to load ${this.configPath}:`, err);
+        const msg = err instanceof Error ? err.message : "invalid JSON";
+        console.error(`Warning: failed to load ${this.configPath}: ${msg}`);
       }
     }
     if (extra) this.merge(extra);
@@ -76,8 +96,14 @@ export class EnvironmentRegistry {
     }
   }
 
+  /** Internal full config list (server-internal ONLY; never serialize directly to external APIs). */
   list(): EnvironmentConfig[] {
     return [...this.configs.values()];
+  }
+
+  /** Safe allowlisted public projection suitable for HTTP APIs, CLI, and UI. */
+  listPublic(): PublicEnvironmentView[] {
+    return [...this.configs.values()].map(toPublicEnvironment);
   }
 
   /**
