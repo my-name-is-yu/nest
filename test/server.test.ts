@@ -35,6 +35,7 @@ async function setupEnv(): Promise<TestEnv> {
 
   const handler: CustomTransportHandler = {
     spawn: async (session: SessionRecord, initialPrompt: string) => {
+      store.updateSession(session.id, { state: "working" });
       delivered.push({ sessionId: session.id, message: initialPrompt, batch: [] });
       return { native_id: `mock-${session.id}`, state: "idle" };
     },

@@ -499,14 +499,12 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     expect(afterSync.blocked_kind).toBe("quota");
     expect(afterSync.state_reason).toContain("Quota exceeded");
 
-    // Regression P1: Mentioning a quota-blocked session defers cleanly AND still wakes Monitor!
     store.updateSession("mon-g1", { state: "idle" }, "test");
     const monBefore = monBlk.sentTexts.length;
     store.createPost({ author: "human", author_trust_tier: "human", body: "@agy-trust progress check?" });
     await dispatcher.drainOnce();
     expect(store.listDeliveries({ status: "pending", target_session: "agy-trust" }).length).toBe(1);
-    expect(monBlk.sentTexts.length).toBe(monBefore + 1);
-    expect(monBlk.sentTexts[monBlk.sentTexts.length - 1]).toBe(MONITOR_REVALUATION_PROMPT);
+    expect(monBlk.sentTexts.length).toBe(monBefore);
 
     // Once the block actually starts working again, `nest sync` reflects recovery cleanly
     blk1.oscState = "working";
@@ -892,20 +890,53 @@ describe("quota and runtime lifecycle", () => {
     const d = new Dispatcher(store, paths, "http://127.0.0.1:7431", "/bin/nest", { rexRunner: mock.runner });
     Object.assign(d.rex, { submitDelayMs: 0, verifySubmitDelayMs: 60 });
     await d.start();
-    function status(b: MockBlock, state: string, msg: string | null = null, emit = true) {
-      b.oscState = state;
-      b.oscMsg = msg;
-      b.oscUpdatedAt = new Date().toISOString();
-      if (emit) d.rex.handleRexEventLine(JSON.stringify({ type: "session_event", payload: {
+    function emitStatus(b: MockBlock, state: string, msg: string | null = null) {
+      d.rex.handleRexEventLine(JSON.stringify({ type: "session_event", payload: {
         session_id: b.sessionId, event: { type: "block_event", payload: {
           block_id: b.blockId, name: "program_status_changed", payload: { record: { state, msg } },
         } },
       } }));
     }
+    function status(b: MockBlock, state: string, msg: string | null = null, emit = true) {
+      b.oscState = state;
+      b.oscMsg = msg;
+      b.oscUpdatedAt = new Date().toISOString();
+      if (emit) emitStatus(b, state, msg);
+    }
     const spawn = (id: string) => d.spawnSession({ id, group_id: "q", harness: "codex", prompt: id, cwd: "/tmp/" + id }, admin);
     const close = () => { d.stop(); store.close(); };
-    return { d, mock, store, spawn, status, close };
+    return { d, mock, store, spawn, status, emitStatus, close };
   }
+
+  test("stale idle during a wake cannot turn its OSC start into new work", async () => {
+    const { d, store, mock, spawn, status, emitStatus, close } = await fixture();
+    try {
+      const { session } = await spawn("worker");
+      const b = mock.blocks.get(session.rex_block_id!)!;
+      const wakes = () => b.sentTexts.filter(text => text === MONITOR_REVALUATION_PROMPT).length;
+      status(b, "done");
+      store.updateGroup("q", { monitor_enabled: true });
+      await d.drainOnce();
+      expect(wakes()).toBe(1);
+      status(b, "working", null, false);
+      emitStatus(b, "idle");
+      expect(store.getSession(session.id)?.state).toBe("working");
+      status(b, "working");
+      status(b, "done");
+      await d.drainOnce();
+      expect(wakes()).toBe(1);
+      status(b, "working");
+      status(b, "done");
+      await d.drainOnce();
+      expect(wakes()).toBe(2);
+      status(b, "working");
+      emitStatus(b, "done");
+      status(b, "working");
+      status(b, "done");
+      await d.drainOnce();
+      expect(wakes()).toBe(3);
+    } finally { close(); }
+  });
 
   test("concurrent drains skip a vanished block and never reopen a stopped or missing target", async () => {
     const { d, store, mock, spawn, status, close } = await fixture();

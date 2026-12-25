@@ -246,9 +246,41 @@ describe("NestStore — 5 Primitives & Monitor", () => {
     return { store, claim, add };
   }
 
+  test("board traffic does not arm idle groups, but mention-driven work does", () => {
+    const { store, add, claim } = lab();
+    add("worker");
+    store.registerSession({ id: "review", group_id: "lab", harness: "external", mode: "passive", transport: "none" });
+    store.registerSession({ id: "remote", group_id: "other", harness: "codex", mode: "managed", transport: "rex" });
+    const post = (author: string, body: string, reply_to?: number) =>
+      store.createPost({ author, body, reply_to, author_trust_tier: "standard" }).post;
+    const root = post("review", "@remote task");
+    expect(store.pendingTargetSessions()).toEqual(["remote"]);
+    expect(claim()).toBeUndefined();
+    post("remote", "report", root.id);
+    post("worker", "local note");
+    expect(claim()).toBeUndefined();
+    post("remote", "@worker request", root.id);
+    const batch = store.claimPendingBatch("worker");
+    expect(batch.map(d => d.event?.type)).toEqual(["mention"]);
+    store.updateSession("worker", { state: "working" }, "rex_deliver");
+    store.updateSession("worker", { state: "idle" }, "rex_osc7501");
+    expect(claim()).toBeUndefined();
+    store.completeDeliveries(batch.map(d => d.id));
+    const wake = claim()!;
+    expect(wake.session.id).toBe("worker");
+    store.completeDeliveries([wake.id]);
+    store.updateSession("worker", { state: "working" }, "rex_wake");
+    post("remote", "another report", root.id);
+    store.updateSession("worker", { state: "idle" }, "rex_osc7501");
+    expect(claim()).toBeUndefined();
+    store.close();
+  });
+
   test("latest eligible idle worker only, once per activity even when targets change", () => {
     const { store, add, claim } = lab();
     add("a"); add("b"); add("c");
+    store.updateSession("a", { state: "working" });
+    store.updateSession("a", { state: "idle" });
     store.db.exec("UPDATE sessions SET last_activity_at = '2099-01-01' WHERE id = 'a'");
     const first = claim()!;
     expect(first.session.id).toBe("a");
@@ -300,6 +332,7 @@ describe("NestStore — 5 Primitives & Monitor", () => {
   test("human waits, live unknown, explicit stop and disable suppress wakes", () => {
     const { store, add, claim } = lab();
     add("a"); add("b");
+    store.updateSession("a", { state: "working" });
     for (const blocked_kind of ["permission", "question", "auth"] as const) {
       store.updateSession("a", { state: "blocked", blocked_kind });
       expect(claim()).toBeUndefined();
@@ -318,6 +351,8 @@ describe("NestStore — 5 Primitives & Monitor", () => {
   test("external process wait is consumed, ordinary delivery and work run first", () => {
     const { store, add, claim } = lab();
     add("worker");
+    store.updateSession("worker", { state: "working" });
+    store.updateSession("worker", { state: "idle" });
     store.addSubscription("worker", "process.exited", "job");
     expect(claim()).toBeUndefined();
     const done = store.emitTargetedEvent({ type: "process.exited", source: "system",
@@ -338,6 +373,8 @@ describe("NestStore — 5 Primitives & Monitor", () => {
   test("human request invalidates a claimed wake and starts a fresh activity", () => {
     const { store, add, claim } = lab();
     add("worker");
+    store.updateSession("worker", { state: "working" });
+    store.updateSession("worker", { state: "idle" });
     const first = claim()!;
     store.createPost({ author: "human", author_trust_tier: "human", body: "@worker new work" });
     expect(store.wakeIsCurrent(first.session, first.epoch)).toBe(false);
@@ -346,6 +383,9 @@ describe("NestStore — 5 Primitives & Monitor", () => {
     expect(batch.map(d => d.event?.type)).toEqual(["mention"]);
     expect(claim()).toBeUndefined();
     store.completeDeliveries(batch.map(d => d.id));
+    expect(claim()).toBeUndefined();
+    store.updateSession("worker", { state: "working" });
+    store.updateSession("worker", { state: "idle" });
     expect(claim()!.epoch).toBeGreaterThan(first.epoch);
     store.close();
   });
@@ -356,6 +396,8 @@ describe("NestStore — 5 Primitives & Monitor", () => {
       const db = join(dir, "db");
       const { store, add, claim } = lab(db);
       add("a"); add("b");
+      store.updateSession("a", { state: "working" });
+      store.updateSession("a", { state: "idle" });
       const first = claim()!;
       store.close();
       const recovered = new NestStore(db);

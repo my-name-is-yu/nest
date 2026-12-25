@@ -607,7 +607,7 @@ export class NestStore {
           transport: input.transport,
           cwd: input.cwd ?? "",
         });
-        this.bumpGroupActivityTx(groupId, ev.seq);
+        if (input.state === "working") this.bumpGroupActivityTx(groupId, ev.seq);
       }
     });
     tx();
@@ -1030,9 +1030,6 @@ export class NestStore {
       if (authorSession) {
         this.db.query(`UPDATE sessions SET last_activity_at = ?, updated_at = ? WHERE id = ?`).run(now, now, authorSession.id);
       }
-      if (!this.inWakeTurn(input.author)) {
-        this.bumpGroupActivityTx(topicGroup, postEv.seq);
-      }
 
       // Queue targeted mention deliveries
       const notifiedTargets = new Set<string>();
@@ -1048,7 +1045,6 @@ export class NestStore {
           preview: body.replace(/\s+/g, " ").slice(0, 140),
         });
         emitted.push(mEv);
-        this.bumpGroupActivityTx(target.group_id, mEv.seq);
 
         if (target.transport === "none") {
           warnings.push(`@${handle} is passive (no automatic wakeup; can read via nest read --topic ${topicId})`);
@@ -1083,7 +1079,6 @@ export class NestStore {
           preview: body.replace(/\s+/g, " ").slice(0, 140),
         });
         emitted.push(tEv);
-        this.bumpGroupActivityTx(target.group_id, tEv.seq);
         const status: DeliveryStatus = shouldHoldDelivery(
           input.author_trust_tier,
           target.trust_tier,
@@ -1361,7 +1356,7 @@ export class NestStore {
   }
 
   // A wake can cross a daemon restart. Suppress only its own turn, never a later normal delivery.
-  private inWakeTurn(id: string): boolean {
+  inWakeTurn(id: string): boolean {
     return Boolean(this.db.query("SELECT 1 FROM sessions WHERE id = ? AND wake_turn = 1").get(id));
   }
 
@@ -1420,7 +1415,6 @@ export class NestStore {
       for (const handle of targets) {
         const target = this.getSession(handle);
         if (!target || target.state === "retired") continue;
-        this.bumpGroupActivityTx(target.group_id, ev.seq);
         if (target.transport === "none") continue;
         const status: DeliveryStatus = shouldHoldDelivery(
           input.source_trust_tier,

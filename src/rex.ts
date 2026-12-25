@@ -167,6 +167,7 @@ export class RexRuntime {
   private sessionWatchers = new Map<string, ChildProcess>();
   private reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private lastSentAt = new Map<string, number>();
+  private unconfirmedWakeBlocks = new Set<string>();
   private blockStatusEpoch = new Map<string, number>();
   private pendingCloudHistory = new Map<
     string,
@@ -589,6 +590,11 @@ export class RexRuntime {
 
         const mapped = this.mapOscState(rawSt);
         if (mapped) {
+          if (this.unconfirmedWakeBlocks.has(blockId)) {
+            if ((rawSt === "idle" || rawSt === "done") && rsid && this.store.inWakeTurn(session.id) &&
+                this.getBlockProgramStatus(rsid, blockId, sessHost).state === "working") return;
+            this.unconfirmedWakeBlocks.delete(blockId);
+          }
           if (mapped === "blocked") {
             const kind = this.classifyBlockedKind(recKind, recMsg, cfg);
             const reason = recMsg || recKind || "blocked";
@@ -1502,6 +1508,7 @@ export class RexRuntime {
       return { status: "failed", uncertain: true, reason: "Wake write unconfirmed" };
     }
     this.lastSentAt.set(s.id, Date.now());
+    if (status.rawState) this.unconfirmedWakeBlocks.add(bid);
     this.cb.onStateChange(s.id, status.rawState ? "working" : "unknown", "rex_wake");
     return { status: "delivered" };
   }

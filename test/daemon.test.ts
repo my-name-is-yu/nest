@@ -37,6 +37,8 @@ test("only the home owner can recover in-flight deliveries or report startup suc
     });
     add("worker");
     add("watcher");
+    store.updateSession("watcher", { state: "working" });
+    store.updateSession("watcher", { state: "idle" });
     store.updateGroup("watcher", { monitor_enabled: true });
     store.createPost({ author: "human", author_trust_tier: "human", body: "@worker work" });
     expect(store.claimPendingBatch("worker")).toHaveLength(1);
