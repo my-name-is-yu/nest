@@ -284,6 +284,7 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
       state: "idle" as const,
       blocked_kind: null,
       state_reason: null,
+      stop_outcome: null,
       trust_tier: "untrusted" as const,
       created_by: "human",
       spawn_depth: 0,
@@ -872,5 +873,212 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
 
     dispatcher.stop();
     store.close();
+  });
+});
+
+describe("quota and runtime capacity", () => {
+  const admin = { kind: "admin", trustTier: "human" } as const;
+  const reason = "Usage limit reached";
+  async function fixture() {
+    const dir = mkdtempSync(join(tmpdir(), "nest-quota-"));
+    tempDirs.push(dir);
+    const paths = getNestPaths(dir);
+    const store = new NestStore(paths.dbPath);
+    const mock = createMockRex();
+    const d = new Dispatcher(store, paths, "http://127.0.0.1:7431", "/bin/nest", { rexRunner: mock.runner });
+    Object.assign(d.rex, { submitDelayMs: 0, verifySubmitDelayMs: 60 });
+    await d.start();
+    function status(b: MockBlock, state: string, msg: string | null = null, emit = true) {
+      b.oscState = state;
+      b.oscMsg = msg;
+      b.oscUpdatedAt = new Date().toISOString();
+      if (emit) d.rex.handleRexEventLine(JSON.stringify({ type: "session_event", payload: {
+        session_id: b.sessionId, event: { type: "block_event", payload: {
+          block_id: b.blockId, name: "program_status_changed", payload: { record: { state, msg } },
+        } },
+      } }));
+    }
+    const spawn = (id: string) => d.spawnSession({ id, group_id: "q", harness: "codex", prompt: id, cwd: "/tmp/" + id }, admin);
+    const close = () => { d.stop(); store.close(); };
+    return { d, mock, store, spawn, status, close };
+  }
+
+  for (const emit of [true, false]) {
+    test("10ms quota after submit retains reason and wakes Monitor once, event=" + emit, async () => {
+      const { d, mock, store, spawn, status, close } = await fixture();
+      try {
+        await spawn("mon");
+        store.updateSession("mon", { state: "idle" });
+        store.updateGroup("q", { monitor_session_id: "mon", monitor_enabled: true });
+        mock.setOnSendKey((b, key) => {
+          if (key === "enter" && b.sentTexts[0].includes("id=worker ")) setTimeout(() => status(b, "done", reason, emit), 10);
+        });
+        const { session } = await spawn("worker");
+        await d.drainOnce();
+        expect([session.state, session.blocked_kind, session.state_reason]).toEqual(["blocked", "quota", reason]);
+        expect(store.listDeliveries({ target_session: "worker" })).toHaveLength(0);
+        const mon = mock.blocks.get(store.getSession("mon")!.rex_block_id!)!;
+        expect(mon.sentTexts.filter(t => t.includes("[nest monitor]"))).toHaveLength(1);
+      } finally { close(); }
+    });
+  }
+
+  test("queued reopen submits exactly once even if the new turn immediately hits quota", async () => {
+    const { d, mock, store, spawn, status, close } = await fixture();
+    try {
+      const { session } = await spawn("worker");
+      mock.blocks.delete(session.rex_block_id!);
+      store.updateSession("worker", { state: "stopped", stop_outcome: "stopped", native_id: "thread-1" });
+      mock.setOnSendKey(b => { setTimeout(() => status(b, "blocked", reason), 10); });
+      store.createPost({ author: "human", author_trust_tier: "human", body: "@worker reopen" });
+      await d.drainOnce();
+      const current = store.getSession("worker")!;
+      expect(current.blocked_kind).toBe("quota");
+      expect(current.state_reason).toBe(reason);
+      expect(store.listDeliveries({ target_session: "worker" }).map(x => x.status)).toEqual(["delivered"]);
+      expect(mock.blocks.get(current.rex_block_id!)!.sentKeys).toEqual(["enter"]);
+    } finally { close(); }
+  });
+
+  test("pending quota avoids all Rex probes until recovery", async () => {
+    const { d, mock, store, spawn, status, close } = await fixture();
+    try {
+      const { session } = await spawn("worker");
+      const b = mock.blocks.get(session.rex_block_id!)!;
+      status(b, "done", reason);
+      let probes = 0;
+      const original = mock.runner.execSync;
+      mock.runner.execSync = (args, opts) => { probes++; return original(args, opts); };
+      store.createPost({ author: "human", author_trust_tier: "human", body: "@worker later" });
+      await d.drainOnce();
+      await d.drainOnce();
+      expect(probes).toBe(0);
+      expect(d.hasRetryTimer()).toBe(false);
+      expect(store.listDeliveries({ target_session: "worker", status: "pending" })).toHaveLength(1);
+      status(b, "idle");
+      await d.drainOnce();
+      expect(b.sentTexts).toHaveLength(2);
+      expect(b.sentTexts[1]).toContain("later");
+    } finally { close(); }
+  });
+
+  test("pre-submit quota queues one init and manual resume delivers it exactly once", async () => {
+    const { d, mock, store, spawn, close } = await fixture();
+    try {
+      mock.setNextBlock({ oscState: "blocked", oscMsg: reason });
+      const { session } = await spawn("worker");
+      const b = mock.blocks.get(session.rex_block_id!)!;
+      await d.drainOnce();
+      expect(b.sentTexts).toHaveLength(0);
+      expect(store.listDeliveries({ target_session: "worker" }).map(x => x.event?.type)).toEqual(["session.init"]);
+      expect(d.hasRetryTimer()).toBe(false);
+      b.oscState = "idle";
+      b.oscMsg = null;
+      await d.resumeSession("worker", admin);
+      await d.drainOnce();
+      expect(b.sentTexts).toHaveLength(1);
+      expect(b.sentTexts[0]).toStartWith("[nest session] id=worker ");
+      expect(store.listDeliveries({ target_session: "worker", status: "delivered" })).toHaveLength(1);
+    } finally { close(); }
+  });
+
+  test("admin reopen keeps unsent input, but never requeues a submitted approval wait", async () => {
+    const { d, mock, store, spawn, status, close } = await fixture();
+    try {
+      const { session } = await spawn("worker");
+      mock.blocks.delete(session.rex_block_id!);
+      store.updateSession("worker", { state: "stopped", stop_outcome: "stopped" });
+      mock.setNextBlock({ oscState: "blocked", oscMsg: reason });
+      const reopened = await d.resumeSession("worker", admin, "resume once");
+      expect(reopened.queued).toBe(true);
+      const b = mock.blocks.get(reopened.session.rex_block_id!)!;
+      expect(b.sentTexts).toEqual([]);
+      status(b, "idle");
+      await d.drainOnce();
+      expect(b.sentTexts).toEqual(["resume once"]);
+      mock.setNextBlock({ oscState: "idle", oscMsg: null });
+      mock.setOnSendKey(block => { setTimeout(() => status(block, "blocked", "Approve this command"), 10); });
+      const approval = await spawn("approval");
+      expect(approval.session.blocked_kind).toBe("permission");
+      expect(approval.session.state_reason).toBe("Approve this command");
+      expect(store.listDeliveries({ target_session: "approval" })).toHaveLength(0);
+    } finally { close(); }
+  });
+
+  test("manual resume preserves fast quota and uncertain submit cannot cause replay", async () => {
+    const { d, mock, store, spawn, status, close } = await fixture();
+    try {
+      const { session } = await spawn("worker");
+      mock.blocks.delete(session.rex_block_id!);
+      store.updateSession("worker", { state: "stopped", stop_outcome: "stopped" });
+      mock.setOnSendKey(b => { setTimeout(() => status(b, "done", reason), 10); });
+      const resumed = await d.resumeSession("worker", admin, "manual");
+      expect(resumed.session.blocked_kind).toBe("quota");
+      expect(resumed.session.state_reason).toBe(reason);
+      expect(store.listDeliveries({ target_session: "worker" })).toHaveLength(0);
+      mock.blocks.delete(resumed.session.rex_block_id!);
+      store.updateSession("worker", { state: "stopped", stop_outcome: "stopped" });
+      mock.setSendKeyOverride(() => ({ status: 1, timedOut: true, stderr: "timed out", stdout: "" }));
+      store.createPost({ author: "human", author_trust_tier: "human", body: "@worker uncertain" });
+      await d.drainOnce();
+      expect(store.listDeliveries({ target_session: "worker" }).map(x => x.status)).toEqual(["failed"]);
+      expect(d.hasRetryTimer()).toBe(false);
+    } finally { close(); }
+  });
+
+  test("two concurrent manual resumes cannot reserve the same last slot", async () => {
+    const { d, mock, store, spawn, close } = await fixture();
+    try {
+      store.updateGroup("q", { max_sessions: 1 });
+      for (const id of ["one", "two"]) {
+        const { session } = await spawn(id);
+        mock.blocks.delete(session.rex_block_id!);
+        store.updateSession(id, { state: "stopped", stop_outcome: "stopped" });
+      }
+      const first = d.resumeSession("one", admin);
+      await expect(d.resumeSession("two", admin)).rejects.toThrow(/max_sessions/);
+      await first;
+      expect(mock.getSpawnCount()).toBe(3);
+    } finally { close(); }
+  });
+
+  test("capacity wait does not suppress a live Monitor or schedule polling", async () => {
+    const { d, mock, store, spawn, status, close } = await fixture();
+    try {
+      const { session: old } = await spawn("old");
+      mock.blocks.delete(old.rex_block_id!);
+      store.updateSession("old", { state: "stopped", stop_outcome: "stopped" });
+      const { session: mon } = await spawn("mon");
+      store.updateSession("mon", { state: "idle" });
+      const { session: worker } = await spawn("worker");
+      store.updateGroup("q", { max_sessions: 2, monitor_session_id: "mon", monitor_enabled: true });
+      store.createPost({ author: "human", author_trust_tier: "human", body: "@old held for capacity" });
+      status(mock.blocks.get(worker.rex_block_id!)!, "done", reason);
+      await d.drainOnce();
+      expect(store.listDeliveries({ target_session: "old", status: "pending" })).toHaveLength(1);
+      expect(mock.blocks.get(mon.rex_block_id!)!.sentTexts.at(-1)).toContain("[nest monitor]");
+      expect(d.hasRetryTimer()).toBe(false);
+    } finally { close(); }
+  });
+
+  test("a released slot cannot be overbooked by manual or automatic resume", async () => {
+    const { d, mock, store, spawn, close } = await fixture();
+    try {
+      store.updateGroup("q", { max_sessions: 1 });
+      const { session } = await spawn("old");
+      mock.blocks.delete(session.rex_block_id!);
+      store.updateSession("old", { state: "stopped", stop_outcome: "stopped", native_id: "old-id" });
+      const next = await spawn("replacement");
+      await expect(d.resumeSession("old", admin)).rejects.toThrow(/max_sessions/);
+      store.createPost({ author: "human", author_trust_tier: "human", body: "@old wake" });
+      await d.drainOnce();
+      expect(mock.getSpawnCount()).toBe(2);
+      expect(store.listDeliveries({ target_session: "old", status: "pending" })).toHaveLength(1);
+      mock.blocks.delete(next.session.rex_block_id!);
+      store.updateSession("replacement", { state: "stopped", stop_outcome: "stopped" });
+      await d.drainOnce();
+      expect(mock.getSpawnCount()).toBe(3);
+      expect(store.listDeliveries({ target_session: "old", status: "delivered" })).toHaveLength(1);
+    } finally { close(); }
   });
 });

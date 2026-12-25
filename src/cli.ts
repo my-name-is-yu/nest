@@ -526,7 +526,7 @@ async function main() {
     const s = d.session as Record<string, unknown>;
     console.log(
       `spawned ${s.id} (host=${s.host}, env=${s.environment}, group=${s.group_id}, ${s.harness}/${s.transport}, state=${s.state}, rex=${s.rex_session_id || "-"}/${s.rex_block_id || "-"})` +
-        (d.blocked_reason ? `\n  blocked: ${d.blocked_reason} (approve in Rex to deliver initial prompt)` : ""),
+        (d.blocked_reason ? `\n  blocked:${s.blocked_kind ?? "other"}: ${d.blocked_reason}` : ""),
     );
     return;
   }
@@ -538,7 +538,9 @@ async function main() {
     const prompt = pos.slice(1).join(" ").trim() || undefined;
     const d = await api(flags, "POST", `/api/sessions/${encodeURIComponent(id)}/resume`, { prompt });
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
-    console.log(`resumed ${id}`);
+    const session = d.session as Record<string, unknown>;
+    console.log(`${d.queued ? "queued resume for" : "resumed"} ${id}` +
+      (session.state === "blocked" ? ` (blocked:${session.blocked_kind}: ${session.state_reason ?? ""})` : ""));
     return;
   }
 

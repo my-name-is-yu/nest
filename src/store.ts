@@ -927,9 +927,19 @@ export class NestStore {
         reason: `Spawn depth ${nextDepth} exceeds group "${groupId}" max_spawn_depth (${g.max_spawn_depth})`,
       };
     }
-    const countRow = this.db
-      .query(`SELECT COUNT(*) AS c FROM sessions WHERE group_id = ? AND state != 'retired'`)
-      .get(groupId) as { c: number };
+    return this.checkCapacity(groupId);
+  }
+
+  /** A live worker already owns its slot. Only a released slot needs readmission. */
+  checkCapacity(groupId: string, resuming?: SessionRecord): { allowed: boolean; reason?: string } {
+    if (resuming && (resuming.state !== "stopped" || resuming.transport === "none")) return { allowed: true };
+    const g = this.ensureGroup(groupId);
+    const countRow = this.db.query(
+      `SELECT COUNT(*) AS c FROM sessions
+       WHERE group_id = ? AND id != ? AND transport = 'rex' AND mode != 'passive'
+         AND state != 'retired'
+         AND (state != 'stopped' OR COALESCE(stop_outcome, 'stopped') != 'stopped')`,
+    ).get(groupId, resuming?.id ?? "") as { c: number };
     if (countRow.c >= g.max_sessions) {
       return {
         allowed: false,
@@ -1574,6 +1584,8 @@ export class NestStore {
    */
   private countActionablePendingDeliveriesTx(groupId: string, excludeMonitorEvents = false): number {
     const monFilter = excludeMonitorEvents ? `AND e.type != 'group.all_idle'` : "";
+    // A stopped target cannot make progress while all slots are occupied.
+    const capacityFilter = this.checkCapacity(groupId).allowed ? "" : "AND s.state != 'stopped'";
     return (
       this.db
         .query(
@@ -1583,6 +1595,7 @@ export class NestStore {
            LEFT JOIN host_states hs ON hs.name = s.host
            WHERE d.status IN ('pending', 'delivering')
              ${monFilter}
+             ${capacityFilter}
              AND s.group_id = ?
              AND s.state != 'retired'
              AND s.transport != 'none'
@@ -1790,6 +1803,7 @@ export class NestStore {
         const monId = g.monitor_session_id!;
         const mon = this.getSession(monId);
         if (!mon || mon.state === "retired" || mon.transport === "none") continue;
+        if (!this.checkCapacity(mon.group_id, mon).allowed) continue;
         if (mon.state === "working" || mon.state === "blocked" || mon.state === "unknown") continue;
 
         // Ensure no session in this group is actively working, live non-OSC unknown,

@@ -6,7 +6,7 @@ import { EnvironmentRegistry } from "./environments.ts";
 import { HarnessRegistry } from "./harnesses.ts";
 import { HostRegistry } from "./hosts.ts";
 import { saveSessionToken, type NestPaths } from "./paths.ts";
-import { RexRuntime, type RexRunner } from "./rex.ts";
+import { UncertainSubmitError, RexRuntime, type RexRunner } from "./rex.ts";
 import { HttpError, NestStore } from "./store.ts";
 import { UsageService, type UsageProbeRunner } from "./usage.ts";
 import {
@@ -35,6 +35,7 @@ export interface CustomTransportHandler {
     state: "working" | "idle" | "blocked" | "unknown";
     blocked_kind?: BlockedKind | null;
     blocked_reason?: string;
+    submitted?: boolean;
   }>;
   deliver: (session: SessionRecord, message: string, deliveries: DeliveryRecord[]) => Promise<DeliverResult>;
   stop?: (session: SessionRecord) => Promise<{ ok: boolean; error?: string } | void> | { ok: boolean; error?: string } | void;
@@ -48,6 +49,8 @@ export class Dispatcher {
   public usage: UsageService;
   public publicNestUrl: string | null;
 
+  private readonly quotaRetries = new Set<string>();
+  private readonly busySessions = new Set<string>();
   private draining = false;
   private drainScheduled = false;
   private drainAgain = false;
@@ -247,6 +250,9 @@ export class Dispatcher {
           const needsRetry = await this.runSingleDrainPass();
           if (needsRetry && !this.stopped) {
             this.scheduleRetry();
+          } else if (this.retryTimer) {
+            clearTimeout(this.retryTimer);
+            this.retryTimer = null;
           }
         } while (!this.stopped && this.drainAgain && passes < 5);
       } finally {
@@ -267,6 +273,10 @@ export class Dispatcher {
       const session = this.store.getSession(targetId);
       if (!session || session.state === "retired" || session.transport === "none") continue;
 
+      if (this.busySessions.has(targetId)) continue;
+      const retryQuota = this.quotaRetries.delete(targetId);
+      if (session.state === "blocked" && session.blocked_kind === "quota" && !retryQuota) continue;
+      if (!this.store.checkCapacity(session.group_id, session).allowed) continue;
       const batch = this.store.claimPendingBatch(targetId, 10);
       if (batch.length === 0) continue;
 
@@ -274,11 +284,12 @@ export class Dispatcher {
       const text = this.formatDeliveryPayload(session, batch);
 
       let result: DeliverResult;
+      this.busySessions.add(targetId);
       try {
         if (this.customHandler) {
           result = await this.customHandler.deliver(session, text, batch);
         } else if (session.transport === "rex") {
-          result = await this.rex.deliver(session, text);
+          result = await this.rex.deliver(session, text, retryQuota);
         } else {
           result = {
             status: "failed",
@@ -288,13 +299,16 @@ export class Dispatcher {
         }
       } catch (err) {
         result = { status: "failed", reason: String(err) };
+      } finally {
+        this.busySessions.delete(targetId);
       }
       if (this.stopped) return false;
 
+      const parked = this.store.getSession(targetId)?.blocked_kind === "quota";
       if (result.status === "delivered") {
         this.store.completeDeliveries(ids, session.group_id);
       } else if (result.status === "deferred") {
-        needsRetry = true;
+        if (!parked) needsRetry = true;
         const tx = this.store.db.transaction(() => {
           for (const id of ids) {
             this.store.db
@@ -311,7 +325,7 @@ export class Dispatcher {
           result.reason || "delivery error",
           Boolean(result.permanent),
         );
-        if (!result.permanent) needsRetry = true;
+        if (!result.permanent && !parked) needsRetry = true;
       }
     }
 
@@ -499,6 +513,7 @@ export class Dispatcher {
     const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag} ${cliCtx.context}${claimFlag}`;
     const fullPrompt = `${factualHeader} ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
 
+    this.busySessions.add(session.id);
     try {
       const spawnRes = this.customHandler?.spawn
         ? await this.customHandler.spawn(session, fullPrompt)
@@ -515,14 +530,14 @@ export class Dispatcher {
           ...(spawnRes.rex_session_id ? { rex_session_id: spawnRes.rex_session_id } : {}),
           ...(spawnRes.rex_block_id ? { rex_block_id: spawnRes.rex_block_id } : {}),
           state: spawnRes.state,
-          blocked_kind: spawnRes.state === "blocked" ? (spawnRes.blocked_kind ?? "permission") : null,
+          blocked_kind: spawnRes.state === "blocked" ? (spawnRes.blocked_kind ?? "other") : null,
           state_reason: spawnRes.blocked_reason ?? null,
         },
         creator,
       );
 
-      // If startup hit a human approval/trust modal, safely queue initialPrompt so it auto-fires once approved in Rex
-      if (spawnRes.state === "blocked") {
+      // Only a pre-submit block has an initial prompt left to deliver.
+      if (spawnRes.state === "blocked" && spawnRes.submitted === false) {
         this.store.emitTargetedEvent({
           type: "session.init",
           source: creator,
@@ -530,7 +545,6 @@ export class Dispatcher {
           target_session: session.id,
           payload: { prompt: fullPrompt, reason: spawnRes.blocked_reason ?? "blocked on startup" },
         });
-        this.scheduleRetry(2000);
       }
 
       return {
@@ -542,8 +556,18 @@ export class Dispatcher {
         ...(spawnRes.blocked_reason ? { blocked_reason: spawnRes.blocked_reason } : {}),
       };
     } catch (err) {
-      this.store.updateSession(session.id, { state: "stopped" }, "system");
+      // Once a block exists, a failed launch RPC does not prove that the process exited.
+      const current = this.store.getSession(session.id);
+      if (current && current.state !== "retired" && current.state !== "stopped") {
+        this.store.updateSession(session.id, {
+          state: current.rex_block_id || err instanceof UncertainSubmitError ? "unknown" : "stopped",
+          state_reason: err instanceof UncertainSubmitError ? err.message : "Spawn failed",
+        }, "system");
+      }
       throw err instanceof HttpError ? err : new HttpError(502, `Spawn failed: ${String(err)}`);
+    } finally {
+      this.busySessions.delete(session.id);
+      this.scheduleDrain();
     }
   }
 
@@ -566,6 +590,11 @@ export class Dispatcher {
     const g = this.store.getGroup(s.group_id)!;
     if (g.stopped) throw new HttpError(409, `Group "${s.group_id}" is stopped`);
 
+    const gate = this.store.checkCapacity(s.group_id, s);
+    if (!gate.allowed) throw new HttpError(429, gate.reason!);
+    if (principal.kind === "admin" && this.busySessions.has(s.id)) {
+      throw new HttpError(409, "Session launch or delivery in progress");
+    }
     if (s.transport === "none") {
       if (!canActAs(principal, s.id)) {
         throw new HttpError(403, `Cannot resume passive session "${s.id}" as "${principal.sessionId}"`);
@@ -573,7 +602,15 @@ export class Dispatcher {
       return { session: this.store.updateSession(s.id, { state: "idle" }, principal.sessionId || "human") };
     }
 
+    const quota = s.state === "blocked" && s.blocked_kind === "quota";
+    if (quota && !prompt && principal.kind === "admin" &&
+        this.store.listDeliveries({ target_session: s.id, status: "pending", limit: 1 }).length) {
+      this.quotaRetries.add(s.id);
+      await this.drainOnce();
+      return { session: this.store.getSession(s.id)!, queued: true };
+    }
     if (principal.kind === "session") {
+      if (quota) this.quotaRetries.add(s.id);
       this.store.emitTargetedEvent({
         type: "session.resume",
         source: principal.sessionId!,
@@ -587,9 +624,23 @@ export class Dispatcher {
 
     const msg = prompt || `[nest event] resumed ${s.id} ${this.resolveSessionCliContext(s).context}`;
 
-    const res = this.customHandler
-      ? await this.customHandler.deliver(s, msg, [])
-      : await this.rex.deliver(s, msg);
+    this.busySessions.add(s.id);
+    let res: DeliverResult;
+    try {
+      res = this.customHandler
+        ? await this.customHandler.deliver(s, msg, [])
+        : await this.rex.deliver(s, msg, quota);
+    } finally {
+      this.busySessions.delete(s.id);
+      this.scheduleDrain();
+    }
+    if (res.pendingInit) {
+      this.store.emitTargetedEvent({
+        type: "session.init", source: "human", source_trust_tier: "human",
+        target_session: s.id, payload: { prompt: msg },
+      });
+      return { session: this.store.getSession(s.id)!, queued: true };
+    }
 
     if (res.status === "failed") {
       if (res.reason?.includes("resume_unavailable")) {

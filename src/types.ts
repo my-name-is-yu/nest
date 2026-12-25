@@ -348,6 +348,8 @@ export interface DeliverResult {
   status: "delivered" | "deferred" | "failed";
   reason?: string;
   permanent?: boolean;
+  /** Reopening stopped before any input, so a direct resume needs to queue its prompt. */
+  pendingInit?: boolean;
 }
 
 export const MONITOR_REVALUATION_PROMPT =

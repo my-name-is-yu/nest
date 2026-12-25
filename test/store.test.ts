@@ -455,3 +455,27 @@ describe("NestStore — 5 Primitives & Monitor", () => {
     store.close();
   });
 });
+
+test("capacity counts live and uncertain runtimes, not passive participants or stopped history", () => {
+  const store = new NestStore(":memory:");
+  try {
+    const group_id = "physical";
+    store.updateGroup(group_id, { max_sessions: 1 });
+    store.registerSession({ id: "observer", group_id, mode: "passive", transport: "none", harness: "gui" });
+    const available = () => store.checkCanSpawn(group_id, -1).allowed;
+    expect(available()).toBe(true);
+    store.registerSession({ id: "worker", group_id, mode: "managed", transport: "rex", harness: "codex" });
+    for (const state of ["idle", "working", "blocked", "unknown"] as const) {
+      store.updateSession("worker", { state, blocked_kind: state === "blocked" ? "quota" : null });
+      expect(available()).toBe(false);
+    }
+    for (const stop_outcome of ["detached", "status_unavailable", "stop_unconfirmed", "stop_failed"] as const) {
+      store.updateSession("worker", { state: "unknown", stop_outcome });
+      expect(available()).toBe(false);
+    }
+    store.updateSession("worker", { state: "stopped", stop_outcome: "stopped" });
+    expect(available()).toBe(true);
+    store.updateSession("worker", { state: "retired" });
+    expect(available()).toBe(true);
+  } finally { store.close(); }
+});

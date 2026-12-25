@@ -50,7 +50,11 @@ export interface RexCallbacks {
   onActivityReady(): void;
 }
 
+export class UncertainSubmitError extends Error {}
+
 export interface RexSpawnOutcome {
+  /** Submission is independent of the state reported by the first turn. */
+  submitted: boolean;
   native_id?: string;
   rex_session_id: string;
   rex_block_id: string;
@@ -694,6 +698,7 @@ export class RexRuntime {
     cfg: HarnessConfig | null,
   ): BlockedKind {
     if (msg && this.matchQuotaPattern(msg, cfg)) return "quota";
+    if (oscKind === "quota" || oscKind === "error") return oscKind;
     if (oscKind === "permission" || oscKind === "question" || oscKind === "auth") {
       return oscKind;
     }
@@ -1005,7 +1010,7 @@ export class RexRuntime {
       if ((this.blockStatusEpoch.get(rexBlockId) ?? 0) === preEpoch) {
         opts?.onSubmitFailed?.();
       }
-      const uncertain = hostName !== "local" && this.isTransportError(keyRes);
+      const uncertain = this.isTransportError(keyRes);
       return { exec: keyRes, statusMoved: false, uncertain, postStatus: null };
     }
 
@@ -1020,6 +1025,7 @@ export class RexRuntime {
     const curEpoch = this.blockStatusEpoch.get(rexBlockId) ?? 0;
     const postSt = this.getBlockProgramStatus(rexSessionId, rexBlockId, hostName);
     const statusMoved =
+      postSt.rawState === "error" || postSt.rawState === "failed" ||
       curEpoch > preEpoch ||
       (postSt.updatedAt !== null && postSt.updatedAt !== preUpdatedAt) ||
       postSt.rawState === "working" ||
@@ -1035,7 +1041,7 @@ export class RexRuntime {
         if ((this.blockStatusEpoch.get(rexBlockId) ?? 0) === preEpoch) {
           opts?.onSubmitFailed?.();
         }
-        const uncertain = hostName !== "local" && this.isTransportError(retryRes);
+        const uncertain = this.isTransportError(retryRes);
         return { exec: retryRes, statusMoved: false, uncertain, postStatus: postSt };
       }
       return { exec: retryRes, statusMoved: false, postStatus: postSt };
@@ -1253,7 +1259,7 @@ export class RexRuntime {
     try {
       this.store.updateSession(
         session.id,
-        { rex_session_id: sessionId, rex_block_id: blockId },
+        { rex_session_id: sessionId, rex_block_id: blockId, state: "unknown", stop_outcome: null },
         "rex_spawn",
       );
     } catch {}
@@ -1283,6 +1289,11 @@ export class RexRuntime {
         const st = this.getBlockProgramStatus(sessionId, blockId, hostName);
         if (st.rawState) {
           sawOsc = true;
+          const quota = this.matchQuotaPattern(st.msg ?? "", cfg);
+          if (quota || st.kind === "quota") {
+            return { submitted: false, rex_session_id: sessionId, rex_block_id: blockId,
+              state: "blocked", blocked_kind: "quota", blocked_reason: quota || st.msg || "quota" };
+          }
           if (st.rawState === "idle" || st.rawState === "done") {
             oscReady = true;
             readyUpdatedAt = st.updatedAt;
@@ -1301,13 +1312,14 @@ export class RexRuntime {
       const quotaLine = this.matchQuotaPattern(tail, cfg);
 
       if (!oscReady && (lastBlockedMsg || blockedPat || quotaLine)) {
-        const reason = lastBlockedMsg || quotaLine || `Screen matched blocked prompt (${blockedPat})`;
+        const reason = quotaLine || lastBlockedMsg || `Screen matched blocked prompt (${blockedPat})`;
         const kind: BlockedKind = quotaLine
           ? "quota"
           : this.classifyBlockedKind(lastBlockedKind, reason, cfg);
         return {
           rex_session_id: sessionId,
           rex_block_id: blockId,
+          submitted: false,
           state: "blocked",
           blocked_kind: kind,
           blocked_reason: reason,
@@ -1322,10 +1334,11 @@ export class RexRuntime {
           verifyOscSubmit: false,
         });
         if (sRes.exec.status !== 0) {
+          if (sRes.uncertain) throw new UncertainSubmitError("Rex submit uncertain, not auto-resending");
           throw new Error(`rex send failed: ${sRes.exec.stderr.trim()}`);
         }
         this.lastSentAt.set(session.id, Date.now());
-        return { rex_session_id: sessionId, rex_block_id: blockId, state: "unknown" };
+        return { submitted: true, rex_session_id: sessionId, rex_block_id: blockId, state: "unknown" };
       }
 
       if (this.submitDelayMs > 0) await Bun.sleep(this.submitDelayMs);
@@ -1345,6 +1358,7 @@ export class RexRuntime {
           }),
       });
       if (sRes.exec.status !== 0) {
+        if (sRes.uncertain) throw new UncertainSubmitError("Rex submit uncertain, not auto-resending");
         throw new Error(`rex send failed: ${sRes.exec.stderr.trim() || sRes.exec.stdout.trim()}`);
       }
       this.lastSentAt.set(session.id, Date.now());
@@ -1356,35 +1370,35 @@ export class RexRuntime {
         if (immediate) capturedNativeId = immediate;
       }
 
-      const liveAfter = this.store.getSession(session.id);
-      if (liveAfter && (this.blockStatusEpoch.get(blockId) ?? 0) > preEpoch) {
-        return {
-          ...(capturedNativeId ? { native_id: capturedNativeId } : {}),
-          rex_session_id: sessionId,
-          rex_block_id: blockId,
-          state: liveAfter.state,
-        };
-      }
-      if (sRes.statusMoved && sRes.postStatus?.state && sRes.postStatus.state !== "working") {
-        if (sRes.postStatus.state === "idle") {
-          this.cb.onStateChange(session.id, "idle", "rex_osc7501", {
-            blockedKind: null,
-            stateReason: null,
-          });
-        }
-        return {
-          ...(capturedNativeId ? { native_id: capturedNativeId } : {}),
-          rex_session_id: sessionId,
-          rex_block_id: blockId,
-          state: sRes.postStatus.state,
-        };
-      }
-      return {
+      const submitted = {
+        submitted: true,
         ...(capturedNativeId ? { native_id: capturedNativeId } : {}),
         rex_session_id: sessionId,
         rex_block_id: blockId,
-        state: "working",
       };
+      const live = this.store.getSession(session.id);
+      if (live && (this.blockStatusEpoch.get(blockId) ?? 0) > preEpoch) {
+        return {
+          ...submitted,
+          state: live.state,
+          blocked_kind: live.blocked_kind,
+          blocked_reason: live.state_reason ?? undefined,
+        };
+      }
+      const st = sRes.postStatus;
+      if (sRes.statusMoved && st?.state && st.state !== "working") {
+        const quota = this.matchQuotaPattern(st.msg ?? "", cfg);
+        if (quota || st.state === "blocked") {
+          return {
+            ...submitted,
+            state: "blocked",
+            blocked_kind: quota ? "quota" : this.classifyBlockedKind(st.kind, st.msg, cfg),
+            blocked_reason: quota || st.msg || st.kind || "blocked",
+          };
+        }
+        return { ...submitted, state: st.state };
+      }
+      return { ...submitted, state: "working" };
     }
 
     // Non-OSC-7501 harness
@@ -1400,6 +1414,7 @@ export class RexRuntime {
       return {
         rex_session_id: sessionId,
         rex_block_id: blockId,
+        submitted: false,
         state: "blocked",
         blocked_kind: this.classifyBlockedKind(null, reason, cfg),
         blocked_reason: reason,
@@ -1411,13 +1426,17 @@ export class RexRuntime {
       verifyOscSubmit: false,
     });
     if (sRes.exec.status !== 0) {
+      if (sRes.uncertain) throw new UncertainSubmitError("Rex submit uncertain, not auto-resending");
       throw new Error(`rex send failed: ${sRes.exec.stderr.trim()}`);
     }
     this.lastSentAt.set(session.id, Date.now());
-    return { rex_session_id: sessionId, rex_block_id: blockId, state: "unknown" };
+    return { submitted: true, rex_session_id: sessionId, rex_block_id: blockId, state: "unknown" };
   }
 
-  async deliver(session: SessionRecord, line: string): Promise<DeliverResult> {
+  async deliver(session: SessionRecord, line: string, retryQuota = false): Promise<DeliverResult> {
+    if (session.state === "blocked" && session.blocked_kind === "quota" && !retryQuota) {
+      return { status: "deferred", reason: "Waiting for quota recovery" };
+    }
     if (!this.available) {
       return { status: "deferred", reason: "Rex server unavailable" };
     }
@@ -1477,11 +1496,12 @@ export class RexRuntime {
             },
             "rex_reopen",
           );
-          if (reopened.state === "blocked") {
-            const kind = reopened.blocked_kind ?? "permission";
+          if (!reopened.submitted && reopened.state === "blocked") {
+            const kind = reopened.blocked_kind ?? "other";
             this.cb.onSessionBlocked(session.id, reopened.blocked_reason || "blocked on reopen", kind);
             return {
               status: "deferred",
+              pendingInit: true,
               reason: `Reopened block is blocked (${reopened.blocked_reason})`,
             };
           }
@@ -1489,6 +1509,7 @@ export class RexRuntime {
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const permanent =
+            err instanceof UncertainSubmitError ||
             err instanceof ResumeUnavailableError ||
             msg.includes("resume_unavailable") ||
             msg.includes("Refusing unsafe resume_last_cmd");
@@ -1548,7 +1569,7 @@ export class RexRuntime {
       }
       return { status: "deferred", reason };
     }
-    if (session.state === "blocked" && (session.blocked_kind === "quota" || session.blocked_kind === "error")) {
+    if (session.state === "blocked" && session.blocked_kind === "error") {
       return {
         status: "deferred",
         reason: `Session is blocked:${session.blocked_kind} (${session.state_reason || "stalled"})`,
@@ -1596,8 +1617,10 @@ export class RexRuntime {
     if (sRes.exec.status !== 0) {
       if (sRes.uncertain) {
         const errText = sRes.exec.stderr.trim() || sRes.exec.error || "host disconnected during submit";
-        this.store.setHostState(hostName, false, errText);
-        this.scheduleHostReconnect(hostName, 5000);
+        if (hostName !== "local") {
+          this.store.setHostState(hostName, false, errText);
+          this.scheduleHostReconnect(hostName, 5000);
+        }
         return {
           status: "failed",
           permanent: true,
