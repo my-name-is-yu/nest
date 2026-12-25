@@ -564,3 +564,59 @@ test("CLI uses the selected session for board scope and never substitutes admin 
   expect((await cli("--as", "missing", "group", "set", "lab", "--monitor-on")).code).toBe(1);
   expect(env.store.getGroup("lab")?.monitor_enabled).toBe(false);
 });
+
+test("board sign-in grants only read access and keeps credentials out of HTML and links", async () => {
+  const { baseUrl, adminToken, store } = await setupEnv();
+  const author = { author: "human", author_trust_tier: "human" } as const;
+  const { post } = store.createPost({
+    ...author,
+    title: "Original <topic>",
+    body: "日本語 <script>alert(1)</script>",
+  });
+  const reply = store.createPost({
+    ...author,
+    topic_id: post.topic_id,
+    reply_to: post.id,
+    body: "Latest reply",
+  });
+  const url = baseUrl + "/board";
+  const login = (password: string) =>
+    fetch(url, {
+      method: "POST",
+      body: new URLSearchParams({ password }),
+      redirect: "manual",
+    });
+  expect(await (await fetch(url)).text()).not.toContain("Latest reply");
+  expect((await login("wrong")).status).toBe(401);
+  const response = await login(adminToken);
+  expect(response.status).toBe(303);
+  expect(response.headers.get("location")).toBe("/board");
+  const cookie = response.headers.get("set-cookie")!;
+  for (const flag of ["Secure", "HttpOnly", "SameSite=Strict", "Path=/board"])
+    expect(cookie).toContain(flag);
+  expect(cookie).not.toContain(adminToken);
+  const headers = { cookie: cookie.split(";")[0] };
+  const feed = await (await fetch(url, { headers })).text();
+  expect(feed).toContain("Latest reply");
+  expect(feed).toContain("1 reply");
+  expect(feed).not.toContain(adminToken);
+  expect(feed).not.toContain("token=");
+  expect((await fetch(baseUrl + "/api/topics", { headers })).status).toBe(401);
+  expect(
+    (await fetch(baseUrl + "/ui/delivery", { headers, method: "POST" })).status,
+  ).toBe(401);
+  const thread = await (
+    await fetch(url + "?topic=" + post.topic_id, { headers })
+  ).text();
+  expect(thread).toContain("日本語 &lt;script&gt;");
+  expect(thread).toContain("In reply to #" + post.id);
+  expect(store.boardFeed("", "日本語", 0, 1)[0].post.id).toBe(post.id);
+  expect(store.boardFeed("other", "", 0, 1)).toHaveLength(0);
+  expect(
+    store.boardThread(post.topic_id, store.boardPosition(reply.post), 1)[0].id,
+  ).toBe(reply.post.id);
+  await fetch(url + "/logout", { headers, method: "POST", redirect: "manual" });
+  expect(await (await fetch(url, { headers })).text()).not.toContain(
+    "Latest reply",
+  );
+});

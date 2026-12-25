@@ -1,3 +1,4 @@
+import { createBoard } from "./board.ts";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { canActAs, constantTimeHexEqual, hashToken } from "./auth.ts";
@@ -63,6 +64,7 @@ async function readJsonBody(req: Request): Promise<Record<string, unknown>> {
 
 export function createNestServer(cfg: ServerConfig) {
   const adminHash = hashToken(cfg.adminToken);
+  const board = createBoard(cfg.store, adminHash);
   let cachedCliBundle: string | null = null;
 
   function getPortableCliBundle(): string {
@@ -224,6 +226,7 @@ ${locks
       const method = req.method;
 
       try {
+        if (path === "/board" || path === "/board/logout") return await board(req, url);
         // Health endpoint (minimal, unauthenticated)
         if (method === "GET" && path === "/api/health") {
           return jsonResp({

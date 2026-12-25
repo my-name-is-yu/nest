@@ -1130,6 +1130,37 @@ export class NestStore {
     return rows.map((r) => this.mapTopic(r));
   }
 
+  boardFeed(group: string, query: string, offset: number, limit: number) {
+    const rows = this.db.query(`
+      WITH matches AS (
+        SELECT max(p.id) AS latest FROM topics t JOIN posts p ON p.topic_id=t.id
+        WHERE (?='' OR t.group_id=?)
+          AND (?='' OR instr(lower(t.title),lower(?)) OR instr(lower(p.body),lower(?)))
+        GROUP BY t.id ORDER BY latest DESC LIMIT ? OFFSET ?
+      )
+      SELECT p.*, t.group_id, t.title AS topic_title,
+        (SELECT count(*) FROM posts WHERE topic_id=t.id) AS post_count
+      FROM matches m JOIN posts p ON p.id=m.latest JOIN topics t ON t.id=p.topic_id
+      ORDER BY p.id DESC
+    `).all(group, group, query, query, query, limit, offset) as Record<string, unknown>[];
+    return rows.map(row => ({ post: this.mapPost(row), count: Number(row.post_count) }));
+  }
+
+  boardPosition(post: PostRecord): number {
+    const row = this.db.query<{ position: number }, [number, number]>(
+      "SELECT count(*) AS position FROM posts WHERE topic_id=? AND id<?"
+    ).get(post.topic_id, post.id);
+    return row!.position;
+  }
+
+  boardThread(topicId: number, offset: number, limit: number): PostRecord[] {
+    const rows = this.db.query(`
+      SELECT p.*, t.group_id FROM posts p JOIN topics t ON t.id=p.topic_id
+      WHERE p.topic_id=? ORDER BY p.id LIMIT ? OFFSET ?
+    `).all(topicId, limit, offset) as Record<string, unknown>[];
+    return rows.map(row => this.mapPost(row));
+  }
+
   getPost(id: number): PostRecord | null {
     const r = this.db
       .query(
