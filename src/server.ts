@@ -124,11 +124,11 @@ button{font-family:inherit;padding:5px 10px;cursor:pointer}
 </div>
 
 <h2>Sessions (${sessions.length})</h2>
-<table><tr><th>ID</th><th>Group</th><th>Harness / Provider / Mode</th><th>State</th><th>Last Activity</th><th>Rex Block</th><th>Reason / Description</th></tr>
+<table><tr><th>ID</th><th>Group</th><th>Host / Env</th><th>Harness / Provider / Mode</th><th>State</th><th>Last Activity</th><th>Reason / Description</th></tr>
 ${sessions
   .map(
     (s) =>
-      `<tr><td><b>${escHtml(s.id)}</b></td><td>${escHtml(s.group_id)}</td><td>${escHtml(s.harness)}${s.provider ? ` (${escHtml(s.provider)})` : ""} / ${escHtml(s.mode)} / ${escHtml(s.transport)}</td><td><span class="badge ${escHtml(s.state)}">${escHtml(s.state)}${s.blocked_kind ? `:${escHtml(s.blocked_kind)}` : ""}</span></td><td>${escHtml(s.last_activity_at)}</td><td>${escHtml(s.rex_block_id ? `${s.rex_session_id ?? ""} / ${s.rex_block_id}` : "-")}</td><td>${s.state_reason ? `<b>[${escHtml(s.state_reason)}]</b> ` : ""}${escHtml(s.description)}</td></tr>`,
+      `<tr><td><b>${escHtml(s.id)}</b></td><td>${escHtml(s.group_id)}</td><td>${escHtml(s.host)}${s.host_status === "offline" ? " <b>(offline)</b>" : ""} / ${escHtml(s.environment)}</td><td>${escHtml(s.harness)}${s.provider ? ` (${escHtml(s.provider)})` : ""} / ${escHtml(s.mode)} / ${escHtml(s.transport)}</td><td><span class="badge ${escHtml(s.state)}">${escHtml(s.state)}${s.blocked_kind ? `:${escHtml(s.blocked_kind)}` : ""}</span></td><td>${escHtml(s.last_activity_at)}</td><td>${s.state_reason ? `<b>[${escHtml(s.state_reason)}]</b> ` : ""}${escHtml(s.description)}</td></tr>`,
   )
   .join("")}
 </table>
@@ -205,11 +205,19 @@ ${locks
 
         const principal = authenticate(req, url);
 
-        // ---- Harnesses & Provider Usage (Pull-only) ----
+        // ---- Harnesses, Hosts & Provider Usage (Pull-only) ----
         if (method === "GET" && path === "/api/harnesses") {
           return jsonResp({
             config_path: cfg.paths.harnessesPath,
             harnesses: cfg.dispatcher.harnesses.list(),
+          });
+        }
+
+        if (method === "GET" && path === "/api/hosts") {
+          const verbose = url.searchParams.get("verbose") === "1";
+          return jsonResp({
+            config_path: cfg.paths.hostsPath,
+            hosts: cfg.dispatcher.rex.checkHosts({ verbose }),
           });
         }
 
@@ -264,11 +272,13 @@ ${locks
         // ---- Sessions ----
         if (method === "GET" && path === "/api/sessions") {
           const groupId = url.searchParams.get("group") || undefined;
+          const host = url.searchParams.get("host") || undefined;
           const includeRetired = url.searchParams.get("include_retired") === "1";
           return jsonResp({
             sessions: cfg.store
               .listSessions({
                 group_id: groupId,
+                host,
                 include_retired: includeRetired,
               })
               .map(publicSession),
@@ -292,6 +302,8 @@ ${locks
           const reg = cfg.store.registerSession({
             id,
             group_id: body.group_id ? String(body.group_id) : undefined,
+            host: body.host ? String(body.host) : undefined,
+            environment: body.environment ? String(body.environment) : undefined,
             harness: harnessName,
             provider: inferredProvider,
             mode: (body.mode as SessionMode) || "passive",
@@ -313,7 +325,7 @@ ${locks
             issue_token: principal.kind === "admin" && body.issue_token !== false,
           });
           if (reg.token) saveSessionToken(cfg.paths, reg.session.id, reg.token);
-          if (reg.session.rex_session_id) cfg.dispatcher.rex.watchSession(reg.session.rex_session_id);
+          if (reg.session.rex_session_id) cfg.dispatcher.rex.watchSession(reg.session.rex_session_id, reg.session.host);
           return jsonResp({ ...reg, session: publicSession(reg.session) }, reg.created ? 201 : 200);
         }
 
@@ -327,6 +339,8 @@ ${locks
               id: body.id ? String(body.id) : undefined,
               prompt,
               harness,
+              host: body.host ? String(body.host) : undefined,
+              environment: body.environment ? String(body.environment) : undefined,
               group_id: body.group_id ? String(body.group_id) : undefined,
               cwd: body.cwd ? String(body.cwd) : undefined,
               model: body.model ? String(body.model) : undefined,
@@ -378,7 +392,7 @@ ${locks
               },
               principal.sessionId || "human",
             );
-            if (updated.rex_session_id) cfg.dispatcher.rex.watchSession(updated.rex_session_id);
+            if (updated.rex_session_id) cfg.dispatcher.rex.watchSession(updated.rex_session_id, updated.host);
             return jsonResp({ session: publicSession(updated) });
           }
         }
@@ -399,6 +413,7 @@ ${locks
           requireAdmin(principal);
           const body = await readJsonBody(req);
           const res = cfg.dispatcher.syncAll({
+            host: body.host ? String(body.host) : undefined,
             importRex: body.import_rex !== false,
             groupId: body.group_id ? String(body.group_id) : undefined,
           });

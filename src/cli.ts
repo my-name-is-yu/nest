@@ -23,22 +23,23 @@ Global flags:
   --json            Output raw JSON
 
 Daemon:
-  daemon start [--host 127.0.0.1] [--port 7431] [--no-rex]
-  daemon run   [--host 127.0.0.1] [--port 7431] [--no-rex]
+  daemon start [--host 127.0.0.1] [--port 7431] [--public-url <URL>] [--no-rex]
+  daemon run   [--host 127.0.0.1] [--port 7431] [--public-url <URL>] [--no-rex]
   daemon stop
   daemon status
 
-Sessions, Harnesses & Provider Usage:
-  ls / list [--group <id>] [--all]
-  register --id <name> [--group <g>] [--harness <h>] [--provider <p>] [--mode attached|passive]
-           [--transport rex|none] [--native-id <id>]
+Sessions, Hosts, Harnesses & Provider Usage:
+  ls / list [--group <id>] [--host <name>] [--all]
+  register --id <name> [--group <g>] [--host <name>] [--harness <h>] [--provider <p>]
+           [--mode attached|passive] [--transport rex|none] [--native-id <id>]
            [--rex-session <sid>] [--rex-block <bid>] [--cwd <dir>] [--desc <text>]
   update "<description>" [--state working|idle|blocked|unknown] [--blocked-kind <k>] [--reason <text>]
-  spawn "<prompt>" [--id <name>] [--harness <name>] [--group <g>]
-        [--cwd <dir>] [--model <m>] [--desc <text>] [--rex-session <label>]
+  spawn "<prompt>" [--id <name>] [--host <name>] [--harness <name>] [--env <name>]
+        [--group <g>] [--cwd <dir>] [--model <m>] [--desc <text>] [--rex-session <label>]
   resume <id> [prompt]
   retire <id>
-  sync [--group <g>]
+  sync [--host <name>] [--group <g>]
+  hosts [--verbose]
   harnesses
   usage [--provider <name>]
 
@@ -99,6 +100,7 @@ function parseOpts(args: string[]): { pos: string[]; opts: Record<string, string
   const boolFlags = new Set([
     "all",
     "unread",
+    "verbose",
     "follow",
     "force",
     "no-rex",
@@ -212,7 +214,7 @@ async function handleDaemon(flags: GlobalFlags, args: string[]): Promise<void> {
           return;
         }
       } catch {}
-      await Bun.sleep(150);
+      await new Promise((r) => setTimeout(r, 150));
     }
     throw new Error(`nestd did not become healthy at ${healthUrl}; check ${paths.logPath}`);
   }
@@ -268,6 +270,7 @@ async function main() {
     const { opts } = parseOpts(args);
     const qs = new URLSearchParams();
     if (opts.group) qs.set("group", String(opts.group));
+    if (opts.host) qs.set("host", String(opts.host));
     if (opts.all) qs.set("include_retired", "1");
     const d = await api(flags, "GET", `/api/sessions?${qs.toString()}`);
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
@@ -275,10 +278,33 @@ async function main() {
     if (sessions.length === 0) return console.log("No sessions registered.");
     for (const s of sessions) {
       const stateLabel = s.blocked_kind ? `${s.state}:${s.blocked_kind}` : String(s.state);
+      const hostLabel = s.host_status === "offline" ? `${s.host}(offline)` : String(s.host || "local");
+      const envPart = s.environment && s.environment !== "local" ? ` env=${s.environment}` : "";
       const provPart = s.provider ? `(${s.provider})` : "";
       const reasonPart = s.state_reason ? ` reason="${s.state_reason}"` : "";
       console.log(
-        `${String(s.id).padEnd(20)} [${stateLabel.padEnd(13)}] group=${s.group_id} ${s.harness}${provPart}/${s.mode}/${s.transport} active=${s.last_activity_at}${reasonPart}  ${s.description || ""}`,
+        `${String(s.id).padEnd(20)} [${stateLabel.padEnd(13)}] host=${hostLabel.padEnd(14)}${envPart} group=${s.group_id} ${s.harness}${provPart}/${s.mode}/${s.transport} active=${s.last_activity_at}${reasonPart}  ${s.description || ""}`,
+      );
+    }
+    return;
+  }
+
+  if (cmd === "hosts") {
+    const { opts } = parseOpts(args);
+    const qs = opts.verbose ? "?verbose=1" : "";
+    const d = await api(flags, "GET", `/api/hosts${qs}`);
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    console.log(`Config path: ${d.config_path}`);
+    for (const h of (d.hosts as Record<string, unknown>[]) || []) {
+      const c = (h.session_counts ?? {}) as Record<string, number>;
+      const harnesses = Array.isArray(h.harnesses) ? (h.harnesses as string[]).join(",") : "";
+      const errPart = h.error ? ` (${h.error})` : "";
+      const res = h.resources as Record<string, unknown> | null | undefined;
+      const resPart = res
+        ? `  load=${res.cpu_load_1m}/${res.cpu_cores}c mem_free=${res.mem_free_gb}/${res.mem_total_gb}GB${res.power ? ` power=${res.power}` : ""}`
+        : "";
+      console.log(
+        `${String(h.name).padEnd(12)} [${String(h.status).padEnd(7)}] working=${c.working ?? 0} idle=${c.idle ?? 0} blocked=${c.blocked ?? 0} harnesses=${harnesses}${resPart}${errPart}`,
       );
     }
     return;
@@ -353,6 +379,8 @@ async function main() {
     const d = await api(flags, "POST", "/api/sessions/register", {
       id,
       group_id: opts.group ? String(opts.group) : undefined,
+      host: opts.host ? String(opts.host) : undefined,
+      environment: opts.env ? String(opts.env) : undefined,
       harness: defaultHarness,
       provider: opts.provider ? String(opts.provider) : undefined,
       mode: defaultMode,
@@ -406,8 +434,10 @@ async function main() {
       id: opts.id ? String(opts.id) : undefined,
       prompt,
       harness: opts.harness ? String(opts.harness) : "codex",
+      host: opts.host ? String(opts.host) : undefined,
+      environment: opts.env ? String(opts.env) : undefined,
       group_id: opts.group ? String(opts.group) : undefined,
-      cwd: opts.cwd ? String(opts.cwd) : process.cwd(),
+      cwd: opts.cwd ? String(opts.cwd) : (opts.host && String(opts.host) !== "local" ? undefined : process.cwd()),
       model: opts.model ? String(opts.model) : undefined,
       description: opts.desc ? String(opts.desc) : undefined,
       rex_session: opts["rex-session"] ? String(opts["rex-session"]) : undefined,
@@ -415,7 +445,7 @@ async function main() {
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
     const s = d.session as Record<string, unknown>;
     console.log(
-      `spawned ${s.id} (group=${s.group_id}, ${s.harness}/${s.transport}, state=${s.state}, rex=${s.rex_session_id || "-"}/${s.rex_block_id || "-"})` +
+      `spawned ${s.id} (host=${s.host}, env=${s.environment}, group=${s.group_id}, ${s.harness}/${s.transport}, state=${s.state}, rex=${s.rex_session_id || "-"}/${s.rex_block_id || "-"})` +
         (d.blocked_reason ? `\n  blocked: ${d.blocked_reason} (approve in Rex to deliver initial prompt)` : ""),
     );
     return;
@@ -444,6 +474,7 @@ async function main() {
   if (cmd === "sync") {
     const { opts } = parseOpts(args);
     const d = await api(flags, "POST", "/api/sync", {
+      host: opts.host ? String(opts.host) : undefined,
       import_rex: !opts["no-rex"],
       group_id: opts.group ? String(opts.group) : undefined,
     });

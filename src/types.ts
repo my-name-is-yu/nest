@@ -2,7 +2,50 @@ export type SessionMode = "managed" | "attached" | "passive";
 export type SessionTransport = "rex" | "none";
 export type SessionState = "working" | "idle" | "blocked" | "unknown" | "stopped" | "retired";
 export type BlockedKind = "permission" | "question" | "auth" | "quota" | "error" | "other";
+export type HostStatus = "online" | "offline";
 export type TrustTier = "human" | "standard" | "untrusted";
+
+export interface HostConfig {
+  name: string;
+  /** Rex `-S` target label or HTTPS URL; null means the local Rex server. */
+  endpoint: string | null;
+  /** Path to `nest` CLI binary on this host (if different from local). */
+  nest_bin?: string;
+  /** Nest daemon URL reachable from this host (e.g. Tailscale Serve HTTPS URL). */
+  nest_url?: string;
+  /** Default working directory on this host when `--cwd` is omitted. */
+  default_cwd?: string;
+  /** Optional PATH prefix prepended on this host before launching commands. */
+  path?: string;
+  /** Optional list of harnesses available on this host. */
+  harnesses?: string[];
+}
+
+export interface HostResources {
+  cpu_load_1m: number;
+  cpu_cores: number;
+  mem_total_gb: number;
+  mem_free_gb: number;
+  power: string | null;
+}
+
+export interface HostReport {
+  name: string;
+  endpoint: string | null;
+  status: HostStatus;
+  rex_version: string | null;
+  harnesses: string[];
+  session_counts: {
+    working: number;
+    idle: number;
+    blocked: number;
+    unknown: number;
+    stopped: number;
+  };
+  last_seen_at: string | null;
+  error?: string;
+  resources?: HostResources | null;
+}
 
 export interface HarnessConfig {
   name: string;
@@ -49,6 +92,9 @@ export interface HarnessConfig {
 export interface SessionRecord {
   id: string;
   group_id: string;
+  host: string;
+  host_status: HostStatus;
+  environment: string;
   harness: string;
   provider: string | null;
   mode: SessionMode;
@@ -207,6 +253,8 @@ export interface SpawnRequest {
   id?: string;
   prompt: string;
   harness: string;
+  host?: string;
+  environment?: string;
   group_id?: string;
   cwd?: string;
   model?: string;

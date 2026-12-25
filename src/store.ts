@@ -8,6 +8,7 @@ import type {
   DeliveryStatus,
   EventRecord,
   GroupRecord,
+  HostStatus,
   LockRecord,
   PostRecord,
   SessionMode,
@@ -118,6 +119,8 @@ export class NestStore {
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
         group_id TEXT NOT NULL REFERENCES groups(id),
+        host TEXT NOT NULL DEFAULT 'local',
+        environment TEXT NOT NULL DEFAULT 'local',
         harness TEXT NOT NULL,
         provider TEXT,
         mode TEXT NOT NULL,
@@ -139,6 +142,14 @@ export class NestStore {
         auth_token_hash TEXT,
         last_activity_at TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS host_states (
+        name TEXT PRIMARY KEY,
+        online INTEGER NOT NULL DEFAULT 1,
+        last_seen_at TEXT,
+        last_error TEXT,
         updated_at TEXT NOT NULL
       );
 
@@ -234,6 +245,8 @@ export class NestStore {
     const cols = new Set(
       (this.db.query(`PRAGMA table_info(sessions)`).all() as { name: string }[]).map((c) => c.name),
     );
+    if (!cols.has("host")) this.db.exec(`ALTER TABLE sessions ADD COLUMN host TEXT NOT NULL DEFAULT 'local'`);
+    if (!cols.has("environment")) this.db.exec(`ALTER TABLE sessions ADD COLUMN environment TEXT NOT NULL DEFAULT 'local'`);
     if (!cols.has("resume_command_json")) this.db.exec(`ALTER TABLE sessions ADD COLUMN resume_command_json TEXT`);
     if (!cols.has("provider")) this.db.exec(`ALTER TABLE sessions ADD COLUMN provider TEXT`);
     if (!cols.has("blocked_kind")) this.db.exec(`ALTER TABLE sessions ADD COLUMN blocked_kind TEXT`);
@@ -244,6 +257,74 @@ export class NestStore {
     }
 
     this.ensureGroup("default");
+  }
+
+  // ---- Host Connectivity State ----
+
+  setHostState(
+    name: string,
+    online: boolean,
+    error?: string | null,
+  ): { changed: boolean; online: boolean; last_seen_at: string | null } {
+    const key = name.trim().toLowerCase() || "local";
+    const now = nowIso();
+    let changed = false;
+    let lastSeenAt: string | null = online ? now : null;
+    const emitted: EventRecord[] = [];
+
+    const tx = this.db.transaction(() => {
+      const prev = this.db
+        .query(`SELECT online, last_seen_at FROM host_states WHERE name = ?`)
+        .get(key) as { online: number; last_seen_at: string | null } | null;
+
+      const prevOnline = prev ? Boolean(prev.online) : true;
+      lastSeenAt = online ? now : (prev?.last_seen_at ?? null);
+      changed = prev !== null ? prevOnline !== online : !online;
+
+      this.db
+        .query(
+          `INSERT INTO host_states (name, online, last_seen_at, last_error, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(name) DO UPDATE SET
+             online = excluded.online,
+             last_seen_at = COALESCE(excluded.last_seen_at, host_states.last_seen_at),
+             last_error = excluded.last_error,
+             updated_at = excluded.updated_at`,
+        )
+        .run(key, online ? 1 : 0, lastSeenAt, online ? null : (error ?? null), now);
+
+      if (changed) {
+        const evType = online ? "host.online" : "host.offline";
+        const ev = this.insertEventTx(evType, "system", null, {
+          host: key,
+          ...(error && !online ? { error } : {}),
+        });
+        emitted.push(ev);
+
+        if (!online) {
+          // Bump activity epoch on groups hosting sessions on this offline host so Monitor
+          // can observe the connectivity loss once, WITHOUT altering any session's last observed state.
+          const groups = this.db
+            .query(`SELECT DISTINCT group_id FROM sessions WHERE host = ? AND state != 'retired'`)
+            .all(key) as { group_id: string }[];
+          for (const g of groups) {
+            this.bumpGroupActivityTx(g.group_id, ev.seq, "system");
+          }
+        }
+      }
+    });
+    tx();
+    for (const ev of emitted) this.notifyListeners(ev);
+    return { changed, online, last_seen_at: lastSeenAt };
+  }
+
+  getHostState(name: string): { online: boolean; last_seen_at: string | null; last_error: string | null } {
+    const key = name.trim().toLowerCase() || "local";
+    const row = this.db
+      .query(`SELECT online, last_seen_at, last_error FROM host_states WHERE name = ?`)
+      .get(key) as { online: number; last_seen_at: string | null; last_error: string | null } | null;
+    if (!row) return { online: true, last_seen_at: null, last_error: null };
+    return { online: Boolean(row.online), last_seen_at: row.last_seen_at, last_error: row.last_error };
   }
 
   // ---- Groups & Budget ----
@@ -380,6 +461,8 @@ export class NestStore {
   registerSession(input: {
     id: string;
     group_id?: string;
+    host?: string;
+    environment?: string;
     harness: string;
     provider?: string | null;
     mode: SessionMode;
@@ -401,6 +484,8 @@ export class NestStore {
   }): { session: SessionRecord; token?: string; created: boolean } {
     const id = validateHandle(input.id);
     const groupId = (input.group_id || "default").trim();
+    const host = (input.host || "local").trim().toLowerCase() || "local";
+    const environment = (input.environment || "local").trim() || "local";
     const now = nowIso();
     let token: string | undefined;
     let created = false;
@@ -414,6 +499,8 @@ export class NestStore {
           .query(
             `UPDATE sessions SET
               group_id = COALESCE(?, group_id),
+              host = COALESCE(?, host),
+              environment = COALESCE(?, environment),
               harness = COALESCE(?, harness),
               provider = COALESCE(?, provider),
               mode = COALESCE(?, mode),
@@ -435,6 +522,8 @@ export class NestStore {
           )
           .run(
             input.group_id ?? null,
+            input.host ? host : null,
+            input.environment ? environment : null,
             input.harness ?? null,
             input.provider ?? null,
             input.mode ?? null,
@@ -469,15 +558,17 @@ export class NestStore {
         this.db
           .query(
             `INSERT INTO sessions (
-              id, group_id, harness, provider, mode, transport, native_id, resume_command_json,
+              id, group_id, host, environment, harness, provider, mode, transport, native_id, resume_command_json,
               rex_session_id, rex_block_id, cwd, model, description,
               state, blocked_kind, state_reason, trust_tier, created_by, spawn_depth, auth_token_hash,
               last_activity_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             id,
             groupId,
+            host,
+            environment,
             input.harness,
             input.provider ?? null,
             input.mode,
@@ -502,6 +593,8 @@ export class NestStore {
           );
         ev = this.insertEventTx("session.registered", input.created_by ?? id, groupId, {
           session_id: id,
+          host,
+          environment,
           harness: input.harness,
           provider: input.provider ?? null,
           mode: input.mode,
@@ -538,19 +631,27 @@ export class NestStore {
     return row ? this.mapSession(row) : null;
   }
 
-  getSessionByRexBlock(rexBlockId: string): SessionRecord | null {
-    const row = this.db
-      .query(`SELECT * FROM sessions WHERE rex_block_id = ?`)
-      .get(rexBlockId) as Record<string, unknown> | null;
+  getSessionByRexBlock(rexBlockId: string, host?: string): SessionRecord | null {
+    const row = (
+      host
+        ? this.db
+            .query(`SELECT * FROM sessions WHERE rex_block_id = ? AND host = ?`)
+            .get(rexBlockId, host.trim().toLowerCase())
+        : this.db.query(`SELECT * FROM sessions WHERE rex_block_id = ?`).get(rexBlockId)
+    ) as Record<string, unknown> | null;
     return row ? this.mapSession(row) : null;
   }
 
-  listSessions(opts?: { group_id?: string; include_retired?: boolean }): SessionRecord[] {
+  listSessions(opts?: { group_id?: string; host?: string; include_retired?: boolean }): SessionRecord[] {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
     if (opts?.group_id) {
       clauses.push("group_id = ?");
       params.push(opts.group_id);
+    }
+    if (opts?.host) {
+      clauses.push("host = ?");
+      params.push(opts.host.trim().toLowerCase());
     }
     if (!opts?.include_retired) {
       clauses.push("state != 'retired'");
@@ -562,12 +663,17 @@ export class NestStore {
     return rows.map((r) => this.mapSession(r));
   }
 
-  listPeersInSameCwd(sessionId: string, harness: string, cwd: string): SessionRecord[] {
+  listPeersInSameCwd(
+    sessionId: string,
+    harness: string,
+    cwd: string,
+    host = "local",
+  ): SessionRecord[] {
     const target = cwd ? resolve(cwd) : "";
     if (!target) return [];
     const rows = this.db
-      .query(`SELECT * FROM sessions WHERE id != ? AND harness = ? AND state != 'retired'`)
-      .all(sessionId, harness) as Record<string, unknown>[];
+      .query(`SELECT * FROM sessions WHERE id != ? AND harness = ? AND host = ? AND state != 'retired'`)
+      .all(sessionId, harness, host.trim().toLowerCase()) as Record<string, unknown>[];
     return rows
       .map((r) => this.mapSession(r))
       .filter((s) => s.cwd && resolve(s.cwd) === target);
@@ -706,9 +812,14 @@ export class NestStore {
   }
 
   private mapSession(r: Record<string, unknown>): SessionRecord {
+    const host = String(r.host || "local");
+    const hostOnline = this.getHostState(host).online;
     return {
       id: String(r.id),
       group_id: String(r.group_id),
+      host,
+      host_status: (hostOnline ? "online" : "offline") as HostStatus,
+      environment: String(r.environment || "local"),
       harness: String(r.harness),
       provider: r.provider ? String(r.provider) : null,
       mode: r.mode as SessionMode,
@@ -1302,11 +1413,13 @@ export class NestStore {
     return (
       this.db
         .query(
-          `SELECT COUNT(*) AS c FROM sessions
-           WHERE group_id = ?
+          `SELECT COUNT(*) AS c FROM sessions s
+           LEFT JOIN host_states hs ON hs.name = s.host
+           WHERE s.group_id = ?
+             AND COALESCE(hs.online, 1) = 1
              AND (
-               state IN ('working', 'unknown')
-               OR (state = 'blocked' AND blocked_kind IN ('permission', 'question', 'auth'))
+               s.state IN ('working', 'unknown')
+               OR (s.state = 'blocked' AND s.blocked_kind IN ('permission', 'question', 'auth'))
              )`,
         )
         .get(groupId) as { c: number }
@@ -1327,8 +1440,8 @@ export class NestStore {
 
   /**
    * Pending/delivering deliveries that can actually drive forward progress in this group.
-   * Deliveries queued for a session stuck in a non-human block (quota/error/other) or passive/retired
-   * sessions cannot make progress right now and must NOT prevent Monitor from waking!
+   * Deliveries queued for a session stuck in a non-human block (quota/error/other), on an offline host,
+   * or passive/retired sessions cannot make progress right now and must NOT prevent Monitor from waking!
    */
   private countActionablePendingDeliveriesTx(groupId: string, excludeMonitorEvents = false): number {
     const monFilter = excludeMonitorEvents ? `AND e.type != 'group.all_idle'` : "";
@@ -1338,11 +1451,13 @@ export class NestStore {
           `SELECT COUNT(*) AS c FROM deliveries d
            JOIN events e ON e.seq = d.event_seq
            JOIN sessions s ON s.id = d.target_session
+           LEFT JOIN host_states hs ON hs.name = s.host
            WHERE d.status IN ('pending', 'delivering')
              ${monFilter}
              AND s.group_id = ?
              AND s.state != 'retired'
              AND s.transport != 'none'
+             AND COALESCE(hs.online, 1) = 1
              AND NOT (
                s.state = 'blocked'
                AND (s.blocked_kind IS NULL OR s.blocked_kind NOT IN ('permission', 'question', 'auth'))

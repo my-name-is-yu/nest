@@ -1,6 +1,9 @@
 import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { canActAs, shouldHoldDelivery } from "./auth.ts";
 import { HarnessRegistry } from "./harnesses.ts";
+import { HostRegistry } from "./hosts.ts";
 import { saveSessionToken, type NestPaths } from "./paths.ts";
 import { RexRuntime, type RexRunner } from "./rex.ts";
 import { HttpError, NestStore } from "./store.ts";
@@ -12,6 +15,7 @@ import {
   type DeliveryRecord,
   type DeliverResult,
   type HarnessConfig,
+  type HostConfig,
   type SessionRecord,
   type SpawnRequest,
 } from "./types.ts";
@@ -34,8 +38,10 @@ export interface CustomTransportHandler {
 
 export class Dispatcher {
   public harnesses: HarnessRegistry;
+  public hosts: HostRegistry;
   public rex: RexRuntime;
   public usage: UsageService;
+  public publicNestUrl: string | null;
 
   private draining = false;
   private drainScheduled = false;
@@ -56,16 +62,30 @@ export class Dispatcher {
       rexRunner?: RexRunner;
       usageRunner?: UsageProbeRunner;
       extraHarnesses?: Record<string, Partial<HarnessConfig>>;
+      extraHosts?: Record<string, Partial<HostConfig>>;
+      publicNestUrl?: string | null;
       customHandler?: CustomTransportHandler;
     },
   ) {
     this.customHandler = opts?.customHandler ?? null;
+    this.publicNestUrl = opts?.publicNestUrl ?? process.env.NEST_PUBLIC_URL ?? null;
     this.harnesses = new HarnessRegistry(paths.harnessesPath, opts?.extraHarnesses);
+    this.hosts = new HostRegistry(paths.hostsPath, opts?.extraHosts);
     this.usage = new UsageService(this.harnesses, opts?.usageRunner);
+
+    const readSavedToken = (sessionId: string): string | null => {
+      try {
+        const fp = join(paths.tokensDir, `${sessionId}.token`);
+        return existsSync(fp) ? readFileSync(fp, "utf8").trim() : null;
+      } catch {
+        return null;
+      }
+    };
 
     this.rex = new RexRuntime(
       store,
       this.harnesses,
+      this.hosts,
       {
         onStateChange: (sessionId, state, source, meta) => {
           try {
@@ -121,6 +141,10 @@ export class Dispatcher {
       paths.home,
       opts?.enableRex !== false,
       opts?.rexRunner,
+      120,
+      500,
+      this.publicNestUrl,
+      readSavedToken,
     );
   }
 
@@ -139,6 +163,8 @@ export class Dispatcher {
         ev.type === "group.resumed" ||
         ev.type === "delivery.approved" ||
         ev.type === "session.state_changed" ||
+        ev.type === "host.offline" ||
+        ev.type === "host.online" ||
         ev.type === "rex_block_exit" ||
         ev.type === "process.exited" ||
         ev.type.startsWith("external.")
@@ -284,16 +310,19 @@ export class Dispatcher {
    * with the single explicit Monitor exception for `group.all_idle`.
    */
   formatDeliveryPayload(session: SessionRecord, batch: DeliveryRecord[]): string {
-    const homePart = process.env.NEST_HOME ? `, home=${this.paths.home}` : "";
+    const hostCfg = this.hosts.get(session.host) ?? { name: "local", endpoint: null };
+    const isRemote = hostCfg.endpoint !== null;
+    const effectiveUrl = this.hosts.resolveNestUrl(hostCfg, this.nestUrl, this.publicNestUrl);
+    const effectiveCli = isRemote ? (hostCfg.nest_bin || "nest") : this.nestBin;
+    const homePart = !isRemote && process.env.NEST_HOME ? `, home=${this.paths.home}` : "";
     const mon = batch.find((d) => d.event?.type === "group.all_idle");
     const nonMon = batch.filter((d) => d.event?.type !== "group.all_idle");
 
     if (mon && nonMon.length === 0) {
       const p = mon.event!.payload;
-      return `[nest monitor] group=${p.group_id} epoch=${p.epoch_seq} (as=${session.id}, cli=${this.nestBin}, url=${this.nestUrl}${homePart}): ${MONITOR_REVALUATION_PROMPT}`;
+      return `[nest monitor] group=${p.group_id} epoch=${p.epoch_seq} (as=${session.id}, cli=${effectiveCli}, url=${effectiveUrl}${homePart}): ${MONITOR_REVALUATION_PROMPT}`;
     }
 
-    // Deferred initial spawn prompt after a blocked startup modal (e.g. Trust this folder?) is resolved
     if (nonMon.length === 1 && nonMon[0].event?.type === "session.init" && !mon) {
       return String(nonMon[0].event.payload.prompt ?? "");
     }
@@ -314,7 +343,7 @@ export class Dispatcher {
     });
 
     const summary = parts.join(" | ");
-    const base = `[nest event] ${summary} (session=${session.id}, url=${this.nestUrl}, cli=${this.nestBin}${homePart})`;
+    const base = `[nest event] ${summary} (session=${session.id}, url=${effectiveUrl}, cli=${effectiveCli}${homePart})`;
     if (mon) {
       const p = mon.event!.payload;
       return `${base} | [nest monitor] group=${p.group_id} epoch=${p.epoch_seq}: ${MONITOR_REVALUATION_PROMPT}`;
@@ -334,6 +363,18 @@ export class Dispatcher {
         `Unknown harness "${req.harness}". Configured harnesses: ${available} (edit ${this.paths.harnessesPath} to add new harnesses).`,
       );
     }
+
+    const hostName = (req.host || "local").trim().toLowerCase() || "local";
+    const hostCfg = this.hosts.get(hostName);
+    if (!hostCfg) {
+      const availableHosts = this.hosts.list().map((h) => h.name).join(", ");
+      throw new HttpError(
+        400,
+        `Unknown host "${req.host}". Configured hosts: ${availableHosts} (edit ${this.paths.hostsPath} or run "rex hosts add").`,
+      );
+    }
+    const isRemote = hostCfg.endpoint !== null;
+    const environment = (req.environment || "local").trim() || "local";
 
     const creator = principal.sessionId || "human";
     const parent = principal.sessionId ? this.store.getSession(principal.sessionId) : null;
@@ -356,14 +397,20 @@ export class Dispatcher {
           ? "standard"
           : requestedTier;
 
+    const defaultCwd = isRemote
+      ? (req.cwd || hostCfg.default_cwd || "")
+      : (req.cwd || (parent && parent.host === "local" ? parent.cwd : "") || process.cwd());
+
     const { session, token } = this.store.registerSession({
       id,
       group_id: groupId,
+      host: hostCfg.name,
+      environment,
       harness: harnessCfg.name,
       provider: harnessCfg.provider ?? null,
       mode: "managed",
       transport: "rex",
-      cwd: req.cwd || parent?.cwd || process.cwd(),
+      cwd: defaultCwd,
       model: req.model ?? null,
       description: req.description || req.prompt.replace(/\s+/g, " ").slice(0, 120),
       state: "idle",
@@ -376,8 +423,12 @@ export class Dispatcher {
     if (token) saveSessionToken(this.paths, session.id, token);
 
     // Purely factual identity header (NO workflow/coordination instructions!)
-    const homeFlag = process.env.NEST_HOME ? ` home=${this.paths.home}` : "";
-    const factualHeader = `[nest session] id=${session.id} group=${session.group_id} url=${this.nestUrl} cli=${this.nestBin}${homeFlag}`;
+    const effectiveUrl = this.hosts.resolveNestUrl(hostCfg, this.nestUrl, this.publicNestUrl);
+    const effectiveCli = isRemote ? (hostCfg.nest_bin || "nest") : this.nestBin;
+    const homeFlag = !isRemote && process.env.NEST_HOME ? ` home=${this.paths.home}` : "";
+    const hostFlag = hostCfg.name !== "local" ? ` host=${hostCfg.name}` : "";
+    const envFlag = environment !== "local" ? ` env=${environment}` : "";
+    const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag} url=${effectiveUrl} cli=${effectiveCli}${homeFlag}`;
     const fullPrompt = `${factualHeader} ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
 
     try {
@@ -386,6 +437,7 @@ export class Dispatcher {
         : await this.rex.spawn(session, harnessCfg, fullPrompt, {
             rexSessionLabel: req.rex_session,
             mode: "start",
+            token,
           });
 
       const updated = this.store.updateSession(
@@ -555,9 +607,10 @@ export class Dispatcher {
     return { stopped_groups: stopped, failed_sessions: failed };
   }
 
-  syncAll(opts?: { importRex?: boolean; groupId?: string }) {
+  syncAll(opts?: { host?: string; importRex?: boolean; groupId?: string }) {
     return {
       rex: this.rex.syncLiveBlocks({
+        host: opts?.host,
         importNew: opts?.importRex !== false,
         groupId: opts?.groupId,
       }),

@@ -267,6 +267,9 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     const fakeSession = {
       id: "s1",
       group_id: "g1",
+      host: "local",
+      host_status: "online" as const,
+      environment: "local",
       harness: "my-future-agent",
       provider: null,
       mode: "managed" as const,

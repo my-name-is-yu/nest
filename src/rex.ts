@@ -1,11 +1,14 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { dirname } from "node:path";
 import type { HarnessRegistry } from "./harnesses.ts";
+import { collectLocalResources, type HostRegistry } from "./hosts.ts";
 import type { NestStore } from "./store.ts";
 import type {
   BlockedKind,
   DeliverResult,
   HarnessConfig,
+  HostConfig,
+  HostReport,
   SessionRecord,
   SessionState,
 } from "./types.ts";
@@ -84,15 +87,16 @@ const defaultRunner: RexRunner = {
 };
 
 /**
- * Unified Rex session runtime.
+ * Unified multi-host Rex session runtime.
  * Manages spawning, state monitoring (OSC 7501 + OSC 7577 + child_exited),
- * non-destructive delivery, approval/input-conflict guards, resume, and stop
- * uniformly across ANY Coding Agent configured in HarnessRegistry.
+ * non-destructive delivery, approval/input-conflict guards, host disconnect/reconcile,
+ * resume, and stop uniformly across local and remote (`rex -S <host>`) Rex servers.
  */
 export class RexRuntime {
   private available = false;
-  private globalEventsProc: ChildProcess | null = null;
+  private globalEventsProcs = new Map<string, ChildProcess>();
   private sessionWatchers = new Map<string, ChildProcess>();
+  private reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private lastSentAt = new Map<string, number>();
   private blockStatusEpoch = new Map<string, number>();
   private stopped = false;
@@ -100,6 +104,7 @@ export class RexRuntime {
   constructor(
     private store: NestStore,
     private harnesses: HarnessRegistry,
+    private hosts: HostRegistry,
     private cb: RexCallbacks,
     private nestUrl: string,
     private nestBin: string,
@@ -108,10 +113,53 @@ export class RexRuntime {
     private runner: RexRunner = defaultRunner,
     private submitDelayMs = 120,
     private verifySubmitDelayMs = 500,
+    private publicNestUrl?: string | null,
+    private readSessionToken?: (sessionId: string) => string | null,
   ) {}
 
   isAvailable(): boolean {
     return this.available;
+  }
+
+  private getHostOrDefault(hostName?: string | null): HostConfig {
+    return this.hosts.get(hostName || "local") ?? { name: "local", endpoint: null };
+  }
+
+  private hostArgs(hostName: string, args: string[]): string[] {
+    const cfg = this.hosts.get(hostName);
+    if (cfg?.endpoint) {
+      return ["-S", cfg.endpoint, ...args];
+    }
+    return args;
+  }
+
+  private execHost(
+    hostName: string,
+    args: string[],
+    opts?: { timeout?: number; input?: string },
+  ): RexExecResult {
+    return this.runner.execSync(this.hostArgs(hostName, args), opts);
+  }
+
+  private watcherKey(hostName: string, rexSessionId: string): string {
+    return `${hostName.trim().toLowerCase() || "local"}::${rexSessionId}`;
+  }
+
+  private isTransportError(r: RexExecResult): boolean {
+    if (r.timedOut) return true;
+    const msg = `${r.stderr}\n${r.error ?? ""}\n${r.stdout}`.toLowerCase();
+    return (
+      msg.includes("connection refused") ||
+      msg.includes("connection reset") ||
+      msg.includes("context deadline exceeded") ||
+      msg.includes("timed out") ||
+      msg.includes("etimedout") ||
+      msg.includes("unreachable") ||
+      msg.includes("broken pipe") ||
+      msg.includes("no route to host") ||
+      msg.includes("dial ") ||
+      msg.includes("eof")
+    );
   }
 
   start(): boolean {
@@ -119,36 +167,124 @@ export class RexRuntime {
       this.available = false;
       return false;
     }
-    const r = this.runner.execSync(["whoami", "--json"], { timeout: 5000 });
-    if (r.status !== 0) {
-      this.available = false;
-      return false;
+    const localWho = this.probeHost("local");
+    this.available = localWho.online;
+
+    if (this.available) {
+      this.discoverRexHosts();
     }
-    this.available = true;
     this.stopped = false;
-    this.startGlobalEventStream();
-    for (const s of this.store.listSessions()) {
-      if (s.rex_session_id) this.watchSession(s.rex_session_id);
+
+    for (const h of this.hosts.list()) {
+      const probe = h.name === "local" ? localWho : this.probeHost(h.name);
+      if (probe.online) {
+        this.available = true;
+        this.startGlobalEventStream(h.name);
+      } else if (h.endpoint !== null) {
+        this.scheduleHostReconnect(h.name, 5000);
+      }
     }
-    return true;
+
+    for (const s of this.store.listSessions()) {
+      if (s.rex_session_id) this.watchSession(s.rex_session_id, s.host || "local");
+    }
+    return this.available;
   }
 
   stop(): void {
     this.stopped = true;
-    if (this.globalEventsProc) {
-      try { this.globalEventsProc.kill("SIGTERM"); } catch {}
-      this.globalEventsProc = null;
+    for (const [, timer] of this.reconnectTimers) clearTimeout(timer);
+    this.reconnectTimers.clear();
+    for (const [, proc] of this.globalEventsProcs) {
+      try { proc.kill("SIGTERM"); } catch {}
     }
+    this.globalEventsProcs.clear();
     for (const [, proc] of this.sessionWatchers) {
       try { proc.kill("SIGTERM"); } catch {}
     }
     this.sessionWatchers.clear();
   }
 
-  private startGlobalEventStream(): void {
+  private discoverRexHosts(): void {
+    const r = this.runner.execSync(["hosts", "list", "--json"], { timeout: 4000 });
+    if (r.status !== 0 || !r.stdout.trim()) return;
+    try {
+      const parsed = JSON.parse(r.stdout);
+      const list = (Array.isArray(parsed) ? parsed : (parsed.hosts ?? parsed.items ?? [])) as Record<
+        string,
+        unknown
+      >[];
+      const entries: { label: string; endpoint?: string | null }[] = [];
+      for (const item of list) {
+        const label = String(item.label ?? item.name ?? "").trim();
+        if (!label) continue;
+        const endpoints = Array.isArray(item.endpoints) ? (item.endpoints as string[]) : [];
+        entries.push({
+          label,
+          endpoint: typeof item.endpoint === "string" ? item.endpoint : (endpoints[0] ?? label),
+        });
+      }
+      this.hosts.mergeRexHosts(entries);
+    } catch {}
+  }
+
+  probeHost(hostName: string): { online: boolean; rexVersion: string | null; error?: string } {
+    const key = hostName.trim().toLowerCase() || "local";
+    const r = this.execHost(key, ["whoami", "--json"], { timeout: 4000 });
+    if (r.status === 0 && r.stdout.trim()) {
+      let ver: string | null = null;
+      try {
+        const parsed = JSON.parse(r.stdout) as Record<string, unknown>;
+        if (parsed.rex_version) ver = String(parsed.rex_version);
+      } catch {}
+      const st = this.store.setHostState(key, true);
+      if (st.changed && !this.stopped) {
+        this.reconcileHost(key);
+      }
+      return { online: true, rexVersion: ver };
+    }
+    const err = r.timedOut
+      ? "timed out"
+      : r.stderr.trim() || r.error || r.stdout.trim() || `exit ${r.status}`;
+    this.store.setHostState(key, false, err);
+    return { online: false, rexVersion: null, error: err };
+  }
+
+  /** Reconcile Rex sessions & watchers when a host reconnects (e.g. after MacBook sleep). */
+  reconcileHost(hostName: string): void {
+    const key = hostName.trim().toLowerCase() || "local";
+    this.syncLiveBlocks({ host: key, importNew: false });
+    this.startGlobalEventStream(key);
+    for (const s of this.store.listSessions({ host: key })) {
+      if (s.rex_session_id && s.state !== "retired") {
+        this.watchSession(s.rex_session_id, key);
+      }
+    }
+    this.cb.onActivityReady();
+  }
+
+  private scheduleHostReconnect(hostName: string, delayMs = 5000): void {
+    const key = hostName.trim().toLowerCase() || "local";
+    if (this.stopped || this.reconnectTimers.has(key)) return;
+    const t = setTimeout(() => {
+      this.reconnectTimers.delete(key);
+      if (this.stopped) return;
+      const p = this.probeHost(key);
+      if (!p.online) {
+        this.scheduleHostReconnect(key, Math.min(delayMs * 2, 30000));
+      } else {
+        this.startGlobalEventStream(key);
+      }
+    }, delayMs);
+    this.reconnectTimers.set(key, t);
+  }
+
+  private startGlobalEventStream(hostName = "local"): void {
+    const key = hostName.trim().toLowerCase() || "local";
     if (this.stopped || !this.available) return;
-    const proc = this.runner.spawnEvents(["events", "--json"]);
-    this.globalEventsProc = proc;
+    if (this.globalEventsProcs.has(key)) return;
+    const proc = this.runner.spawnEvents(this.hostArgs(key, ["events", "--json"]));
+    this.globalEventsProcs.set(key, proc);
     let lineBuf = "";
     proc.stdout?.on("data", (chunk: Buffer) => {
       lineBuf += chunk.toString("utf8");
@@ -162,24 +298,35 @@ export class RexRuntime {
           if (ev.type === "session_removed") {
             const p = (ev.payload ?? {}) as Record<string, unknown>;
             const sid = String(p.session_id ?? "");
-            if (sid) this.unwatchSession(sid);
+            if (sid) this.unwatchSession(sid, key);
           }
         } catch {}
       }
     });
     proc.on("exit", () => {
-      this.globalEventsProc = null;
+      if (this.globalEventsProcs.get(key) === proc) {
+        this.globalEventsProcs.delete(key);
+      }
       if (!this.stopped && this.available) {
-        setTimeout(() => this.startGlobalEventStream(), 3000);
+        if (key !== "local") {
+          const p = this.probeHost(key);
+          if (!p.online) {
+            this.scheduleHostReconnect(key, 5000);
+            return;
+          }
+        }
+        this.scheduleHostReconnect(key, 3000);
       }
     });
   }
 
-  watchSession(rexSessionId: string): void {
+  watchSession(rexSessionId: string, hostName = "local"): void {
+    const key = hostName.trim().toLowerCase() || "local";
     if (this.stopped || !this.available || !rexSessionId) return;
-    if (this.sessionWatchers.has(rexSessionId)) return;
-    const proc = this.runner.spawnEvents(["events", "-s", rexSessionId, "--json"]);
-    this.sessionWatchers.set(rexSessionId, proc);
+    const wk = this.watcherKey(key, rexSessionId);
+    if (this.sessionWatchers.has(wk)) return;
+    const proc = this.runner.spawnEvents(this.hostArgs(key, ["events", "-s", rexSessionId, "--json"]));
+    this.sessionWatchers.set(wk, proc);
     let lineBuf = "";
     proc.stdout?.on("data", (chunk: Buffer) => {
       lineBuf += chunk.toString("utf8");
@@ -187,26 +334,32 @@ export class RexRuntime {
       while ((nl = lineBuf.indexOf("\n")) !== -1) {
         const line = lineBuf.slice(0, nl).trim();
         lineBuf = lineBuf.slice(nl + 1);
-        if (line) this.handleRexEventLine(line);
+        if (line) this.handleRexEventLine(line, key);
       }
     });
     proc.on("exit", () => {
-      if (this.sessionWatchers.get(rexSessionId) === proc) {
-        this.sessionWatchers.delete(rexSessionId);
+      if (this.sessionWatchers.get(wk) === proc) {
+        this.sessionWatchers.delete(wk);
+      }
+      if (!this.stopped && key !== "local") {
+        // Check whether the remote host went offline (e.g. MacBook sleep)
+        const p = this.probeHost(key);
+        if (!p.online) this.scheduleHostReconnect(key, 5000);
       }
     });
   }
 
-  private unwatchSession(rexSessionId: string): void {
-    const proc = this.sessionWatchers.get(rexSessionId);
+  private unwatchSession(rexSessionId: string, hostName = "local"): void {
+    const wk = this.watcherKey(hostName, rexSessionId);
+    const proc = this.sessionWatchers.get(wk);
     if (proc) {
-      this.sessionWatchers.delete(rexSessionId);
+      this.sessionWatchers.delete(wk);
       try { proc.kill("SIGTERM"); } catch {}
     }
   }
 
   /** Public for unit testing Rex JSON event ingestion directly. */
-  handleRexEventLine(line: string): void {
+  handleRexEventLine(line: string, hostName = "local"): void {
     let raw: Record<string, unknown>;
     try {
       raw = JSON.parse(line);
@@ -228,13 +381,12 @@ export class RexRuntime {
       // fetch the actual command via com.superlogical.terminal.program_resume_records.
       const reason = String(eventData.reason ?? "");
       if (reason === "owner_exited") {
-        // Keep the last captured valid resume command when the process exits cleanly
         return;
       }
-      const session = this.store.getSessionByRexBlock(blockId);
+      const session = this.store.getSessionByRexBlock(blockId, hostName) ?? this.store.getSessionByRexBlock(blockId);
       const rsid = String(sessPayload.session_id ?? session?.rex_session_id ?? "");
       if (session && rsid) {
-        const cmd = this.getBlockResumeCommand(rsid, blockId);
+        const cmd = this.getBlockResumeCommand(rsid, blockId, session.host || hostName);
         if (cmd) {
           this.cb.onResumeCommand(session.id, cmd);
         }
@@ -254,13 +406,14 @@ export class RexRuntime {
         (Array.isArray(eventData.records)
           ? (eventData.records[0] as Record<string, unknown> | undefined)
           : undefined);
-      const session = this.store.getSessionByRexBlock(blockId);
+      const session = this.store.getSessionByRexBlock(blockId, hostName) ?? this.store.getSessionByRexBlock(blockId);
       if (session && session.state !== "retired" && rec) {
         const rawSt = String(rec.state ?? "");
         const recMsg = rec.msg ? String(rec.msg) : null;
         const recKind = rec.kind ? String(rec.kind) : null;
         const cfg = this.harnesses.get(session.harness);
         const rsid = String(sessPayload.session_id ?? session.rex_session_id ?? "");
+        const sessHost = session.host || hostName;
         const prev = session.state;
 
         const mapped = this.mapOscState(rawSt);
@@ -283,7 +436,7 @@ export class RexRuntime {
             // Use the last 8 lines on normal done/idle (12 on error) with tightened halt-only patterns.
             let quotaReason = this.matchQuotaPattern(recMsg || "", cfg);
             if (!quotaReason && rsid && (prev === "working" || rawSt === "error" || rawSt === "failed")) {
-              const tail = this.captureTail(rsid, blockId, rawSt === "error" || rawSt === "failed" ? 12 : 8);
+              const tail = this.captureTail(rsid, blockId, rawSt === "error" || rawSt === "failed" ? 12 : 8, sessHost);
               quotaReason = this.matchQuotaPattern(tail, cfg);
             }
             if (quotaReason) {
@@ -314,7 +467,7 @@ export class RexRuntime {
     }
 
     if (eventKind.includes("child_exited") || eventKind.includes("exited") || "exit_code" in eventData) {
-      const session = this.store.getSessionByRexBlock(blockId);
+      const session = this.store.getSessionByRexBlock(blockId, hostName) ?? this.store.getSessionByRexBlock(blockId);
       const exitCode = eventData.exit_code ?? null;
       if (session && session.state !== "retired") {
         const reason = exitCode !== null ? `exited (code ${exitCode})` : "exited";
@@ -326,6 +479,7 @@ export class RexRuntime {
       }
       this.cb.onExternalEvent("rex_block_exit", blockId, {
         rex_block_id: blockId,
+        host: hostName,
         exit_code: exitCode,
       });
     }
@@ -379,8 +533,9 @@ export class RexRuntime {
     );
   }
 
-  getBlockResumeCommand(rexSessionId: string, rexBlockId: string): string[] | null {
-    const r = this.runner.execSync(
+  getBlockResumeCommand(rexSessionId: string, rexBlockId: string, hostName = "local"): string[] | null {
+    const r = this.execHost(
+      hostName,
       ["block", "call", "-s", rexSessionId, "-b", rexBlockId, "program_resume_records", "{}"],
       { timeout: 5000 },
     );
@@ -410,6 +565,7 @@ export class RexRuntime {
   getBlockProgramStatus(
     rexSessionId: string,
     rexBlockId: string,
+    hostName = "local",
   ): {
     exists: boolean;
     state: SessionState | null;
@@ -419,7 +575,8 @@ export class RexRuntime {
     msg: string | null;
     updatedAt: string | null;
   } {
-    const r = this.runner.execSync(
+    const r = this.execHost(
+      hostName,
       ["block", "call", "-s", rexSessionId, "-b", rexBlockId, "program_status", "{}"],
       { timeout: 5000 },
     );
@@ -447,8 +604,9 @@ export class RexRuntime {
     }
   }
 
-  getBlockProcess(rexSessionId: string, rexBlockId: string): RexBlockProcessInfo {
-    const r = this.runner.execSync(
+  getBlockProcess(rexSessionId: string, rexBlockId: string, hostName = "local"): RexBlockProcessInfo {
+    const r = this.execHost(
+      hostName,
       ["block", "call", "-s", rexSessionId, "-b", rexBlockId, "process", "{}"],
       { timeout: 5000 },
     );
@@ -459,6 +617,10 @@ export class RexRuntime {
       const reason = r.timedOut
         ? "timed out"
         : r.stderr.trim() || r.error || r.stdout.trim() || `exit code ${r.status}`;
+      if (hostName !== "local" && this.isTransportError(r)) {
+        this.store.setHostState(hostName, false, reason);
+        this.scheduleHostReconnect(hostName, 5000);
+      }
       return {
         status: "error",
         exists: false,
@@ -503,8 +665,8 @@ export class RexRuntime {
     }
   }
 
-  captureTail(rexSessionId: string, rexBlockId: string, maxLines = 25): string {
-    const r = this.runner.execSync(["capture", "-s", rexSessionId, "-b", rexBlockId], {
+  captureTail(rexSessionId: string, rexBlockId: string, maxLines = 25, hostName = "local"): string {
+    const r = this.execHost(hostName, ["capture", "-s", rexSessionId, "-b", rexBlockId], {
       timeout: 5000,
     });
     if (r.status !== 0 || !r.stdout) return "";
@@ -537,6 +699,7 @@ export class RexRuntime {
     rexBlockId: string,
     text: string,
     opts?: {
+      hostName?: string;
       submitKey?: string;
       verifyOscSubmit?: boolean;
       preStatusEpoch?: number;
@@ -544,14 +707,20 @@ export class RexRuntime {
       onBeforeSubmit?: () => void;
       onSubmitFailed?: () => void;
     },
-  ): Promise<{ exec: RexExecResult; statusMoved: boolean; postStatus: ReturnType<RexRuntime["getBlockProgramStatus"]> | null }> {
+  ): Promise<{
+    exec: RexExecResult;
+    statusMoved: boolean;
+    uncertain?: boolean;
+    postStatus: ReturnType<RexRuntime["getBlockProgramStatus"]> | null;
+  }> {
+    const hostName = opts?.hostName || "local";
     const submitKey = opts?.submitKey || "enter";
     const singleLine = text.replace(/[\r\n]+/g, " ").trim();
     const preEpoch = opts?.preStatusEpoch ?? (this.blockStatusEpoch.get(rexBlockId) ?? 0);
     const preUpdatedAt = opts?.preStatusUpdatedAt ?? null;
 
     // Pipe via stdin so prompts with leading dashes or long text never collide with CLI flags
-    const sRes = this.runner.execSync(["send", "-s", rexSessionId, "-b", rexBlockId], {
+    const sRes = this.execHost(hostName, ["send", "-s", rexSessionId, "-b", rexBlockId], {
       timeout: 5000,
       input: singleLine,
     });
@@ -567,7 +736,8 @@ export class RexRuntime {
     // transitions cleanly to idle without getting overwritten afterward.
     opts?.onBeforeSubmit?.();
 
-    const keyRes = this.runner.execSync(
+    const keyRes = this.execHost(
+      hostName,
       ["send-key", "-s", rexSessionId, "-b", rexBlockId, submitKey],
       { timeout: 5000 },
     );
@@ -575,7 +745,8 @@ export class RexRuntime {
       if ((this.blockStatusEpoch.get(rexBlockId) ?? 0) === preEpoch) {
         opts?.onSubmitFailed?.();
       }
-      return { exec: keyRes, statusMoved: false, postStatus: null };
+      const uncertain = hostName !== "local" && this.isTransportError(keyRes);
+      return { exec: keyRes, statusMoved: false, uncertain, postStatus: null };
     }
 
     if (!opts?.verifyOscSubmit || this.verifySubmitDelayMs <= 0) {
@@ -587,7 +758,7 @@ export class RexRuntime {
     // already finished and returned to done/idle within 500ms!).
     await Bun.sleep(this.verifySubmitDelayMs);
     const curEpoch = this.blockStatusEpoch.get(rexBlockId) ?? 0;
-    const postSt = this.getBlockProgramStatus(rexSessionId, rexBlockId);
+    const postSt = this.getBlockProgramStatus(rexSessionId, rexBlockId, hostName);
     const statusMoved =
       curEpoch > preEpoch ||
       (postSt.updatedAt !== null && postSt.updatedAt !== preUpdatedAt) ||
@@ -595,7 +766,8 @@ export class RexRuntime {
       postSt.rawState === "blocked";
 
     if (!statusMoved && (postSt.rawState === "idle" || postSt.rawState === "done")) {
-      const retryRes = this.runner.execSync(
+      const retryRes = this.execHost(
+        hostName,
         ["send-key", "-s", rexSessionId, "-b", rexBlockId, submitKey],
         { timeout: 5000 },
       );
@@ -603,7 +775,8 @@ export class RexRuntime {
         if ((this.blockStatusEpoch.get(rexBlockId) ?? 0) === preEpoch) {
           opts?.onSubmitFailed?.();
         }
-        return { exec: retryRes, statusMoved: false, postStatus: postSt };
+        const uncertain = hostName !== "local" && this.isTransportError(retryRes);
+        return { exec: retryRes, statusMoved: false, uncertain, postStatus: postSt };
       }
       return { exec: retryRes, statusMoved: false, postStatus: postSt };
     }
@@ -611,13 +784,15 @@ export class RexRuntime {
   }
 
   private openBlockInSession(
+    hostName: string,
     label: string,
     cwd: string,
     cmd: string[],
     windowName: string,
     preferredSessionId?: string | null,
+    interactive = false,
   ): { sessionId: string; blockId: string } {
-    const ls = this.runner.execSync(["ls", "--json"], { timeout: 5000 });
+    const ls = this.execHost(hostName, ["ls", "--json"], { timeout: 5000 });
     let existingSid: string | null = null;
     if (ls.status === 0 && ls.stdout.trim()) {
       try {
@@ -634,24 +809,33 @@ export class RexRuntime {
       } catch {}
     }
 
+    const cwdArgs = cwd ? ["--cwd", cwd] : [];
+    const interactiveArgs = interactive ? ["--interactive"] : [];
+
     if (!existingSid) {
-      const cr = this.runner.execSync(["new", label, "--cwd", cwd, "--json", "--", ...cmd], {
-        timeout: 10000,
-      });
+      const cr = this.execHost(
+        hostName,
+        ["new", label, ...cwdArgs, ...interactiveArgs, "--json", "--", ...cmd],
+        { timeout: 10000 },
+      );
       if (cr.status !== 0) {
-        throw new Error(`rex new failed: ${cr.stderr.trim() || cr.stdout.trim()}`);
+        if (hostName !== "local" && this.isTransportError(cr)) {
+          this.store.setHostState(hostName, false, cr.stderr.trim() || cr.error || "unreachable");
+          this.scheduleHostReconnect(hostName, 5000);
+        }
+        throw new Error(`rex new failed on host "${hostName}": ${cr.stderr.trim() || cr.stdout.trim()}`);
       }
       const created = JSON.parse(cr.stdout) as Record<string, unknown>;
       const sid = String(created.session_id ?? created.id);
       const bl = JSON.parse(
-        this.runner.execSync(["block", "ls", "-s", sid, "--json"], { timeout: 5000 }).stdout,
+        this.execHost(hostName, ["block", "ls", "-s", sid, "--json"], { timeout: 5000 }).stdout,
       );
       const blocks = Array.isArray(bl) ? bl : (bl.blocks ?? bl.items ?? []);
       return { sessionId: sid, blockId: String((blocks[0] as Record<string, unknown>).block_id) };
     }
 
     const beforeIds = new Set<string>();
-    const bBefore = this.runner.execSync(["block", "ls", "-s", existingSid, "--json"], {
+    const bBefore = this.execHost(hostName, ["block", "ls", "-s", existingSid, "--json"], {
       timeout: 5000,
     });
     if (bBefore.status === 0 && bBefore.stdout.trim()) {
@@ -660,15 +844,32 @@ export class RexRuntime {
       for (const b of blocks as Record<string, unknown>[]) beforeIds.add(String(b.block_id));
     }
 
-    const wn = this.runner.execSync(
-      ["window", "new", windowName, "-s", existingSid, "--cwd", cwd, "--json", "--", ...cmd],
+    const wn = this.execHost(
+      hostName,
+      [
+        "window",
+        "new",
+        windowName,
+        "-s",
+        existingSid,
+        ...cwdArgs,
+        ...interactiveArgs,
+        ...(hostName !== "local" ? ["--focus=false"] : []),
+        "--json",
+        "--",
+        ...cmd,
+      ],
       { timeout: 10000 },
     );
     if (wn.status !== 0) {
-      throw new Error(`rex window new failed: ${wn.stderr.trim() || wn.stdout.trim()}`);
+      if (hostName !== "local" && this.isTransportError(wn)) {
+        this.store.setHostState(hostName, false, wn.stderr.trim() || wn.error || "unreachable");
+        this.scheduleHostReconnect(hostName, 5000);
+      }
+      throw new Error(`rex window new failed on host "${hostName}": ${wn.stderr.trim() || wn.stdout.trim()}`);
     }
     const bAfter = JSON.parse(
-      this.runner.execSync(["block", "ls", "-s", existingSid, "--json"], { timeout: 5000 }).stdout,
+      this.execHost(hostName, ["block", "ls", "-s", existingSid, "--json"], { timeout: 5000 }).stdout,
     );
     const afterBlocks = Array.isArray(bAfter) ? bAfter : (bAfter.blocks ?? bAfter.items ?? []);
     const added = (afterBlocks as Record<string, unknown>[]).find(
@@ -678,21 +879,65 @@ export class RexRuntime {
     return { sessionId: existingSid, blockId: String(added.block_id) };
   }
 
-  private buildLaunchEnv(session: SessionRecord, cfg: HarnessConfig): string[] {
-    const binDir = dirname(this.nestBin);
-    const envPairs: string[] = [
-      `PATH=${binDir}:${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}`,
-      `NEST_HOME=${this.nestHome}`,
-      `NEST_SESSION_ID=${session.id}`,
-      `NEST_URL=${this.nestUrl}`,
-      `NEST_BIN=${this.nestBin}`,
-    ];
-    if (cfg.env) {
-      for (const [k, v] of Object.entries(cfg.env)) {
-        envPairs.push(`${k}=${v}`);
+  private buildLaunchCommand(
+    session: SessionRecord,
+    cfg: HarnessConfig,
+    hostCfg: HostConfig,
+    argv: string[],
+    token?: string | null,
+  ): string[] {
+    const isRemote = hostCfg.endpoint !== null;
+    const effectiveUrl = this.hosts.resolveNestUrl(hostCfg, this.nestUrl, this.publicNestUrl);
+
+    if (!isRemote) {
+      const binDir = dirname(this.nestBin);
+      const envPairs: string[] = [
+        `PATH=${binDir}:${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}`,
+        `NEST_HOME=${this.nestHome}`,
+        `NEST_SESSION_ID=${session.id}`,
+        `NEST_URL=${effectiveUrl}`,
+        `NEST_BIN=${this.nestBin}`,
+      ];
+      if (token) envPairs.push(`NEST_TOKEN=${token}`);
+      if (cfg.env) {
+        for (const [k, v] of Object.entries(cfg.env)) envPairs.push(`${k}=${v}`);
       }
+      return ["env", ...envPairs, ...argv];
     }
-    return ["env", ...envPairs];
+
+    // Remote host: never leak Mac mini's local PATH or NEST_HOME; inject reachable Tailnet URL & session token directly.
+    const remoteBin = hostCfg.nest_bin || "nest";
+    const envPairs: string[] = [
+      `NEST_URL=${effectiveUrl}`,
+      `NEST_SESSION_ID=${session.id}`,
+      `NEST_BIN=${remoteBin}`,
+    ];
+    if (token) envPairs.push(`NEST_TOKEN=${token}`);
+    if (cfg.env) {
+      for (const [k, v] of Object.entries(cfg.env)) envPairs.push(`${k}=${v}`);
+    }
+
+    const pathPrefixes: string[] = [];
+    if (hostCfg.nest_bin && hostCfg.nest_bin.includes("/")) {
+      pathPrefixes.push(dirname(hostCfg.nest_bin));
+    }
+    if (hostCfg.path) {
+      pathPrefixes.push(hostCfg.path);
+    }
+
+    if (pathPrefixes.length > 0) {
+      const prefix = pathPrefixes.join(":");
+      return [
+        "env",
+        ...envPairs,
+        "sh",
+        "-c",
+        `export PATH="${prefix.replace(/"/g, '\\"')}:$PATH"; exec "$@"`,
+        "_",
+        ...argv,
+      ];
+    }
+    return ["env", ...envPairs, ...argv];
   }
 
   async spawn(
@@ -704,23 +949,37 @@ export class RexRuntime {
       existingRexSessionId?: string | null;
       mode?: "start" | "resume";
       peerCountInSameCwd?: number;
+      token?: string | null;
     },
   ): Promise<RexSpawnOutcome> {
     if (!this.available) throw new Error("Rex server is not available");
-    const cwd = session.cwd || process.cwd();
+    const hostName = session.host || "local";
+    const hostCfg = this.getHostOrDefault(hostName);
+    const isRemote = hostCfg.endpoint !== null;
+    if (isRemote && !this.store.getHostState(hostName).online) {
+      const probe = this.probeHost(hostName);
+      if (!probe.online) {
+        throw new Error(`Host "${hostName}" is offline (${probe.error || "unreachable"})`);
+      }
+    }
+
+    const cwd = session.cwd || (isRemote ? (hostCfg.default_cwd || "") : process.cwd());
     const label = opts?.rexSessionLabel || `nest-${session.group_id}`;
     const mode = opts?.mode ?? "start";
     const argv = this.harnesses.buildCommand(cfg, session, mode, {
       peerCountInSameCwd: opts?.peerCountInSameCwd,
     });
-    const cmd = [...this.buildLaunchEnv(session, cfg), ...argv];
+    const tok = opts?.token ?? this.readSessionToken?.(session.id) ?? null;
+    const cmd = this.buildLaunchCommand(session, cfg, hostCfg, argv, tok);
 
     const { sessionId, blockId } = this.openBlockInSession(
+      hostName,
       label,
       cwd,
       cmd,
       session.id,
       opts?.existingRexSessionId,
+      isRemote,
     );
     // Persist Rex block mapping immediately so live OSC 7501/7577 events during startup/Turn 1 are bound to this session
     try {
@@ -730,8 +989,8 @@ export class RexRuntime {
         "rex_spawn",
       );
     } catch {}
-    this.watchSession(sessionId);
-    this.runner.execSync(["block", "rename", blockId, session.id, "-s", sessionId], {
+    this.watchSession(sessionId, hostName);
+    this.execHost(hostName, ["block", "rename", blockId, session.id, "-s", sessionId], {
       timeout: 3000,
     });
 
@@ -745,11 +1004,11 @@ export class RexRuntime {
       let readyUpdatedAt: string | null = null;
 
       while (Date.now() < deadline) {
-        const proc = this.getBlockProcess(sessionId, blockId);
+        const proc = this.getBlockProcess(sessionId, blockId, hostName);
         if (proc.status === "exited" || proc.status === "not_found") {
-          throw new Error(`Process exited during startup in Rex block ${blockId}`);
+          throw new Error(`Process exited during startup in Rex block ${blockId} on host "${hostName}"`);
         }
-        const st = this.getBlockProgramStatus(sessionId, blockId);
+        const st = this.getBlockProgramStatus(sessionId, blockId, hostName);
         if (st.rawState) {
           sawOsc = true;
           if (st.rawState === "idle" || st.rawState === "done") {
@@ -765,13 +1024,11 @@ export class RexRuntime {
         await Bun.sleep(250);
       }
 
-      const tail = this.captureTail(sessionId, blockId, 25);
+      const tail = this.captureTail(sessionId, blockId, 25, hostName);
       const blockedPat = this.matchBlockedPattern(tail, cfg);
       const quotaLine = this.matchQuotaPattern(tail, cfg);
 
       if (!oscReady && (lastBlockedMsg || blockedPat || quotaLine)) {
-        // NEVER type into an auth/trust/permission modal or quota-halted screen!
-        // Keep the Rex block alive so the human/agent can inspect; caller queues initialPrompt.
         const reason = lastBlockedMsg || quotaLine || `Screen matched blocked prompt (${blockedPat})`;
         const kind: BlockedKind = quotaLine
           ? "quota"
@@ -786,9 +1043,9 @@ export class RexRuntime {
       }
 
       if (!oscReady && !sawOsc) {
-        // Harness emitted no OSC 7501 record within timeout, yet process is alive and unblocked -> proceed as unknown
         if (this.submitDelayMs > 0) await Bun.sleep(this.submitDelayMs);
         const sRes = await this.sendLine(sessionId, blockId, initialPrompt, {
+          hostName,
           submitKey: cfg.submit_key || "enter",
           verifyOscSubmit: false,
         });
@@ -799,10 +1056,10 @@ export class RexRuntime {
         return { rex_session_id: sessionId, rex_block_id: blockId, state: "unknown" };
       }
 
-      // Ready (OSC 7501 idle/done) -> send initial prompt cleanly
       if (this.submitDelayMs > 0) await Bun.sleep(this.submitDelayMs);
       const preEpoch = this.blockStatusEpoch.get(blockId) ?? 0;
       const sRes = await this.sendLine(sessionId, blockId, initialPrompt, {
+        hostName,
         submitKey: cfg.submit_key || "enter",
         verifyOscSubmit: true,
         preStatusEpoch: preEpoch,
@@ -819,7 +1076,6 @@ export class RexRuntime {
       }
       this.lastSentAt.set(session.id, Date.now());
 
-      // Respect fast (<500ms) OSC 7501 completion instead of overwriting back to working
       const liveAfter = this.store.getSession(session.id);
       if (liveAfter && (this.blockStatusEpoch.get(blockId) ?? 0) > preEpoch) {
         return { rex_session_id: sessionId, rex_block_id: blockId, state: liveAfter.state };
@@ -836,13 +1092,13 @@ export class RexRuntime {
       return { rex_session_id: sessionId, rex_block_id: blockId, state: "working" };
     }
 
-    // Non-OSC-7501 harness: wait fixed startup_delay_ms, check liveness & blocked_patterns, then send
+    // Non-OSC-7501 harness
     await Bun.sleep(cfg.startup_delay_ms ?? 1500);
-    const proc = this.getBlockProcess(sessionId, blockId);
+    const proc = this.getBlockProcess(sessionId, blockId, hostName);
     if (proc.status === "exited" || proc.status === "not_found") {
       throw new Error(`Non-OSC harness exited during startup in Rex block ${blockId}`);
     }
-    const tail = this.captureTail(sessionId, blockId, 25);
+    const tail = this.captureTail(sessionId, blockId, 25, hostName);
     const blockedPat = this.matchBlockedPattern(tail, cfg);
     if (blockedPat) {
       const reason = `Screen matched blocked prompt (${blockedPat})`;
@@ -855,6 +1111,7 @@ export class RexRuntime {
       };
     }
     const sRes = await this.sendLine(sessionId, blockId, initialPrompt, {
+      hostName,
       submitKey: cfg.submit_key || "enter",
       verifyOscSubmit: false,
     });
@@ -869,16 +1126,26 @@ export class RexRuntime {
     if (!this.available) {
       return { status: "deferred", reason: "Rex server unavailable" };
     }
+    const hostName = session.host || "local";
     const cfg = this.harnesses.get(session.harness);
 
-    // Check whether the Rex block is still alive — distinguish query error/timeout from actual exit!
+    // If session's host is currently offline (e.g. MacBook asleep), probe once; if still offline, defer without reopening!
+    if (!this.store.getHostState(hostName).online) {
+      const probe = this.probeHost(hostName);
+      if (!probe.online) {
+        return {
+          status: "deferred",
+          reason: `Host "${hostName}" is offline (${probe.error || "unreachable"})`,
+        };
+      }
+    }
+
     const hasIds = Boolean(session.rex_session_id && session.rex_block_id);
     const proc: RexBlockProcessInfo = hasIds
-      ? this.getBlockProcess(session.rex_session_id!, session.rex_block_id!)
+      ? this.getBlockProcess(session.rex_session_id!, session.rex_block_id!, hostName)
       : { status: "not_found", exists: false, alive: false, fgName: null, cwd: "" };
 
     if (hasIds && proc.status === "error") {
-      // NEVER reopen/duplicate a running session on a transient Rex RPC timeout or query error!
       return {
         status: "deferred",
         reason: `Rex process query failed (${proc.error ?? "unknown error"}); deferring without reopen`,
@@ -891,6 +1158,7 @@ export class RexRuntime {
           session.id,
           session.harness,
           session.cwd,
+          hostName,
         ).length;
         try {
           const reopened = await this.spawn(session, cfg, line, {
@@ -933,11 +1201,10 @@ export class RexRuntime {
 
     const rsid = session.rex_session_id!;
     const rbid = session.rex_block_id!;
-    this.watchSession(rsid);
+    this.watchSession(rsid, hostName);
 
-    const st = this.getBlockProgramStatus(rsid, rbid);
+    const st = this.getBlockProgramStatus(rsid, rbid, hostName);
 
-    // 1. Guard: NEVER type into an OSC 7501 blocked modal (auth/trust/permission)!
     if (st.rawState === "blocked") {
       const kind = this.classifyBlockedKind(st.kind, st.msg, cfg);
       const reason = st.msg || st.kind || "waiting for approval";
@@ -953,7 +1220,6 @@ export class RexRuntime {
       };
     }
 
-    // 2. Guard: Non-destructive working deferral (default safe policy across all harnesses)
     const workingPolicy = cfg?.working_delivery ?? "defer";
     if (st.rawState === "working" && workingPolicy !== "send") {
       if (session.state !== "working") {
@@ -965,9 +1231,7 @@ export class RexRuntime {
       };
     }
 
-    // 3. Guard: Screen-based blocked modal detection (covers non-OSC-7501 & unflagged modals)
-    //    and avoid spamming prompts into a session already known to be blocked by provider quota/error.
-    const tail = this.captureTail(rsid, rbid, 25);
+    const tail = this.captureTail(rsid, rbid, 25, hostName);
     const blockedPat = this.matchBlockedPattern(tail, cfg);
     if (blockedPat) {
       const reason = `Screen matched blocked prompt (${blockedPat})`;
@@ -988,7 +1252,6 @@ export class RexRuntime {
       };
     }
 
-    // 4. Guard: Avoid clobbering human's half-typed input on attached Rex panes
     if (session.mode === "attached" && this.isPromptInputNonEmpty(tail, cfg)) {
       return {
         status: "deferred",
@@ -996,7 +1259,6 @@ export class RexRuntime {
       };
     }
 
-    // 5. Guard: Cooldown for non-OSC-7501 harnesses where state is unknown
     if (!st.rawState) {
       const cooldown = cfg?.send_cooldown_ms ?? 2500;
       const elapsed = Date.now() - (this.lastSentAt.get(session.id) ?? 0);
@@ -1012,6 +1274,7 @@ export class RexRuntime {
     const prevBlockedKind = session.blocked_kind;
     const prevStateReason = session.state_reason;
     const sRes = await this.sendLine(rsid, rbid, line, {
+      hostName,
       submitKey,
       verifyOscSubmit: usesOsc,
       preStatusEpoch: preEpoch,
@@ -1028,6 +1291,16 @@ export class RexRuntime {
         : undefined,
     });
     if (sRes.exec.status !== 0) {
+      if (sRes.uncertain) {
+        const errText = sRes.exec.stderr.trim() || sRes.exec.error || "host disconnected during submit";
+        this.store.setHostState(hostName, false, errText);
+        this.scheduleHostReconnect(hostName, 5000);
+        return {
+          status: "failed",
+          permanent: true,
+          reason: `Delivery uncertain (host "${hostName}" disconnected/timed out during submit: ${errText}); not auto-resending`,
+        };
+      }
       return {
         status: "failed",
         reason: `rex send failed: ${sRes.exec.stderr.trim() || sRes.exec.stdout.trim() || sRes.exec.error || `exit ${sRes.exec.status}`}`,
@@ -1036,9 +1309,6 @@ export class RexRuntime {
     this.lastSentAt.set(session.id, Date.now());
 
     if (usesOsc) {
-      // Do NOT blindly set "working" here — onBeforeSubmit set it prior to Enter, and a fast
-      // turn may have already finished and transitioned back to idle during verifySubmitDelayMs.
-      // If block call observed completion before the event stream flushed, reflect idle cleanly.
       const eventSawChange = (this.blockStatusEpoch.get(rbid) ?? 0) > preEpoch;
       if (
         !eventSawChange &&
@@ -1063,7 +1333,6 @@ export class RexRuntime {
   }
 
   async stopSession(session: SessionRecord): Promise<RexStopOutcome> {
-    // NEVER close or interrupt a human's own attached/passive Rex pane!
     if (session.mode !== "managed") return { ok: true };
     if (!session.rex_session_id || !session.rex_block_id) {
       return { ok: true, alreadyGone: true };
@@ -1071,9 +1340,9 @@ export class RexRuntime {
     if (!this.available) {
       return { ok: false, error: "Rex server is not available" };
     }
+    const hostName = session.host || "local";
 
-    // Snapshot any OSC 7577 resume command before tearing down the process
-    const resumeCmd = this.getBlockResumeCommand(session.rex_session_id, session.rex_block_id);
+    const resumeCmd = this.getBlockResumeCommand(session.rex_session_id, session.rex_block_id, hostName);
     if (resumeCmd) {
       this.cb.onResumeCommand(session.id, resumeCmd);
     }
@@ -1081,13 +1350,15 @@ export class RexRuntime {
     const cfg = this.harnesses.get(session.harness);
     const keys = cfg?.interrupt_keys ?? ["escape", "ctrl+c"];
     for (const k of keys) {
-      this.runner.execSync(
+      this.execHost(
+        hostName,
         ["send-key", "-s", session.rex_session_id, "-b", session.rex_block_id, k],
         { timeout: 3000 },
       );
     }
     await Bun.sleep(150);
-    const closeRes = this.runner.execSync(
+    const closeRes = this.execHost(
+      hostName,
       ["block", "close", session.rex_block_id, "-s", session.rex_session_id],
       { timeout: 5000 },
     );
@@ -1097,8 +1368,7 @@ export class RexRuntime {
     if (this.isNotFoundError(closeRes)) {
       return { ok: true, alreadyGone: true };
     }
-    // Verify whether the block actually disappeared despite a non-zero exit code
-    const proc = this.getBlockProcess(session.rex_session_id, session.rex_block_id);
+    const proc = this.getBlockProcess(session.rex_session_id, session.rex_block_id, hostName);
     if (proc.status === "not_found" || proc.status === "exited") {
       return { ok: true, alreadyGone: true };
     }
@@ -1112,113 +1382,161 @@ export class RexRuntime {
     };
   }
 
-  syncLiveBlocks(opts?: { importNew?: boolean; groupId?: string }): {
+  checkHosts(opts?: { verbose?: boolean }): HostReport[] {
+    if (this.available) this.discoverRexHosts();
+    const allHarnesses = this.harnesses.list().map((h) => h.name);
+    const reports: HostReport[] = [];
+
+    for (const h of this.hosts.list()) {
+      const probe = this.enabled ? this.probeHost(h.name) : { online: false, rexVersion: null, error: "Rex disabled" };
+      const hs = this.store.getHostState(h.name);
+      const sessList = this.store.listSessions({ host: h.name });
+      const counts = { working: 0, idle: 0, blocked: 0, unknown: 0, stopped: 0 };
+      for (const s of sessList) {
+        if (s.state in counts) counts[s.state as keyof typeof counts]++;
+      }
+      reports.push({
+        name: h.name,
+        endpoint: h.endpoint,
+        status: probe.online ? "online" : "offline",
+        rex_version: probe.rexVersion,
+        harnesses: h.harnesses && h.harnesses.length > 0 ? h.harnesses : allHarnesses,
+        session_counts: counts,
+        last_seen_at: hs.last_seen_at,
+        ...(probe.error && !probe.online ? { error: probe.error } : {}),
+        ...(opts?.verbose
+          ? { resources: h.endpoint === null && probe.online ? collectLocalResources() : null }
+          : {}),
+      });
+    }
+    return reports;
+  }
+
+  syncLiveBlocks(opts?: { host?: string; importNew?: boolean; groupId?: string }): {
     synced: number;
     imported: string[];
+    offline_hosts: string[];
   } {
-    if (!this.available) return { synced: 0, imported: [] };
-    const lsRes = this.runner.execSync(["ls", "--json"], { timeout: 5000 });
-    if (lsRes.status !== 0 || !lsRes.stdout.trim()) return { synced: 0, imported: [] };
+    if (!this.available) return { synced: 0, imported: [], offline_hosts: [] };
+    if (!opts?.host) this.discoverRexHosts();
+    const targetHosts = opts?.host
+      ? [this.getHostOrDefault(opts.host)]
+      : this.hosts.list();
+
     let synced = 0;
     const imported: string[] = [];
+    const offlineHosts: string[] = [];
 
-    try {
-      const parsed = JSON.parse(lsRes.stdout);
-      const sessions = Array.isArray(parsed) ? parsed : (parsed.sessions ?? parsed.items ?? []);
-      for (const s of sessions as Record<string, unknown>[]) {
-        const rsid = String(s.session_id ?? s.id ?? "");
-        if (!rsid) continue;
-        const blRes = this.runner.execSync(["block", "ls", "-s", rsid, "--json"], { timeout: 5000 });
-        if (blRes.status !== 0 || !blRes.stdout.trim()) continue;
-        const blParsed = JSON.parse(blRes.stdout);
-        const blocks = Array.isArray(blParsed) ? blParsed : (blParsed.blocks ?? blParsed.items ?? []);
-        for (const b of blocks as Record<string, unknown>[]) {
-          const bid = String(b.block_id ?? "");
-          if (!bid) continue;
-          const st = this.getBlockProgramStatus(rsid, bid);
-          const proc = this.getBlockProcess(rsid, bid);
-          if (proc.status === "error") continue;
-          const resumeCmd = proc.alive ? this.getBlockResumeCommand(rsid, bid) : null;
-          const existing = this.store.getSessionByRexBlock(bid);
-          if (existing) {
-            this.watchSession(rsid);
-            const nextState: SessionState | null = !proc.alive
-              ? "stopped"
-              : st.state ?? (existing.state === "working" ? "unknown" : null);
-            if (resumeCmd) {
-              this.store.updateSession(existing.id, { resume_command: resumeCmd }, "rex_sync");
-            }
-            if (nextState && existing.state !== "retired") {
-              // Preserve diagnosed quota/error block & reason until there is positive evidence of recovery
-              // (e.g. session actively working again, different block modal, or process exit).
-              const preserveStall =
-                proc.alive &&
-                existing.state === "blocked" &&
-                (existing.blocked_kind === "quota" || existing.blocked_kind === "error") &&
-                nextState === "idle";
-              if (!preserveStall) {
-                const cfg = this.harnesses.get(existing.harness);
-                if (nextState === "blocked") {
-                  const kind = this.classifyBlockedKind(st.kind, st.msg, cfg);
-                  const reason = st.msg || st.kind || existing.state_reason || "blocked";
-                  if (
-                    existing.state !== "blocked" ||
-                    existing.blocked_kind !== kind ||
-                    existing.state_reason !== reason
-                  ) {
+    for (const hostCfg of targetHosts) {
+      const hostName = hostCfg.name;
+      const lsRes = this.execHost(hostName, ["ls", "--json"], { timeout: 5000 });
+      if (lsRes.status !== 0 || !lsRes.stdout.trim()) {
+        if (hostName !== "local" && this.isTransportError(lsRes)) {
+          this.store.setHostState(hostName, false, lsRes.stderr.trim() || lsRes.error || "unreachable");
+          this.scheduleHostReconnect(hostName, 5000);
+          offlineHosts.push(hostName);
+        }
+        continue;
+      }
+
+      try {
+        const parsed = JSON.parse(lsRes.stdout);
+        const sessions = Array.isArray(parsed) ? parsed : (parsed.sessions ?? parsed.items ?? []);
+        for (const s of sessions as Record<string, unknown>[]) {
+          const rsid = String(s.session_id ?? s.id ?? "");
+          if (!rsid) continue;
+          const blRes = this.execHost(hostName, ["block", "ls", "-s", rsid, "--json"], { timeout: 5000 });
+          if (blRes.status !== 0 || !blRes.stdout.trim()) continue;
+          const blParsed = JSON.parse(blRes.stdout);
+          const blocks = Array.isArray(blParsed) ? blParsed : (blParsed.blocks ?? blParsed.items ?? []);
+          for (const b of blocks as Record<string, unknown>[]) {
+            const bid = String(b.block_id ?? "");
+            if (!bid) continue;
+            const st = this.getBlockProgramStatus(rsid, bid, hostName);
+            const proc = this.getBlockProcess(rsid, bid, hostName);
+            if (proc.status === "error") continue;
+            const resumeCmd = proc.alive ? this.getBlockResumeCommand(rsid, bid, hostName) : null;
+            const existing = this.store.getSessionByRexBlock(bid, hostName);
+            if (existing) {
+              this.watchSession(rsid, hostName);
+              const nextState: SessionState | null = !proc.alive
+                ? "stopped"
+                : st.state ?? (existing.state === "working" ? "unknown" : null);
+              if (resumeCmd) {
+                this.store.updateSession(existing.id, { resume_command: resumeCmd }, "rex_sync");
+              }
+              if (nextState && existing.state !== "retired") {
+                const preserveStall =
+                  proc.alive &&
+                  existing.state === "blocked" &&
+                  (existing.blocked_kind === "quota" || existing.blocked_kind === "error") &&
+                  nextState === "idle";
+                if (!preserveStall) {
+                  const cfg = this.harnesses.get(existing.harness);
+                  if (nextState === "blocked") {
+                    const kind = this.classifyBlockedKind(st.kind, st.msg, cfg);
+                    const reason = st.msg || st.kind || existing.state_reason || "blocked";
+                    if (
+                      existing.state !== "blocked" ||
+                      existing.blocked_kind !== kind ||
+                      existing.state_reason !== reason
+                    ) {
+                      this.store.updateSession(
+                        existing.id,
+                        { state: "blocked", blocked_kind: kind, state_reason: reason },
+                        "rex_sync",
+                      );
+                    }
+                  } else if (existing.state !== nextState) {
                     this.store.updateSession(
                       existing.id,
-                      { state: "blocked", blocked_kind: kind, state_reason: reason },
+                      {
+                        state: nextState,
+                        ...(!proc.alive ? { state_reason: existing.state_reason || "exited" } : {}),
+                      },
                       "rex_sync",
                     );
                   }
-                } else if (existing.state !== nextState) {
-                  this.store.updateSession(
-                    existing.id,
-                    {
-                      state: nextState,
-                      ...(!proc.alive ? { state_reason: existing.state_reason || "exited" } : {}),
-                    },
-                    "rex_sync",
-                  );
                 }
               }
+              synced++;
+              continue;
             }
-            synced++;
-            continue;
-          }
-          if (!opts?.importNew || !proc.alive) continue;
-          const matched = this.harnesses.matchByAppName(st.app, proc.fgName);
-          if (!matched) continue;
+            if (!opts?.importNew || !proc.alive) continue;
+            const matched = this.harnesses.matchByAppName(st.app, proc.fgName);
+            if (!matched) continue;
 
-          const shortBid = bid.replace(/^block:/, "").slice(-6);
-          const handle = `${matched.name}-rex-${shortBid}`;
-          const initialBlockedKind =
-            st.state === "blocked" ? this.classifyBlockedKind(st.kind, st.msg, matched) : null;
-          this.store.registerSession({
-            id: handle,
-            group_id: opts.groupId || "default",
-            harness: matched.name,
-            provider: matched.provider ?? null,
-            mode: "attached",
-            transport: "rex",
-            resume_command: resumeCmd,
-            rex_session_id: rsid,
-            rex_block_id: bid,
-            cwd: proc.cwd,
-            description: st.msg || `${matched.name} in Rex`,
-            state: st.state || (matched.osc7501 === false ? "unknown" : "idle"),
-            blocked_kind: initialBlockedKind,
-            state_reason: st.state === "blocked" ? st.msg || st.kind || "blocked" : null,
-            trust_tier: "standard",
-            created_by: "rex",
-          });
-          this.watchSession(rsid);
-          imported.push(handle);
-          synced++;
+            const shortBid = bid.replace(/^block:/, "").slice(-6);
+            const hostTag = hostName === "local" ? "rex" : hostName;
+            const handle = `${matched.name}-${hostTag}-${shortBid}`;
+            const initialBlockedKind =
+              st.state === "blocked" ? this.classifyBlockedKind(st.kind, st.msg, matched) : null;
+            this.store.registerSession({
+              id: handle,
+              group_id: opts.groupId || "default",
+              host: hostName,
+              harness: matched.name,
+              provider: matched.provider ?? null,
+              mode: "attached",
+              transport: "rex",
+              resume_command: resumeCmd,
+              rex_session_id: rsid,
+              rex_block_id: bid,
+              cwd: proc.cwd,
+              description: st.msg || `${matched.name} in Rex (${hostName})`,
+              state: st.state || (matched.osc7501 === false ? "unknown" : "idle"),
+              blocked_kind: initialBlockedKind,
+              state_reason: st.state === "blocked" ? st.msg || st.kind || "blocked" : null,
+              trust_tier: "standard",
+              created_by: "rex",
+            });
+            this.watchSession(rsid, hostName);
+            imported.push(handle);
+            synced++;
+          }
         }
-      }
-    } catch {}
-    return { synced, imported };
+      } catch {}
+    }
+    return { synced, imported, offline_hosts: offlineHosts };
   }
 }
