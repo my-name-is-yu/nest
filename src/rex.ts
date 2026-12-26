@@ -3,7 +3,7 @@ import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { EnvironmentRegistry } from "./environments.ts";
-import { ResumeUnavailableError, type HarnessRegistry } from "./harnesses.ts";
+import { CODEX_THREAD_ID, ResumeUnavailableError, type HarnessRegistry } from "./harnesses.ts";
 import type { HostRegistry } from "./hosts.ts";
 import type { NestStore } from "./store.ts";
 import type {
@@ -107,7 +107,6 @@ const defaultRunner: RexRunner = {
  * non-destructive delivery, approval/input-conflict guards, host disconnect/reconcile,
  * resume, and stop uniformly across local and remote (`rex -S <host>`) Rex servers.
  */
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * Extract the exact persistent Codex thread UUID written to `$CODEX_HOME/history.jsonl`
@@ -128,7 +127,7 @@ export function parseCodexHistoryForNativeId(
     try {
       const entry = JSON.parse(raw) as Record<string, unknown>;
       const sid = typeof entry.session_id === "string" ? entry.session_id.trim() : "";
-      if (!UUID_RE.test(sid)) continue;
+      if (!CODEX_THREAD_ID.test(sid)) continue;
       const ts = typeof entry.ts === "number" ? entry.ts : null;
       if (ts !== null && ts < sinceEpochSec - 5) continue;
       const text = typeof entry.text === "string" ? entry.text.trim() : "";
@@ -299,6 +298,14 @@ export class RexRuntime {
     if (!st.state) return;
     if (s.state === "blocked" && st.state === "idle" &&
         (s.blocked_kind === "quota" || s.blocked_kind === "error")) return;
+    if (st.state === "idle") {
+      const quota = this.terminalQuota(s, st.rawState, st.msg, st.kind);
+      if (quota) {
+        this.cb.onStateChange(s.id, "blocked", "rex_sync", { blockedKind: "quota", stateReason: quota });
+        this.cb.onSessionBlocked(s.id, quota, "quota");
+        return;
+      }
+    }
     this.cb.onStateChange(s.id, st.state, "rex_sync", st.state === "blocked" ? {
       blockedKind: this.classifyBlockedKind(st.kind, st.msg, this.harnesses.get(s.harness)),
       stateReason: st.msg,
@@ -643,13 +650,7 @@ export class RexRuntime {
               this.cb.onActivityReady();
             }
           } else if (mapped === "idle") {
-            // Check if an error or completed turn ended due to a provider quota/rate-limit halt.
-            // Use the last 8 lines on normal done/idle (12 on error) with tightened halt-only patterns.
-            let quotaReason = this.matchQuotaPattern(recMsg || "", cfg);
-            if (!quotaReason && rsid && (prev === "working" || rawSt === "error" || rawSt === "failed")) {
-              const tail = this.captureTail(rsid, blockId, rawSt === "error" || rawSt === "failed" ? 12 : 8, sessHost);
-              quotaReason = this.matchQuotaPattern(tail, cfg);
-            }
+            const quotaReason = this.terminalQuota(session, rawSt, recMsg, recKind);
             if (quotaReason) {
               this.cb.onStateChange(session.id, "blocked", "rex_osc7501", {
                 blockedKind: "quota",
@@ -748,6 +749,15 @@ export class RexRuntime {
     return "other";
   }
 
+  private terminalQuota(s: SessionRecord, raw: string | null, msg: string | null, kind: string | null): string | null {
+    if (kind === "quota") return msg || "quota";
+    const cfg = this.harnesses.get(s.harness);
+    const reason = this.matchQuotaPattern(msg || "", cfg);
+    const failed = raw === "error" || raw === "failed";
+    if (reason || !s.rex_session_id || !s.rex_block_id || (!failed && s.state !== "working")) return reason;
+    return this.matchQuotaPattern(this.captureTail(s.rex_session_id, s.rex_block_id, failed ? 12 : 8, s.host), cfg);
+  }
+
   private matchQuotaPattern(text: string, cfg: HarnessConfig | null): string | null {
     if (!text || !cfg?.quota_patterns?.length) return null;
     const lines = text.split(/\r?\n/);
@@ -766,11 +776,7 @@ export class RexRuntime {
   private isNotFoundError(r: RexExecResult): boolean {
     if (this.isTransportError(r)) return false;
     const msg = `${r.stderr}\n${r.stdout}`.toLowerCase();
-    return (
-      /\b(block|session)\b.*(?:not found|does not exist)/.test(msg) ||
-      msg.includes("no such block") ||
-      msg.includes("no such session")
-    );
+    return /^(?:error: )?(?:block|session)(?: target)? "[^"\n]+" not found(?:$|: session scope: session "[^"\n]+" not found$)/.test(msg.trim());
   }
 
   getBlockResumeCommand(rexSessionId: string, rexBlockId: string, hostName = "local"): string[] | null {
@@ -2249,7 +2255,10 @@ export class RexRuntime {
                   nextState === "idle";
                 if (!preserveStall) {
                   const cfg = this.harnesses.get(existing.harness);
-                  if (nextState === "blocked") {
+                  const quota = nextState === "idle" ? this.terminalQuota(existing, st.rawState, st.msg, st.kind) : null;
+                  if (quota) {
+                    this.store.updateSession(existing.id, { state: "blocked", blocked_kind: "quota", state_reason: quota }, "rex_sync");
+                  } else if (nextState === "blocked") {
                     const kind = this.classifyBlockedKind(st.kind, st.msg, cfg);
                     const reason = st.msg || st.kind || existing.state_reason || "blocked";
                     if (

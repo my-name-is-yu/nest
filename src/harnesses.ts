@@ -2,6 +2,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import type { EnvironmentConfig, HarnessConfig, HarnessEnvMode, PublicHarnessView, SessionRecord } from "./types.ts";
 
+export const CODEX_THREAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function toPublicHarness(cfg: HarnessConfig): PublicHarnessView {
   const envKeys = cfg.env ? Object.keys(cfg.env).sort() : undefined;
   let publicEnvModes: Record<string, HarnessEnvMode> | undefined;
@@ -260,10 +262,23 @@ export class HarnessRegistry {
     let nativeId = session.native_id;
 
     if (mode === "resume") {
-      if (session.resume_command && session.resume_command.length > 0 && this.isSafeResumeCommand(cfg, session.resume_command)) {
+      if (cfg.name === "codex") {
+        const cmd = session.resume_command;
+        const recorded = cmd && this.isSafeResumeCommand(cfg, cmd) && cmd[1] === "resume"
+          ? cmd[2] === "--cloud" ? cmd[3] : cmd[2]
+          : undefined;
+        const id = nativeId ?? recorded;
+        if (!id || !CODEX_THREAD_ID.test(id) ||
+            (recorded && !recorded.startsWith("-") && recorded !== id) ||
+            !activeResume?.includes("{{native_id}}") || activeResume.includes("--last")) {
+          throw new ResumeUnavailableError("resume_unavailable: missing or conflicting exact Codex resume identity");
+        }
+        nativeId = id;
+        template = [...activeResume];
+      } else if (session.resume_command && session.resume_command.length > 0 && this.isSafeResumeCommand(cfg, session.resume_command)) {
         const recorded = session.resume_command;
-        if (!isNonLocalEnv && (cfg.name === "codex" || cfg.name === "agy")) {
-          nativeId = this.extractLocalResumeId(cfg.name, recorded) ?? nativeId;
+        if (!isNonLocalEnv && cfg.name === "agy") {
+          nativeId = this.extractAgyResumeId(recorded) ?? nativeId;
           if (!nativeId || nativeId.startsWith("-") || !activeResume?.includes("{{native_id}}")) {
             throw new ResumeUnavailableError("resume_unavailable: missing exact local resume identity");
           }
@@ -272,16 +287,12 @@ export class HarnessRegistry {
           template = [...recorded];
           usedOsc7577Command = true;
         }
-      } else if (cfg.name === "codex" && session.native_id?.trim().startsWith("-")) {
-        throw new ResumeUnavailableError("resume_unavailable: invalid Codex resume identity");
       } else if (session.native_id && activeResume && activeResume.length > 0) {
         template = [...activeResume];
       } else if (isNonLocalEnv) {
         throw new ResumeUnavailableError(
           `resume_unavailable: Cannot safely resume ${cfg.name} session "${session.id}" in environment "${envCfg!.name}" without a recorded persistent native_id or OSC 7577 resume_command`,
         );
-      } else if (cfg.name === "codex") {
-        throw new ResumeUnavailableError("resume_unavailable: missing exact Codex resume identity");
       } else if (activeResumeLast && activeResumeLast.length > 0) {
         const peers = opts?.peerCountInSameCwd ?? 0;
         if (peers > 0 && !cfg.allow_shared_cwd_resume_last) {
@@ -345,8 +356,8 @@ export class HarnessRegistry {
     );
   }
 
-  private extractLocalResumeId(harnessName: string, recorded: string[]): string | undefined {
-    const markers = harnessName === "codex" ? ["resume"] : ["-r", "--resume", "--conversation"];
+  private extractAgyResumeId(recorded: string[]): string | undefined {
+    const markers = ["-r", "--resume", "--conversation"];
     const index = recorded.findIndex((arg, i) => i > 0 && markers.includes(arg));
     const id = index > 0 ? recorded[index + 1] : undefined;
     return id && !id.startsWith("-") ? id : undefined;

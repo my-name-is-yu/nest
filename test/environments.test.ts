@@ -1152,11 +1152,14 @@ describe("daemon-owned permissions", () => {
       const s = makeDummySession({ host });
       expect(registry.buildCommand(cfg, s, "start")).toEqual(["codex", ...args]);
       expect(() => registry.buildCommand(cfg, s, "resume")).toThrow(/resume_unavailable/);
-      expect(registry.buildCommand(cfg, { ...s, native_id: "abc" }, "resume")).toEqual(["codex", "resume", "abc", ...args]);
-      const recorded = { ...s, resume_command: ["codex", "resume", "abc", "-s", "danger-full-access"] };
-      expect(registry.buildCommand(cfg, recorded, "resume")).toEqual(["codex", "resume", "abc", ...args]);
+      const id = crypto.randomUUID();
+      expect(() => registry.buildCommand(cfg, { ...s, native_id: "shared-name" }, "resume")).toThrow(/resume_unavailable/);
+      expect(registry.buildCommand(cfg, { ...s, native_id: id }, "resume")).toEqual(["codex", "resume", id, ...args]);
+      const recorded = { ...s, resume_command: ["codex", "resume", id, "-s", "danger-full-access"] };
+      expect(registry.buildCommand(cfg, recorded, "resume")).toEqual(["codex", "resume", id, ...args]);
       expect(registry.buildCommand(cfg, { ...recorded, trust_tier: "untrusted" }, "resume"))
-        .toEqual(["codex", "resume", "abc", "-s", "workspace-write"]);
+        .toEqual(["codex", "resume", id, "-s", "workspace-write"]);
+      expect(() => registry.buildCommand(cfg, { ...recorded, native_id: crypto.randomUUID() }, "resume")).toThrow(/resume_unavailable/);
       expect(() => registry.buildCommand(cfg, { ...s, resume_command: ["codex", "resume", "--last"] }, "resume"))
         .toThrow(/resume_unavailable/);
     }

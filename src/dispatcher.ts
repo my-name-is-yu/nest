@@ -305,7 +305,9 @@ export class Dispatcher {
         this.store.cancelDeliveries(ids, "Group stopped during delivery");
         continue;
       }
-      if (!explicitResume && !result.uncertain && this.store.getSession(targetId)?.state === "stopped" && result.status !== "delivered") {
+      const current = this.store.getSession(targetId);
+      const closedDuringResume = session.state !== "stopped" || session.rex_block_id !== current?.rex_block_id;
+      if ((!explicitResume || closedDuringResume) && !result.uncertain && current?.state === "stopped" && result.status !== "delivered") {
         this.store.cancelDeliveries(ids, "Session ended before delivery");
         continue;
       }

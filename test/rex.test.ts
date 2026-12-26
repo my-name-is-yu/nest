@@ -652,14 +652,14 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     // Once OSC 7577 resume_command IS recorded, reopening in the SAME shared cwd succeeds with exact argv!
     store.updateSession(
       "repo-a",
-      { resume_command: ["codex", "resume", "019b-exact-conv-a", "-a", "never"] },
+      { resume_command: ["codex", "resume", "019b1234-3333-7444-8111-123456789012", "-a", "never"] },
       "rex",
     );
     await dispatcher.resumeSession("repo-a", admin, "resume exact now");
     await dispatcher.drainOnce();
     expect(mock.getSpawnCount()).toBe(spawnBefore + 1);
     const reopenedBlk = mock.blocks.get(store.getSession("repo-a")!.rex_block_id!)!;
-    expect(reopenedBlk.cmd).toContain("019b-exact-conv-a");
+    expect(reopenedBlk.cmd).toContain("019b1234-3333-7444-8111-123456789012");
     expect(reopenedBlk.cmd).not.toContain("--last");
 
     dispatcher.stop();
@@ -1166,7 +1166,7 @@ describe("quota and runtime lifecycle", () => {
         if (mode !== "spawn") {
           const { session } = await spawn("worker");
           mock.blocks.delete(session.rex_block_id!);
-          store.updateSession("worker", { state: "stopped", stop_outcome: "stopped", native_id: "thread-1" });
+          store.updateSession("worker", { state: "stopped", stop_outcome: "stopped", native_id: crypto.randomUUID() });
         }
         Object.assign(d.rex, { verifySubmitDelayMs: 400 });
         let submitted!: () => void;
@@ -1233,7 +1233,7 @@ describe("quota and runtime lifecycle", () => {
     try {
       const { session } = await spawn("worker");
       mock.blocks.delete(session.rex_block_id!);
-      store.updateSession("worker", { state: "stopped", stop_outcome: "stopped", native_id: "thread-1" });
+      store.updateSession("worker", { state: "stopped", stop_outcome: "stopped", native_id: crypto.randomUUID() });
       mock.setOnSendKey(b => { setTimeout(() => status(b, "blocked", reason), 10); });
       store.emitTargetedEvent({ type: "session.resume", source: "peer", source_trust_tier: "standard", target_session: "worker", payload: {} });
       await d.drainOnce();
@@ -1292,7 +1292,7 @@ describe("quota and runtime lifecycle", () => {
     try {
       const { session } = await spawn("worker");
       mock.blocks.delete(session.rex_block_id!);
-      store.updateSession("worker", { state: "stopped", stop_outcome: "stopped", native_id: session.id + "-thread" });
+      store.updateSession("worker", { state: "stopped", stop_outcome: "stopped", native_id: crypto.randomUUID() });
       mock.setNextBlock({ oscState: "blocked", oscMsg: reason });
       const reopened = await d.resumeSession("worker", admin, "resume once");
       expect(reopened.queued).toBe(true);
@@ -1315,14 +1315,14 @@ describe("quota and runtime lifecycle", () => {
     try {
       const { session } = await spawn("worker");
       mock.blocks.delete(session.rex_block_id!);
-      store.updateSession("worker", { state: "stopped", stop_outcome: "stopped", native_id: session.id + "-thread" });
+      store.updateSession("worker", { state: "stopped", stop_outcome: "stopped", native_id: crypto.randomUUID() });
       mock.setOnSendKey(b => { setTimeout(() => status(b, "done", reason), 10); });
       const resumed = await d.resumeSession("worker", admin, "manual");
       expect(resumed.session.blocked_kind).toBe("quota");
       expect(resumed.session.state_reason).toBe(reason);
       expect(store.listDeliveries({ target_session: "worker" })).toHaveLength(0);
       mock.blocks.delete(resumed.session.rex_block_id!);
-      store.updateSession("worker", { state: "stopped", stop_outcome: "stopped", native_id: session.id + "-thread" });
+      store.updateSession("worker", { state: "stopped", stop_outcome: "stopped", native_id: crypto.randomUUID() });
       mock.setSendKeyOverride(() => ({ status: 1, timedOut: true, stderr: "timed out", stdout: "" }));
       store.emitTargetedEvent({ type: "session.resume", source: "peer", source_trust_tier: "standard", target_session: "worker", payload: {} });
       await d.drainOnce();
@@ -1337,10 +1337,64 @@ describe("quota and runtime lifecycle", () => {
       for (const id of ["one", "two"]) {
         const { session } = await spawn(id);
         mock.blocks.delete(session.rex_block_id!);
-        store.updateSession(id, { state: "stopped", stop_outcome: "stopped", native_id: session.id + "-thread" });
+        store.updateSession(id, { state: "stopped", stop_outcome: "stopped", native_id: crypto.randomUUID() });
       }
       await Promise.all([d.resumeSession("one", admin), d.resumeSession("two", admin)]);
       expect(mock.getSpawnCount()).toBe(4);
+    } finally { close(); }
+  });
+
+  for (const state of ["done", "error"]) {
+    test("restart parks a missed quota " + state, async () => {
+      const { d, store, mock, spawn, status, close } = await fixture();
+      try {
+        const { session } = await spawn("worker");
+        d.stop();
+        const block = mock.blocks.get(session.rex_block_id!)!;
+        status(block, state, state === "done" ? reason : null, false);
+        if (state === "error") block.capture = reason;
+        store.createPost({ author: "human", author_trust_tier: "human", body: "@worker pending" });
+        await d.start();
+        await d.drainOnce();
+        expect(store.getSession("worker")).toMatchObject({ state: "blocked", blocked_kind: "quota" });
+        expect(block.sentTexts).toHaveLength(1);
+        expect(store.listDeliveries()[0].status).toBe("pending");
+      } finally { close(); }
+    });
+  }
+
+  test("closing a newly reopened block during queued resume never launches twice", async () => {
+    const { d, store, mock, spawn, close } = await fixture();
+    try {
+      const { session } = await spawn("worker");
+      mock.blocks.delete(session.rex_block_id!);
+      store.updateSession("worker", { state: "stopped", native_id: crypto.randomUUID() });
+      mock.setOnSendKey(b => {
+        mock.blocks.delete(b.blockId);
+        d.rex.handleRexEventLine(JSON.stringify({ type: "session_event", payload: {
+          session_id: b.sessionId, event: { type: "block_closed", payload: { block_id: b.blockId } },
+        } }));
+      });
+      store.emitTargetedEvent({ type: "session.resume", source: "peer", source_trust_tier: "standard", target_session: "worker", payload: {} });
+      await d.drainOnce();
+      await d.drainOnce();
+      expect(store.getSession("worker")!.state).toBe("stopped");
+      expect(store.listDeliveries()[0].status).toBe("cancelled");
+      expect(mock.getSpawnCount()).toBe(2);
+    } finally { close(); }
+  });
+
+  test("ambiguous missing method during recovery does not stop or cancel", async () => {
+    const { d, store, mock, spawn, close } = await fixture();
+    try {
+      await spawn("worker");
+      d.stop();
+      mock.setProcessError({ status: 1, stdout: "", stderr: "block call: method not found" });
+      store.createPost({ author: "human", author_trust_tier: "human", body: "@worker pending" });
+      await d.start();
+      await d.drainOnce();
+      expect(store.getSession("worker")!.state).toBe("working");
+      expect(store.listDeliveries()[0].status).toBe("pending");
     } finally { close(); }
   });
 
