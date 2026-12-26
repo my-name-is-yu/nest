@@ -753,6 +753,39 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     store.close();
   });
 
+  test("long local Codex startup frames one paste and never retries Enter on unchanged idle", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nest-rex-paste-"));
+    tempDirs.push(dir);
+    const paths = getNestPaths(dir);
+    const store = new NestStore(paths.dbPath);
+    const mock = createMockRex();
+    const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:7431", "/usr/local/bin/nest", {
+      rexRunner: mock.runner,
+    });
+    Object.assign(dispatcher.rex, { submitDelayMs: 0, verifySubmitDelayMs: 5 });
+    await dispatcher.start();
+    const spawn = (id: string, prompt: string) => dispatcher.spawnSession(
+      { id, harness: "codex", prompt, group_id: "g-paste" },
+      { kind: "admin", trustTier: "human" },
+    );
+    try {
+      const prompt = "x".repeat(3335);
+      const sp = await spawn("long-first", prompt);
+      const blk = mock.blocks.get(sp.session.rex_block_id!)!;
+      expect(blk.sentTexts).toHaveLength(1);
+      expect(blk.sentTexts[0].startsWith("\x1b[200~[nest session]")).toBe(true);
+      expect(blk.sentTexts[0].endsWith(prompt + "\x1b[201~")).toBe(true);
+      expect(blk.sentKeys).toEqual(["enter"]);
+      await expect(spawn("escape-first", prompt + "\x1b[201~")).rejects.toThrow("Cannot safely paste");
+      for (const other of mock.blocks.values()) {
+        if (other !== blk) expect([other.sentTexts, other.sentKeys]).toEqual([[], []]);
+      }
+    } finally {
+      dispatcher.stop();
+      store.close();
+    }
+  });
+
   test("Regression P1 #3 & #4: Process query timeout never duplicates session; failed block close never marks stopped", async () => {
     const dir = mkdtempSync(join(tmpdir(), "nest-rex-p1-errors-"));
     tempDirs.push(dir);

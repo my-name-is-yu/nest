@@ -1004,6 +1004,16 @@ export class RexRuntime {
     }
   }
 
+  private bracketedPasteMode(host: string, sid: string, bid: string): boolean | null {
+    const modes = this.execHost(host, ["block", "call", "-s", sid, "-b", bid, "modes", "{}"], { timeout: 5000 });
+    if (modes.status !== 0) return null;
+    try {
+      const mode = JSON.parse(modes.stdout).modes.find((m: { number: number }) => m.number === 2004);
+      if (typeof mode?.set !== "boolean") return null;
+      return mode.set;
+    } catch { return null; }
+  }
+
   private async sendLine(
     rexSessionId: string,
     rexBlockId: string,
@@ -1012,6 +1022,7 @@ export class RexRuntime {
       hostName?: string;
       submitKey?: string;
       verifyOscSubmit?: boolean;
+      initialCodex?: boolean;
       preStatusEpoch?: number;
       preStatusUpdatedAt?: string | null;
       signal?: AbortSignal;
@@ -1031,10 +1042,16 @@ export class RexRuntime {
     const preUpdatedAt = opts?.preStatusUpdatedAt ?? null;
 
     opts?.signal?.throwIfAborted();
+    // Bound long first pastes explicitly so Codex need not infer the end of a burst.
+    const framed = opts?.initialCodex && Buffer.byteLength(singleLine) >= 1024;
+    if (framed && (/[\x00-\x08\x0b-\x1f\x7f]/.test(singleLine) ||
+      !this.bracketedPasteMode(hostName, rexSessionId, rexBlockId))) {
+      throw new Error("Cannot safely paste long Codex prompt");
+    }
     // Pipe via stdin so prompts with leading dashes or long text never collide with CLI flags
     const sRes = this.execHost(hostName, ["send", "-s", rexSessionId, "-b", rexBlockId], {
       timeout: 5000,
-      input: singleLine,
+      input: framed ? "\x1b[200~" + singleLine + "\x1b[201~" : singleLine,
     });
     if (sRes.status !== 0) return { exec: sRes, statusMoved: false, postStatus: null };
     if (this.submitDelayMs > 0) {
@@ -1081,7 +1098,7 @@ export class RexRuntime {
       postSt.rawState === "working" ||
       postSt.rawState === "blocked";
 
-    if (!statusMoved && (postSt.rawState === "idle" || postSt.rawState === "done")) {
+    if (!framed && !statusMoved && (postSt.rawState === "idle" || postSt.rawState === "done")) {
       const retryRes = this.execHost(
         hostName,
         ["send-key", "-s", rexSessionId, "-b", rexBlockId, submitKey],
@@ -1408,6 +1425,7 @@ export class RexRuntime {
         verifyOscSubmit: true,
         preStatusEpoch: preEpoch,
         preStatusUpdatedAt: readyUpdatedAt,
+        initialCodex: mode === "start" && cfg.name === "codex" && hostName === "local",
         onBeforeSubmit: () => this.cb.onStateChange(session.id, "working", "rex_spawn"),
         onSubmitFailed: () =>
           this.cb.onStateChange(session.id, "idle", "rex_spawn_failed", {
@@ -1532,14 +1550,8 @@ export class RexRuntime {
     const key = this.harnesses.get(s.harness)?.submit_key ?? "enter";
     const submit = key === "enter" || key === "ctrl+m" ? "\r" : key === "ctrl+j" ? "\n" : null;
     if (!submit) return { status: "unsent" };
-    const modes = this.execHost(s.host, ["block", "call", "-s", sid, "-b", bid, "modes", "{}"], { timeout: 5000 });
-    if (modes.status !== 0) return { status: "unsent" };
-    let bracketed: boolean;
-    try {
-      const mode = JSON.parse(modes.stdout).modes.find((m: { number: number }) => m.number === 2004);
-      if (typeof mode?.set !== "boolean") return { status: "unsent" };
-      bracketed = mode.set;
-    } catch { return { status: "unsent" }; }
+    const bracketed = this.bracketedPasteMode(s.host, sid, bid);
+    if (bracketed === null) return { status: "unsent" };
     this.watchSession(sid, s.host);
     if (!this.store.wakeIsCurrent(s, epoch)) return { status: "unsent" };
     // Paste and submit in a single terminal write. Never clear or edit the user's input.
