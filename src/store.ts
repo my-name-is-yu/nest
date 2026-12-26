@@ -836,6 +836,10 @@ export class NestStore {
           now,
           id,
         );
+      if (nextState === "retired" || (nextState === "stopped" && patch.state === "stopped")) {
+        this.db.query(`UPDATE deliveries SET status = 'cancelled', last_error = ?
+          WHERE target_session = ? AND status IN ('pending', 'held')`).run("Session " + nextState, id);
+      }
       if (
         (patch.state && patch.state !== cur.state) ||
         (nextState === "blocked" && nextBlockedKind !== cur.blocked_kind)
@@ -1007,6 +1011,10 @@ export class NestStore {
         });
         emitted.push(mEv);
 
+        if (target.state === "stopped" || this.getGroup(target.group_id)?.stopped) {
+          warnings.push(`@${handle} is stopped (post saved, no wakeup)`);
+          continue;
+        }
         if (target.transport === "none") {
           warnings.push(`@${handle} is passive (no automatic wakeup; can read via nest read --topic ${topicId})`);
           continue;

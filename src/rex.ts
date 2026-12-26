@@ -283,9 +283,26 @@ export class RexRuntime {
     }
 
     for (const s of this.store.listSessions()) {
-      if (s.rex_session_id) this.watchSession(s.rex_session_id, s.host || "local");
+      if (!s.rex_session_id || s.state === "stopped") continue;
+      this.watchSession(s.rex_session_id, s.host || "local");
+      if (s.host === "local" && localWho.online) this.refreshLocalBlock(s);
     }
     return this.available;
+  }
+
+  private refreshLocalBlock(s: SessionRecord): void {
+    if (!s.rex_session_id || !s.rex_block_id || s.state === "stopped") return;
+    const proc = this.getBlockProcess(s.rex_session_id, s.rex_block_id);
+    if (proc.status === "not_found" || proc.status === "exited") return this.recordExit(s);
+    if (!proc.alive || s.harness !== "codex") return;
+    const st = this.getBlockProgramStatus(s.rex_session_id, s.rex_block_id);
+    if (!st.state) return;
+    if (s.state === "blocked" && st.state === "idle" &&
+        (s.blocked_kind === "quota" || s.blocked_kind === "error")) return;
+    this.cb.onStateChange(s.id, st.state, "rex_sync", st.state === "blocked" ? {
+      blockedKind: this.classifyBlockedKind(st.kind, st.msg, this.harnesses.get(s.harness)),
+      stateReason: st.msg,
+    } : undefined);
   }
 
   stop(): void {
@@ -405,7 +422,12 @@ export class RexRuntime {
           if (ev.type === "session_removed") {
             const p = (ev.payload ?? {}) as Record<string, unknown>;
             const sid = String(p.session_id ?? "");
-            if (sid) this.unwatchSession(sid, key);
+            if (sid) {
+              this.unwatchSession(sid, key);
+              for (const s of this.store.listSessions({ host: key })) {
+                if (s.rex_session_id === sid) this.recordExit(s);
+              }
+            }
           }
         } catch {}
       }
@@ -447,10 +469,22 @@ export class RexRuntime {
       }
     });
     proc.on("exit", () => {
-      if (this.sessionWatchers.get(wk) === proc) {
-        this.sessionWatchers.delete(wk);
-      }
-      if (!this.stopped && key !== "local") {
+      if (this.stopped || this.sessionWatchers.get(wk) !== proc) return;
+      this.sessionWatchers.delete(wk);
+      if (key === "local") {
+        const timer = setTimeout(() => {
+          this.reconnectTimers.delete(wk);
+          if (this.stopped || this.sessionWatchers.has(wk)) return;
+          for (const s of this.store.listSessions({ host: key })) {
+            if (s.rex_session_id !== rexSessionId || s.state === "stopped") continue;
+            this.refreshLocalBlock(s);
+            if (this.store.getSession(s.id)?.state !== "stopped" && !s.stop_outcome) {
+              this.watchSession(rexSessionId, key);
+            }
+          }
+        }, 3000);
+        this.reconnectTimers.set(wk, timer);
+      } else {
         // Check whether the remote host went offline (e.g. MacBook sleep)
         const p = this.probeHost(key);
         if (!p.online) this.scheduleHostReconnect(key, 5000);
@@ -543,6 +577,8 @@ export class RexRuntime {
     const blockId = typeof blockPayload.block_id === "string" ? blockPayload.block_id : null;
     if (!blockId) return;
 
+    const session = this.store.getSessionByRexBlock(blockId, hostName);
+    if (!session || (sessPayload.session_id && sessPayload.session_id !== session.rex_session_id)) return;
     const eventKind = String(blockPayload.name ?? blockPayload.event_type ?? blockPayload.type ?? innerType);
     const eventData = (blockPayload.payload ?? blockPayload.event ?? blockPayload.data ?? {}) as Record<string, unknown>;
 
@@ -553,7 +589,6 @@ export class RexRuntime {
       if (reason === "owner_exited") {
         return;
       }
-      const session = this.store.getSessionByRexBlock(blockId, hostName) ?? this.store.getSessionByRexBlock(blockId);
       const rsid = String(sessPayload.session_id ?? session?.rex_session_id ?? "");
       if (session && rsid) {
         const cmd = this.getBlockResumeCommand(rsid, blockId, session.host || hostName);
@@ -576,7 +611,6 @@ export class RexRuntime {
         (Array.isArray(eventData.records)
           ? (eventData.records[0] as Record<string, unknown> | undefined)
           : undefined);
-      const session = this.store.getSessionByRexBlock(blockId, hostName) ?? this.store.getSessionByRexBlock(blockId);
       // A reopened worker gets a new block mapping before accepting status events.
       if (session?.state === "stopped" && session.stop_outcome === "stopped") return;
       if (session && session.state !== "retired" && rec) {
@@ -646,50 +680,49 @@ export class RexRuntime {
       return;
     }
 
-    if (eventKind.includes("child_exited") || eventKind.includes("exited") || "exit_code" in eventData) {
-      const session = this.store.getSessionByRexBlock(blockId, hostName) ?? this.store.getSessionByRexBlock(blockId);
-      const exitCode = eventData.exit_code ?? null;
-      if (session && session.state !== "retired") {
-        const envCfg = this.environments.resolve(session.environment);
-        const isNonLocalEnv = Boolean(envCfg && envCfg.kind !== "local");
-        const reason = exitCode !== null ? `exited (code ${exitCode})` : "exited";
-        if (isNonLocalEnv) {
-          // Local CLI exit alone does NOT prove a Cloud/remote execution stopped!
-          // Never overwrite an affirmative stop or falsely promote an active/unknown Cloud turn to "stopped".
-          if (!(session.state === "stopped" && session.stop_outcome === "stopped")) {
-            const preservedOutcome: StopOutcomeKind =
-              session.stop_outcome === "status_unavailable" ||
-              session.stop_outcome === "stop_unconfirmed" ||
-              session.stop_outcome === "detached"
-                ? session.stop_outcome
-                : session.state === "idle"
-                  ? "detached"
-                  : "stop_unconfirmed";
-            const remoteReason =
-              preservedOutcome === "detached"
-                ? `detached: local CLI ${reason} while idle; remote status not re-verified`
-                : `${preservedOutcome}: local CLI ${reason} before remote ${envCfg!.name} confirmed stop`;
-            this.cb.onStateChange(session.id, "unknown", "rex_exit", {
-              blockedKind: null,
-              stateReason: remoteReason,
-              stopOutcome: preservedOutcome,
-            });
-          }
-        } else {
-          this.cb.onStateChange(session.id, "stopped", "rex_exit", {
-            blockedKind: null,
-            stateReason: reason,
-            stopOutcome: "stopped",
-          });
-        }
-        this.cb.onActivityReady();
-      }
-      this.cb.onBlockExit({
-        rex_block_id: blockId,
-        host: hostName,
-        exit_code: exitCode,
+    if (innerType === "block_closed" || eventKind.includes("child_exited") || eventKind.includes("exited") || "exit_code" in eventData) {
+      this.recordExit(session, eventData.exit_code);
+    }
+  }
+
+  private recordExit(session: SessionRecord, exitCode: unknown = null): void {
+    if (session.state === "retired" || session.state === "stopped") return;
+    const envCfg = this.environments.resolve(session.environment);
+    const isNonLocalEnv = Boolean(envCfg && envCfg.kind !== "local");
+    const reason = exitCode !== null ? `exited (code ${exitCode})` : "exited";
+    if (isNonLocalEnv) {
+      // Local CLI exit alone does NOT prove a Cloud/remote execution stopped!
+      // Never overwrite an affirmative stop or falsely promote an active/unknown Cloud turn to "stopped".
+      const preservedOutcome: StopOutcomeKind =
+        session.stop_outcome === "status_unavailable" ||
+        session.stop_outcome === "stop_unconfirmed" ||
+        session.stop_outcome === "detached"
+          ? session.stop_outcome
+          : session.state === "idle"
+            ? "detached"
+            : "stop_unconfirmed";
+      const remoteReason =
+        preservedOutcome === "detached"
+          ? `detached: local CLI ${reason} while idle; remote status not re-verified`
+          : `${preservedOutcome}: local CLI ${reason} before remote ${envCfg!.name} confirmed stop`;
+      this.cb.onStateChange(session.id, "unknown", "rex_exit", {
+        blockedKind: null,
+        stateReason: remoteReason,
+        stopOutcome: preservedOutcome,
+      });
+    } else {
+      this.cb.onStateChange(session.id, "stopped", "rex_exit", {
+        blockedKind: null,
+        stateReason: reason,
+        stopOutcome: "stopped",
       });
     }
+    this.cb.onActivityReady();
+    this.cb.onBlockExit({
+      rex_block_id: session.rex_block_id,
+      host: session.host,
+      exit_code: exitCode,
+    });
   }
 
   private mapOscState(st: string): SessionState | null {
@@ -731,13 +764,12 @@ export class RexRuntime {
   }
 
   private isNotFoundError(r: RexExecResult): boolean {
-    if (r.timedOut) return false;
+    if (this.isTransportError(r)) return false;
     const msg = `${r.stderr}\n${r.stdout}`.toLowerCase();
     return (
-      msg.includes("not found") ||
+      /\b(block|session)\b.*(?:not found|does not exist)/.test(msg) ||
       msg.includes("no such block") ||
-      msg.includes("no such session") ||
-      msg.includes("does not exist")
+      msg.includes("no such session")
     );
   }
 
@@ -1300,6 +1332,8 @@ export class RexRuntime {
         opts?.signal?.throwIfAborted();
         const proc = this.getBlockProcess(sessionId, blockId, hostName);
         if (proc.status === "exited" || proc.status === "not_found") {
+          const current = this.store.getSession(session.id);
+          if (current?.rex_block_id === blockId) this.recordExit(current);
           throw new Error(`Process exited during startup in Rex block ${blockId} on host "${hostName}"`);
         }
         const st = this.getBlockProgramStatus(sessionId, blockId, hostName);
@@ -1462,7 +1496,7 @@ export class RexRuntime {
     if (!this.getBlockProcess(s.rex_session_id, s.rex_block_id, s.host).alive) return null;
     const st = this.getBlockProgramStatus(s.rex_session_id, s.rex_block_id, s.host);
     const cfg = this.harnesses.get(s.harness);
-    if (st.status !== "ok") return null;
+    if (st.status !== "ok" || (s.harness === "codex" && !st.state)) return null;
     // A late OSC event must not let us wake a different worker during work or human approval.
     if (st.state === "working" || st.state === "blocked") {
       this.cb.onStateChange(s.id, st.state, "rex_osc7501", st.state === "blocked" ? {
@@ -1516,7 +1550,7 @@ export class RexRuntime {
   }
 
   async deliver(
-    session: SessionRecord, line: string, retryQuota = false, signal?: AbortSignal,
+    session: SessionRecord, line: string, retryQuota = false, signal?: AbortSignal, explicitResume = false,
   ): Promise<DeliverResult> {
     if (session.state === "blocked" && session.blocked_kind === "quota" && !retryQuota) {
       return { status: "deferred", reason: "Waiting for quota recovery" };
@@ -1556,6 +1590,10 @@ export class RexRuntime {
     }
 
     if (proc.status === "exited" || proc.status === "not_found") {
+      if (!explicitResume && (session.harness === "codex" || session.stop_outcome)) {
+        if (hasIds) this.recordExit(session);
+        return { status: "failed", permanent: true, reason: "Block unavailable; explicit resume required" };
+      }
       if (session.mode === "managed" && cfg) {
         const peerCount = this.store.listPeersInSameCwd(
           session.id,
@@ -1571,6 +1609,9 @@ export class RexRuntime {
             peerCountInSameCwd: peerCount,
           });
           signal?.throwIfAborted();
+          if (this.store.getSession(session.id)?.state === "stopped") {
+            return { status: "failed", permanent: true, reason: "Session closed during resume" };
+          }
           this.store.updateSession(
             session.id,
             {
@@ -1630,6 +1671,9 @@ export class RexRuntime {
       };
     }
 
+    if (session.harness === "codex" && !st.state) {
+      return { status: "deferred", reason: "Waiting for Codex activity status" };
+    }
     const workingPolicy = cfg?.working_delivery ?? "defer";
     if (st.rawState === "working" && workingPolicy !== "send") {
       if (session.state !== "working") {

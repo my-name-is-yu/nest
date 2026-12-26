@@ -142,7 +142,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
       expect(message).toBe(
         `[nest session] id=${sessionId} group=default cli='/usr/local/bin/nest' --as ${sessionId} | ` +
         'nest ls · nest read [--topic ID | --post ID | --all] · nest post "@id message" [--topic ID] · ' +
-        `nest search "query" · nest spawn "prompt" [--harness NAME] [--model ID] · nest usage · nest help | Task: hello ${sessionId}`,
+        `nest search "query" [--all | --group ID] · nest spawn "prompt" [--harness NAME] [--model ID] · nest usage · nest help · When useful, find peers and reuse results across permitted groups, share findings on the Board, or delegate independently. | Task: hello ${sessionId}`,
       );
     }
 

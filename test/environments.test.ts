@@ -1151,7 +1151,7 @@ describe("daemon-owned permissions", () => {
     for (const host of ["local", "macbook"]) {
       const s = makeDummySession({ host });
       expect(registry.buildCommand(cfg, s, "start")).toEqual(["codex", ...args]);
-      expect(registry.buildCommand(cfg, s, "resume")).toEqual(["codex", "resume", "--last", ...args]);
+      expect(() => registry.buildCommand(cfg, s, "resume")).toThrow(/resume_unavailable/);
       expect(registry.buildCommand(cfg, { ...s, native_id: "abc" }, "resume")).toEqual(["codex", "resume", "abc", ...args]);
       const recorded = { ...s, resume_command: ["codex", "resume", "abc", "-s", "danger-full-access"] };
       expect(registry.buildCommand(cfg, recorded, "resume")).toEqual(["codex", "resume", "abc", ...args]);

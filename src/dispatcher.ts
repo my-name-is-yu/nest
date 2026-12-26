@@ -101,7 +101,7 @@ export class Dispatcher {
         onStateChange: (sessionId, state, source, meta) => {
           try {
             const cur = this.store.getSession(sessionId);
-            if (!cur || cur.state === "retired") return;
+            if (!cur || cur.state === "retired" || cur.state === "stopped") return;
             const patch: Parameters<NestStore["updateSession"]>[1] = {};
             if (cur.state !== state) patch.state = state;
             if (meta?.blockedKind !== undefined && meta.blockedKind !== cur.blocked_kind) {
@@ -277,6 +277,7 @@ export class Dispatcher {
       if (batch.length === 0) continue;
 
       const ids = batch.map((d) => d.id);
+      const explicitResume = batch.some(d => d.event?.type === "session.resume");
       const text = this.formatDeliveryPayload(session, batch);
 
       let result: DeliverResult;
@@ -285,7 +286,7 @@ export class Dispatcher {
         if (this.customHandler) {
           result = await this.customHandler.deliver(session, text, batch);
         } else if (session.transport === "rex") {
-          result = await this.rex.deliver(session, text, retryQuota, signal);
+          result = await this.rex.deliver(session, text, retryQuota, signal, explicitResume);
         } else {
           result = {
             status: "failed",
@@ -302,6 +303,10 @@ export class Dispatcher {
 
       if (signal.aborted) {
         this.store.cancelDeliveries(ids, "Group stopped during delivery");
+        continue;
+      }
+      if (!explicitResume && !result.uncertain && this.store.getSession(targetId)?.state === "stopped" && result.status !== "delivered") {
+        this.store.cancelDeliveries(ids, "Session ended before delivery");
         continue;
       }
       const parked = this.store.getSession(targetId)?.blocked_kind === "quota";
@@ -538,7 +543,7 @@ export class Dispatcher {
         : null;
     const claimFlag = claimInfo ? ` claim=${claimInfo.code}` : "";
     const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag} ${cliCtx.context}${claimFlag}`;
-    const help = 'nest ls · nest read [--topic ID | --post ID | --all] · nest post "@id message" [--topic ID] · nest search "query" · nest spawn "prompt" [--harness NAME] [--model ID] · nest usage · nest help';
+    const help = 'nest ls · nest read [--topic ID | --post ID | --all] · nest post "@id message" [--topic ID] · nest search "query" [--all | --group ID] · nest spawn "prompt" [--harness NAME] [--model ID] · nest usage · nest help · When useful, find peers and reuse results across permitted groups, share findings on the Board, or delegate independently.';
     const fullPrompt = `${factualHeader} | ${help} | Task: ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
 
     const signal = this.beginOperation(session.id);
@@ -555,6 +560,9 @@ export class Dispatcher {
           });
 
       signal.throwIfAborted();
+      if (this.store.getSession(session.id)?.state === "stopped") {
+        throw new HttpError(409, "Session closed during launch");
+      }
       const updated = this.store.updateSession(
         session.id,
         {
@@ -665,7 +673,7 @@ export class Dispatcher {
     try {
       res = this.customHandler
         ? await this.customHandler.deliver(s, msg, [])
-        : await this.rex.deliver(s, msg, quota, signal);
+        : await this.rex.deliver(s, msg, quota, signal, true);
     } finally {
       this.busySessions.delete(s.id);
       this.scheduleDrain();

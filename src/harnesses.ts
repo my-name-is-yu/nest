@@ -53,7 +53,6 @@ export const BUILTIN_HARNESSES: Record<string, HarnessConfig> = {
     provider: "openai",
     start_cmd: ["codex"],
     resume_cmd: ["codex", "resume", "{{native_id}}"],
-    resume_last_cmd: ["codex", "resume", "--last"],
     model_args: ["-m", "{{model}}"],
     untrusted_args: ["-s", "workspace-write"],
     osc7501: true,
@@ -273,12 +272,16 @@ export class HarnessRegistry {
           template = [...recorded];
           usedOsc7577Command = true;
         }
+      } else if (cfg.name === "codex" && session.native_id?.trim().startsWith("-")) {
+        throw new ResumeUnavailableError("resume_unavailable: invalid Codex resume identity");
       } else if (session.native_id && activeResume && activeResume.length > 0) {
         template = [...activeResume];
       } else if (isNonLocalEnv) {
         throw new ResumeUnavailableError(
           `resume_unavailable: Cannot safely resume ${cfg.name} session "${session.id}" in environment "${envCfg!.name}" without a recorded persistent native_id or OSC 7577 resume_command`,
         );
+      } else if (cfg.name === "codex") {
+        throw new ResumeUnavailableError("resume_unavailable: missing exact Codex resume identity");
       } else if (activeResumeLast && activeResumeLast.length > 0) {
         const peers = opts?.peerCountInSameCwd ?? 0;
         if (peers > 0 && !cfg.allow_shared_cwd_resume_last) {
