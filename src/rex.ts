@@ -1226,6 +1226,7 @@ export class RexRuntime {
     initialPrompt: string,
     opts?: {
       signal?: AbortSignal;
+      onWarning?: (message: string) => void;
       rexSessionLabel?: string;
       existingRexSessionId?: string | null;
       mode?: "start" | "resume";
@@ -1252,6 +1253,7 @@ export class RexRuntime {
     const mode = opts?.mode ?? "start";
     const envConfig = this.environments.resolve(session.environment);
     const argv = this.harnesses.buildCommand(cfg, session, mode, {
+      onWarning: opts?.onWarning,
       nestBin: isRemote ? hostCfg.nest_bin : this.nestBin,
       peerCountInSameCwd: opts?.peerCountInSameCwd,
       envConfig,

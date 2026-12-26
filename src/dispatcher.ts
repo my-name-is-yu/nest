@@ -447,6 +447,7 @@ export class Dispatcher {
     token: string;
     callback_reachable: boolean;
     callback_note?: string;
+    warnings?: string[];
     claim_expires_at?: string;
     blocked_reason?: string;
   }> {
@@ -548,15 +549,17 @@ export class Dispatcher {
         : null;
     const claimFlag = claimInfo ? ` claim=${claimInfo.code}` : "";
     const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag} ${cliCtx.context}${claimFlag}`;
-    const help = 'Nest is a shared workspace. nest ls shows sessions and their tasks. nest post "@id message" mentions a session on the board. nest read shows replies.';
+    const help = 'Nest is a shared workspace. nest ls shows sessions and their tasks. nest post "@id message" mentions a session on the board. nest read shows replies; nest read --all spans groups. nest spawn "prompt" [--harness name] [--model id] starts a session. nest usage shows provider quotas. nest help lists commands.';
     const fullPrompt = `${factualHeader} ${help} ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
 
     const signal = this.beginOperation(session.id);
     try {
+      const warnings: string[] = [];
       const spawnRes = this.customHandler?.spawn
         ? await this.customHandler.spawn(session, fullPrompt)
         : await this.rex.spawn(session, harnessCfg, fullPrompt, {
             signal,
+            onWarning: message => warnings.push(message),
             rexSessionLabel: req.rex_session,
             mode: "start",
             token,
@@ -591,6 +594,7 @@ export class Dispatcher {
         token: token!,
         callback_reachable: cliCtx.callbackReachable,
         ...(cliCtx.callbackNote ? { callback_note: cliCtx.callbackNote } : {}),
+        ...(warnings.length ? { warnings } : {}),
         ...(claimInfo ? { claim_expires_at: claimInfo.expires_at } : {}),
         ...(spawnRes.blocked_reason ? { blocked_reason: spawnRes.blocked_reason } : {}),
       };

@@ -143,7 +143,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
         `[nest session] id=${sessionId} group=default cli=/usr/local/bin/nest --as ${sessionId} ` +
         "Nest is a shared workspace. nest ls shows sessions and their tasks. " +
         'nest post "@id message" mentions a session on the board. ' +
-        `nest read shows replies. hello ${sessionId}`,
+        `nest read shows replies; nest read --all spans groups. nest spawn "prompt" [--harness name] [--model id] starts a session. nest usage shows provider quotas. nest help lists commands. hello ${sessionId}`,
       );
     }
 
@@ -468,6 +468,10 @@ test("spawn inherits group and parent across generations, explicit groups never 
     expect(child.json.session).toMatchObject({ group_id: "team", created_by: i ? `child-${i - 1}` : "human" });
     token = String(child.json.token);
   }
+  const sibling = await req(env, "POST", "/api/sessions/spawn", {
+    token, body: { id: "sibling", prompt: "go" },
+  });
+  expect(sibling.json.session).toMatchObject({ created_by: "child-9", group_id: "team" });
   const peer = await req(env, "POST", "/api/sessions/spawn", {
     token, body: { id: "peer", group_id: "other", prompt: "go" },
   });

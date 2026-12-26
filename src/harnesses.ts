@@ -254,7 +254,7 @@ export class HarnessRegistry {
     cfg: HarnessConfig,
     session: SessionRecord,
     mode: "start" | "resume",
-    opts?: { peerCountInSameCwd?: number; envConfig?: EnvironmentConfig | null; nestBin?: string },
+    opts?: { peerCountInSameCwd?: number; envConfig?: EnvironmentConfig | null; nestBin?: string; onWarning?: (message: string) => void },
   ): string[] {
     const envCfg = opts?.envConfig ?? null;
     const isNonLocalEnv = Boolean(envCfg && envCfg.kind !== "local");
@@ -334,6 +334,10 @@ export class HarnessRegistry {
 
     if (usedOsc7577Command) {
       return template;
+    }
+
+    if (mode === "start" && session.model && !template.some(arg => arg.includes("{{model}}"))) {
+      opts?.onWarning?.(`Requested model ignored: ${cfg.name} start command has no {{model}} placeholder`);
     }
 
     const vars: Record<string, string> = {

@@ -298,9 +298,19 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
       updated_at: "",
     };
 
-    expect(reg.buildCommand(cfg, fakeSession, "start")).toEqual([
+    const warnings: string[] = [];
+    const opts = { onWarning: (message: string) => warnings.push(message) };
+    const plain = { ...cfg, model_args: [] };
+    reg.buildCommand(plain, fakeSession, "resume", opts);
+    reg.buildCommand(plain, { ...fakeSession, model: null }, "start", opts);
+    expect(reg.buildCommand({ ...plain, start_cmd: ["future-cli", "--model={{model}}"] }, fakeSession, "start", opts))
+      .toContain("--model=v5");
+    expect(reg.buildCommand(cfg, fakeSession, "start", opts)).toEqual([
       "future-cli", "--tui", "--model", "v5", "--read-only",
     ]);
+    expect(warnings).toEqual([]);
+    reg.buildCommand(plain, fakeSession, "start", opts);
+    expect(warnings).toEqual([expect.stringContaining("Requested model ignored")]);
     expect(reg.buildCommand(cfg, fakeSession, "resume")).toEqual([
       "future-cli", "--resume", "conv-99", "--model", "v5", "--read-only",
     ]);

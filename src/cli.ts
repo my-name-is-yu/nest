@@ -630,6 +630,7 @@ async function main() {
     });
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
     const s = d.session as Record<string, unknown>;
+    for (const warning of (d.warnings as string[] | undefined) ?? []) console.error(`warning: ${warning}`);
     console.log(
       `spawned ${s.id} (host=${s.host}, env=${s.environment}, group=${s.group_id}, ${s.harness}/${s.transport}, state=${s.state}, rex=${s.rex_session_id || "-"}/${s.rex_block_id || "-"})` +
         (d.blocked_reason ? `\n  blocked:${s.blocked_kind ?? "other"}: ${d.blocked_reason}` : ""),
