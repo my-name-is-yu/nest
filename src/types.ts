@@ -176,7 +176,6 @@ export interface SessionRecord {
   stop_outcome: StopOutcomeKind | null;
   trust_tier: TrustTier;
   created_by: string;
-  last_read_seq: number;
   last_activity_at: string;
   created_at: string;
   updated_at: string;
@@ -271,13 +270,8 @@ export interface EventRecord {
   created_at: string;
 }
 
-export type DeliveryStatus =
-  | "pending"
-  | "held"
-  | "delivering"
-  | "delivered"
-  | "failed"
-  | "cancelled";
+export const DELIVERY_STATUSES = ["pending", "held", "delivering", "delivered", "failed", "cancelled"] as const;
+export type DeliveryStatus = typeof DELIVERY_STATUSES[number];
 
 export interface DeliveryRecord {
   id: number;
@@ -289,24 +283,6 @@ export interface DeliveryRecord {
   created_at: string;
   delivered_at: string | null;
   event?: EventRecord;
-}
-
-export interface SubscriptionRecord {
-  id: number;
-  session_id: string;
-  event_type: string;
-  filter_key: string;
-  created_at: string;
-}
-
-export interface LockRecord {
-  name: string;
-  owner: string;
-  version: number;
-  ttl_seconds: number;
-  acquired_at: string;
-  expires_at: string;
-  note: string;
 }
 
 export interface AuthPrincipal {

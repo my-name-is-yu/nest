@@ -140,10 +140,9 @@ describe("Nest HTTP Server & Dispatcher", () => {
 
     for (const { sessionId, message } of env.delivered) {
       expect(message).toBe(
-        `[nest session] id=${sessionId} group=default cli=/usr/local/bin/nest --as ${sessionId} ` +
-        "Nest is a shared workspace. nest ls shows sessions and their tasks. " +
-        'nest post "@id message" mentions a session on the board. ' +
-        `nest read shows replies; nest read --all spans groups. nest spawn "prompt" [--harness name] [--model id] starts a session. nest usage shows provider quotas. nest help lists commands. hello ${sessionId}`,
+        `[nest session] id=${sessionId} group=default cli='/usr/local/bin/nest' --as ${sessionId} | ` +
+        'nest ls · nest read [--topic ID | --post ID | --all] · nest post "@id message" [--topic ID] · ' +
+        `nest search "query" · nest spawn "prompt" [--harness NAME] [--model ID] · nest usage · nest help | Task: hello ${sessionId}`,
       );
     }
 
@@ -161,14 +160,6 @@ describe("Nest HTTP Server & Dispatcher", () => {
         await req(env, "PATCH", "/api/sessions/bob", {
           token: aliceToken,
           body: { description: "hijacked" },
-        })
-      ).status,
-    ).toBe(403);
-    expect(
-      (
-        await req(env, "POST", "/api/locks/acquire", {
-          token: aliceToken,
-          body: { name: "gpu0", owner: "bob" },
         })
       ).status,
     ).toBe(403);
@@ -241,7 +232,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
     expect(env.delivered[1].message).toContain("external suggestion");
   });
 
-  test("Monitor end-to-end via Dispatcher, group stop, stop-all, and minimal HTML UI", async () => {
+  test("Monitor end-to-end via Dispatcher, group stop and stop-all", async () => {
     const env = await setupEnv();
 
     await req(env, "POST", "/api/sessions/spawn", {
@@ -276,12 +267,6 @@ describe("Nest HTTP Server & Dispatcher", () => {
     });
     expect(stopRes.status).toBe(200);
     expect(env.stoppedSessions.sort()).toEqual(["mon", "worker"]);
-
-    // Minimal HTML UI accessible to admin, blocked for session token
-    const uiRes = await req(env, "GET", `/?token=${env.adminToken}`);
-    expect(uiRes.status).toBe(200);
-    expect(uiRes.text).toContain("Nest — Shared Session Substrate");
-    expect(uiRes.text).toContain("worker");
 
     // P2: Pure event-driven drain has no idle polling timer when nothing is deferred
     expect(env.dispatcher.hasRetryTimer()).toBe(false);
@@ -423,38 +408,36 @@ describe("Nest HTTP Server & Dispatcher", () => {
   });
 });
 
-test("agy post context follows the existing inline allow rule without exposing settings", async () => {
+test("removed operations have no authenticated handlers", async () => {
   const env = await setupEnv();
-  const key = "post=unsandboxed (allowed)";
-  const session = async (id: string, overrides = {}) => {
-    const result = await req(env, "POST", "/api/sessions/spawn", {
-      token: env.adminToken, body: { id, harness: "agy", prompt: "init", ...overrides },
-    });
-    expect(result.status).toBe(201);
-    return env.delivered.find(d => d.sessionId === id)!.message;
-  };
-  expect(await session("plain")).not.toContain(key);
-  const allow = ["command({{nest_bin}} post)"];
-  const configure = (settings: string) => env.dispatcher.harnesses.reload({
-    agy: { permission_args: ["--settings", settings] },
-  });
-  configure(JSON.stringify({ permissions: { allow }, private: "never-display" }));
-  const header = await session("worker");
-  expect(header).toContain(`${key} Nest is a shared workspace`);
-  expect(header).not.toMatch(/url=|home=/);
-  expect(header).toContain("cli=/usr/local/bin/nest --as worker");
-  expect(await session("limited", { trust_tier: "untrusted" })).not.toContain(key);
-  expect(await session("other", { harness: "codex" })).not.toContain(key);
-  const worker = env.store.getSession("worker")!;
-  expect(env.dispatcher.formatDeliveryPayload(worker, [])).toContain(key);
-  expect(env.dispatcher.formatDeliveryPayload(worker, [])).not.toContain("Nest is a shared workspace");
-  expect(env.dispatcher.formatDeliveryPayload({ ...worker, environment: "remote" }, [])).not.toContain(key);
-  expect(JSON.stringify(env.delivered)).not.toContain("never-display");
-  for (const raw of ["file.json", "{}", JSON.stringify({ permissions: { allow, ask: allow } }),
-    JSON.stringify({ permissions: { allow: ["command(other post)"] } })]) {
-    configure(raw);
-    expect(env.dispatcher.formatDeliveryPayload(worker, [])).not.toContain(key);
+  for (const [method, path] of [
+    ["GET", "/"], ["POST", "/ui/post"], ["POST", "/ui/group-toggle"], ["POST", "/ui/delivery"],
+    ["GET", "/api/locks"], ["POST", "/api/locks/acquire"], ["POST", "/api/locks/release"],
+    ["GET", "/api/subscriptions"], ["POST", "/api/subscriptions"], ["DELETE", "/api/subscriptions"],
+    ["POST", "/api/events/emit"],
+  ]) {
+    expect((await req(env, method, path, { token: env.adminToken })).status).toBe(404);
   }
+});
+
+test("delivery pagination preserves filters across gaps", async () => {
+  const env = await setupEnv();
+  for (const id of ["worker", "other"]) {
+    env.store.registerSession({ id, harness: "codex", mode: "managed", transport: "rex" });
+  }
+  for (let i = 0; i < 101; i++) {
+    env.store.createPost({ author: "guest", author_trust_tier: "untrusted", body: "@other @worker" });
+  }
+  const get = (after: number) => req(env, "GET", `/api/deliveries?target=worker&status=held&after_id=${after}`, { token: env.adminToken });
+  const first = await get(0);
+  expect(first.json.deliveries).toHaveLength(100);
+  expect(first.json.has_more).toBe(true);
+  const next = await get(Number(first.json.cursor));
+  expect(next.json.deliveries).toMatchObject([{ id: 202, target_session: "worker" }]);
+  expect(next.json.has_more).toBe(false);
+  expect((await get(202)).json).toEqual({ deliveries: [], has_more: false, cursor: 202 });
+  env.store.db.exec("UPDATE deliveries SET status='pending' WHERE id < 202");
+  expect(env.store.approveHeldDelivery(202)).toMatchObject({ id: 202, status: "pending" });
 });
 
 test("spawn inherits group and parent across generations, explicit groups never grant administrative rights", async () => {
@@ -480,7 +463,7 @@ test("spawn inherits group and parent across generations, explicit groups never 
   expect(env.store.getSession("child-9")?.group_id).toBe("team");
   for (const [method, path] of [
     ["PATCH", "/api/groups/team"], ["POST", "/api/groups/team/stop"], ["POST", "/api/groups/team/resume"],
-    ["POST", "/api/stop-all"], ["POST", "/ui/group-toggle"],
+    ["POST", "/api/stop-all"],
   ]) {
     expect((await req(env, method, path, { token, body: { monitor_enabled: true } })).status).toBe(403);
   }
@@ -521,7 +504,6 @@ test("group boards scope reads and preserve cross-group trust and membership", a
   const first = await req(env, "POST", "/api/posts", { token: owner.token, body: { body: "shared blue" } });
   const { id } = first.json.topic as { id: number };
   const original = first.json.post as { id: number };
-  env.store.addSubscription("owner", "topic.updated", String(id));
   const reply = await post({ reply_to: original.id, body: "@owner shared reply" });
   expect(reply.status).toBe(201);
   expect(reply.json.post).toMatchObject({ topic_id: id, group_id: "blue", author: "guest" });
@@ -537,15 +519,26 @@ test("group boards scope reads and preserve cross-group trust and membership", a
   expect((await get("/api/topics?all=1")).json.topics).toHaveLength(3);
   expect((await get("/api/topics?group=red&all=1")).status).toBe(400);
   expect((await get("/api/topics?session_id=owner")).status).toBe(403);
-  expect((await get("/api/posts?unread_for=owner")).status).toBe(403);
   expect((await get("/api/posts/search?q=shared")).json.posts).toHaveLength(1);
   expect((await get("/api/posts/search?q=hare")).json.posts).toHaveLength(1);
   expect((await get("/api/posts/search?q=shared&all=1")).json.posts).toHaveLength(4);
-  expect((await get("/api/posts?unread_for=guest")).json.posts).toMatchObject([{ group_id: "red" }]);
-  expect((await get(`/api/posts?topic_id=${id}&unread_for=guest`)).json.posts).toHaveLength(2);
-  expect((await get("/api/posts?group=blue&unread_for=guest&limit=1")).json.posts).toMatchObject([{ author: "owner" }]);
-  expect((await get("/api/posts?all=1&unread_for=guest")).json.posts).toMatchObject([{ group_id: "blue" }, { group_id: "new" }]);
-  expect((await get("/api/posts?all=1&unread_for=guest")).json.posts).toEqual([]);
+  expect((await get("/api/posts")).json.posts).toMatchObject([{ group_id: "red" }]);
+  expect((await get(`/api/posts?topic_id=${id}`)).json.posts).toHaveLength(2);
+  const latest = await get("/api/posts?all=1&limit=2");
+  expect(latest.json.posts).toMatchObject([{ group_id: "new" }, { group_id: "red" }]);
+  expect((await get(`/api/posts?all=1&before_id=${latest.json.cursor}`)).json.posts)
+    .toEqual([original, reply.json.post]);
+  expect((await get("/api/posts?group=blue&since_id=0&limit=1")).json.posts).toEqual([original]);
+  expect((await get(`/api/posts?post_id=${original.id}`)).json.posts).toEqual([original]);
+  expect((await get("/api/posts?post_id=9999")).status).toBe(404);
+  expect((await get("/api/posts?post_id=1&session_id=owner")).status).toBe(403);
+  for (const q of ["unread_for=guest", "topic-id=1", "post_id=1&limit=2", "limit=bad", "limit=1&limit=2",
+    "since_id=-1", "topic_id=0", "since_id=0&before_id=2", "all=true", "max_bytes=511", "post_id=9007199254740992"]) {
+    expect((await get("/api/posts?" + q)).status).toBe(400);
+  }
+  for (const fields of [{ topic_id: null }, { topic_id: "1" }, { group: "other" }, { reply_to: -1 }]) {
+    expect((await post({ body: "invalid", ...fields })).status).toBe(400);
+  }
 });
 
 test("CLI uses the selected session for board scope and never substitutes admin for a missing token", async () => {

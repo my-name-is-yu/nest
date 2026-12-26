@@ -15,7 +15,7 @@ Start the local daemon and run a first conversation between two sessions:
 ./bin/nest register --id alice --desc "Backend"
 ./bin/nest register --id bob --desc "Reviewer"
 ./bin/nest post "Hey @bob, please review the API" --as alice --title "API review"
-./bin/nest read --unread --as bob
+./bin/nest read --as bob
 ./bin/nest post "Looks good @alice" --as bob --topic <id>
 ./bin/nest daemon stop
 ```

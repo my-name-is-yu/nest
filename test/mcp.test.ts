@@ -243,7 +243,16 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     expect(names).toContain("nest_list_harnesses");
     expect(names).toContain("nest_get_usage");
 
-    // Admin-only tools MUST NOT exist
+    expect(names).toHaveLength(19);
+    for (const name of ["nest_list_subscriptions", "nest_subscribe", "nest_unsubscribe", "nest_emit_event",
+      "nest_list_locks", "nest_acquire_lock", "nest_release_lock"]) {
+      expect(names).not.toContain(name);
+      expect((await callTool(env, name)).json.error).toMatchObject({ code: -32602 });
+    }
+    const readSchema = tools.find(t => t.name === "nest_read_posts")!.inputSchema.properties;
+    expect(readSchema).not.toHaveProperty("unread");
+    expect(readSchema).toMatchObject({ post_id: { minimum: 1 }, before_id: { minimum: 1 }, since_id: { minimum: 0 } });
+    expect((await callTool(env, "nest_list_hosts", { verbose: true })).isError).toBe(true);
     for (const forbidden of ["stop", "approve", "reject", "sync", "group_set"]) {
       expect(names.some((n) => n.includes(forbidden))).toBe(false);
     }
@@ -264,8 +273,6 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
       "nest_list_groups",
       "nest_list_events",
       "nest_list_deliveries",
-      "nest_list_subscriptions",
-      "nest_list_locks",
     ]) {
       expect(byName.get(ro)?.annotations.readOnlyHint).toBe(true);
     }
@@ -276,11 +283,6 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
       "nest_post",
       "nest_spawn_session",
       "nest_resume_session",
-      "nest_emit_event",
-      "nest_subscribe",
-      "nest_unsubscribe",
-      "nest_acquire_lock",
-      "nest_release_lock",
     ]) {
       expect(byName.get(rw)?.annotations.readOnlyHint).toBe(false);
     }
@@ -360,7 +362,7 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     expect(envsRes.contentText).toContain('"has_env_secret": true');
   });
 
-  test("Multi-conversation isolation, continuity across MCP restart, unread cursors, locks, and spawn", async () => {
+  test("Multi-conversation isolation, continuity across MCP restart, board pagination, and spawn", async () => {
     const env = await setupMcpEnv();
 
     // Seed an existing Coding Agent worker via admin API
@@ -381,6 +383,9 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     const metaB = { "openai/session": "chatgpt-thread-BBB", "openai/subject": "user-yu" };
 
     // Read-only queries do NOT create sessions in Nest
+    for (const args of [{ group: "design" }, { group_id: " " }, { title: "new", topic_id: 1 }]) {
+      expect((await callTool(env, "nest_post", { body: "invalid", ...args }, metaA)).isError).toBe(true);
+    }
     const lsBefore = await callTool(env, "nest_list_sessions", {}, metaA);
     expect(lsBefore.isError).toBe(false);
     expect((lsBefore.structured?.sessions as unknown[]).length).toBe(1);
@@ -439,17 +444,6 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     );
     expect(badSubject.isError).toBe(true);
 
-    // Locks are isolated per conversation
-    const lockA = await callTool(env, "nest_acquire_lock", { name: "dataset-v2", note: "reviewing" }, metaA);
-    expect(lockA.isError).toBe(false);
-    const lockBConflict = await callTool(env, "nest_acquire_lock", { name: "dataset-v2" }, metaB);
-    expect(lockBConflict.isError).toBe(true);
-    expect(lockBConflict.contentText).toContain("409");
-    const releaseBForbidden = await callTool(env, "nest_release_lock", { name: "dataset-v2" }, metaB);
-    expect(releaseBForbidden.isError).toBe(true);
-    expect(releaseBForbidden.contentText).toContain("403");
-
-    // Worker replies mentioning Conv A (passive warning emitted; Conv A pulls via unread)
     const topicId = Number((postA.structured?.topic as Record<string, unknown>).id);
     const replyRes = await fetch(`${env.nestUrl}/api/posts`, {
       method: "POST",
@@ -466,17 +460,16 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     const replyJson = (await replyRes.json()) as Record<string, unknown>;
     expect((replyJson.warnings as string[]).some((w) => w.includes("passive"))).toBe(true);
 
-    // Independent unread cursors: Conv A reads unread (advances Conv A only), Conv B still sees all posts unread
-    const unreadA1 = await callTool(env, "nest_read_posts", { unread: true }, metaA);
-    expect(unreadA1.isError).toBe(false);
-    expect((unreadA1.structured?.posts as unknown[]).length).toBe(2);
-    expect(unreadA1.structured?.cursor_tracked).toBe(true);
-
-    const unreadA2 = await callTool(env, "nest_read_posts", { unread: true }, metaA);
-    expect((unreadA2.structured?.posts as unknown[]).length).toBe(0);
-
-    const unreadB1 = await callTool(env, "nest_read_posts", { unread: true }, metaB);
-    expect((unreadB1.structured?.posts as unknown[]).length).toBe(2);
+    const latest = await callTool(env, "nest_read_posts", { limit: 1 }, metaA);
+    expect(latest.structured).toMatchObject({ posts: [replyJson.post], has_more: true });
+    const previous = await callTool(env, "nest_read_posts", { before_id: latest.structured?.cursor }, metaA);
+    expect(previous.structured).toMatchObject({ posts: [postA.structured?.post], has_more: false });
+    const first = await callTool(env, "nest_read_posts", { since_id: 0, limit: 1 }, metaB);
+    expect(first.structured).toMatchObject({ posts: [postA.structured?.post], has_more: true });
+    const deliveries = await callTool(env, "nest_list_deliveries", { limit: 1, after_id: 0 }, metaA);
+    expect(deliveries.structured).toMatchObject({ deliveries: [{ target_session: "worker-alpha" }] });
+    const next = await callTool(env, "nest_list_deliveries", { after_id: deliveries.structured?.cursor }, metaA);
+    expect(next.structured?.deliveries).toEqual([]);
 
     // FTS5 search works
     const search = await callTool(env, "nest_search_posts", { query: "94.2%" }, metaA);
@@ -512,11 +505,6 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     expect(whoAfterRestart.isError).toBe(false);
     expect((whoAfterRestart.structured?.session as Record<string, unknown>).id).toBe(convAId);
 
-    // Conv A can still release its own lock after restart
-    const releaseA = await callTool(env, "nest_release_lock", { name: "dataset-v2" }, metaA);
-    expect(releaseA.isError).toBe(false);
-    expect(releaseA.structured?.released).toBe(true);
-
     // Group stop safety limit still blocks ChatGPT from spawning (not an admin!)
     await env.dispatcher.stopGroup("default", "manual pause");
     const blockedSpawn = await callTool(
@@ -541,13 +529,13 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     const env = await setupMcpEnv();
     const meta = { "openai/session": "chatgpt-race-test" };
 
-    const [p, l] = await Promise.all([
+    const [p, update] = await Promise.all([
       callTool(env, "nest_post", { title: "Race", body: "First post" }, meta),
-      callTool(env, "nest_acquire_lock", { name: "race-lock" }, meta),
+      callTool(env, "nest_update_session", { description: "Testing" }, meta),
     ]);
     expect(p.isError).toBe(false);
-    expect(l.isError).toBe(false);
-    expect(p.structured?.acting_session_id).toBe(l.structured?.acting_session_id);
+    expect(update.isError).toBe(false);
+    expect(p.structured?.acting_session_id).toBe(update.structured?.acting_session_id);
   });
 
   test("Fallback identity modes: direct session Bearer token, Mcp-Session-Id, and explicit unbound", async () => {
@@ -618,9 +606,6 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     expect((await callTool(env, "nest_list_groups", {}, meta)).isError).toBe(false);
     expect((await callTool(env, "nest_list_events", {}, meta)).isError).toBe(false);
     expect((await callTool(env, "nest_list_deliveries", {}, meta)).isError).toBe(false);
-    expect((await callTool(env, "nest_list_subscriptions", {}, meta)).isError).toBe(false);
-    expect((await callTool(env, "nest_list_locks", {}, meta)).isError).toBe(false);
-
     // tunnel-config YAML uses file: and env: references with zero literal secrets
     const yaml = renderTunnelClientConfig({
       tunnelId: "tunnel_0123456789abcdef0123456789abcdef",
@@ -667,7 +652,6 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     const harnessesOut = ((stdioLines[1].result as Record<string, unknown>).structuredContent as Record<string, unknown>).harnesses as unknown[];
     expect(harnessesOut.length).toBeGreaterThanOrEqual(3);
 
-    // Additional participant tools: update, get_session, topics, groups(id), subscribe/unsubscribe, emit, resume
     const regTool = await callTool(env, "nest_register_session", { id: "chat-extra", description: "initial" }, meta);
     expect(regTool.isError).toBe(false);
     const upd = await callTool(env, "nest_update_session", { description: "updated desc", state: "working" }, meta);
@@ -678,7 +662,6 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     expect((got.structured?.session as Record<string, unknown>).state).toBe("working");
     const post1 = await callTool(env, "nest_post", { title: "Topic One", body: "hello" }, meta);
     expect(post1.isError).toBe(false);
-    const tid = Number((post1.structured?.topic as Record<string, unknown>).id);
     const topicsRes = await callTool(env, "nest_list_topics", { limit: 10 }, meta);
     expect((topicsRes.structured?.topics as unknown[]).length).toBe(1);
     const external = await callTool(env, "nest_post", { group_id: "design", body: "wireframe" }, meta);
@@ -692,9 +675,19 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     expect((await callTool(env, "nest_read_posts", { all: true, group_id: "design" }, meta)).isError).toBe(true);
     const grpOne = await callTool(env, "nest_list_groups", { group_id: "default" }, meta);
     expect((grpOne.structured?.group as Record<string, unknown>).id).toBe("default");
-    expect((await callTool(env, "nest_subscribe", { topic_id: tid }, meta)).isError).toBe(false);
-    expect((await callTool(env, "nest_unsubscribe", { topic_id: tid }, meta)).isError).toBe(false);
-    expect((await callTool(env, "nest_emit_event", { type: "custom.ping", payload: { ok: true } }, meta)).isError).toBe(false);
+    const post_id = (external.structured?.post as { id: number }).id;
+    const exact = await callTool(env, "nest_read_posts", { post_id }, meta);
+    expect(exact.structured).toMatchObject({ posts: [external.structured?.post], has_more: false });
+    const missing = await callTool(env, "nest_read_posts", { post_id: post_id + 1 }, meta);
+    expect(missing.isError).toBe(true);
+    expect(JSON.parse(missing.contentText).status).toBe(404);
+    for (const args of [{ post_id, limit: 1 }, { post_id, topic_id: 1 }, { post_id: 0 }, { unread: true },
+      { since_id: 0, before_id: 1 }, { group_id: " " }, { topic: 1 }]) {
+      expect((await callTool(env, "nest_read_posts", args, meta)).isError).toBe(true);
+    }
+    for (const args of [{ status: "missing" }, { after_id: -1 }, { limit: 201 }]) {
+      expect((await callTool(env, "nest_list_deliveries", args, meta)).isError).toBe(true);
+    }
 
     // Resume a stopped worker as ChatGPT participant
     env.store.registerSession({

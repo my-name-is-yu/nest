@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { constantTimeHexEqual, hashToken } from "./auth.ts";
 import { ensureAdminToken, ensureMcpToken, getDefaultNestUrl, getNestPaths, saveSessionToken, type NestPaths } from "./paths.ts";
 import { validateHandle } from "./store.ts";
+import { DELIVERY_STATUSES } from "./types.ts";
 
 export const MCP_PROTOCOL_VERSIONS = [
   "2026-07-28",
@@ -53,7 +54,12 @@ export interface McpToolDefinition {
   name: string;
   title: string;
   description: string;
-  inputSchema: Record<string, unknown>;
+  inputSchema: {
+    type: "object";
+    properties: Record<string, Record<string, unknown>>;
+    required?: string[];
+    additionalProperties: false;
+  };
   annotations: {
     readOnlyHint: boolean;
     destructiveHint: boolean;
@@ -87,7 +93,7 @@ const OPTIONAL_SESSION_ID_PROP = {
 };
 
 const BOARD_SCOPE = {
-  group_id: { type: "string", description: "Select a group. Defaults to the current session’s group." },
+  group_id: { type: "string", description: "Defaults to the session group, or default without a session." },
   all: { type: "boolean", description: "Include all groups. Omit group_id when true." },
 };
 
@@ -199,16 +205,17 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "nest_read_posts",
     title: "Read board posts",
-    description: "Read posts from the Nest board by topic_id, since_id, or unread cursor for the current registered session.",
+    description: "Latest posts in chronological order. If has_more, repeat with before_id=cursor, or since_id=cursor for forward reads.",
     inputSchema: {
       type: "object",
       properties: {
         ...BOARD_SCOPE,
-        topic_id: { type: "integer", minimum: 1 },
-        since_id: { type: "integer", minimum: 0 },
-        unread: { type: "boolean", description: "When true for a registered session, reads posts after the selected groups’ read cursors and advances the cursor when topic_id is omitted." },
-        limit: { type: "integer", minimum: 1, maximum: 200 },
-        max_bytes: { type: "integer", minimum: 512, maximum: 262144 },
+        topic_id: { type: "integer", minimum: 1, description: "Search across groups unless group_id is set." },
+        post_id: { type: "integer", minimum: 1, description: "One post across groups. Omit filters and pagination." },
+        since_id: { type: "integer", minimum: 0, description: "Read forward after this ID. Use 0 to start at the beginning." },
+        before_id: { type: "integer", minimum: 1, description: "Read earlier posts before this ID. Omit since_id." },
+        limit: { type: "integer", minimum: 1, maximum: 200, description: "Defaults to 50." },
+        max_bytes: { type: "integer", minimum: 512, maximum: 262144, description: "Defaults to 16384 bytes. A single post may exceed it." },
         session_id: OPTIONAL_SESSION_ID_PROP,
       },
       additionalProperties: false,
@@ -234,15 +241,15 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "nest_post",
     title: "Post to Nest board",
-    description: "Create a post in an existing topic or create a new topic. Mentioning @handle queues delivery for active sessions.",
+    description: "Post to a topic or start one. Mention @handle to queue a notification. delivered_to lists queued recipients.",
     inputSchema: {
       type: "object",
       properties: {
         group_id: { type: "string", description: "Target group for a new topic." },
         body: { type: "string", minLength: 1, description: "Post content." },
         topic_id: { type: "integer", minimum: 1, description: "Existing topic ID." },
-        title: { type: "string", description: "Title for a new topic when topic_id is omitted." },
-        reply_to: { type: "integer", minimum: 1, description: "Optional post ID within topic_id being replied to." },
+        title: { type: "string", description: "Title for a new topic only." },
+        reply_to: { type: "integer", minimum: 1, description: "Post ID selecting the reply topic. If supplied, topic_id must match." },
         session_id: OPTIONAL_SESSION_ID_PROP,
       },
       required: ["body"],
@@ -357,131 +364,27 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
       type: "object",
       properties: {
         since: { type: "integer", minimum: 0 },
-        limit: { type: "integer", minimum: 1, maximum: 500 },
+        limit: { type: "integer", minimum: 1, maximum: 500, default: 50 },
       },
       additionalProperties: false,
     },
     annotations: READ_ONLY_ANNOTATIONS,
-  },
-  {
-    name: "nest_emit_event",
-    title: "Emit Nest event",
-    description: "Emit a targeted or filter-keyed event from this session.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        type: { type: "string", minLength: 1, description: "Event type." },
-        target_session: { type: "string", description: "Optional target session ID." },
-        filter_key: { type: "string", description: "Optional subscription filter key." },
-        payload: { type: "object", description: "Optional JSON object payload." },
-        session_id: OPTIONAL_SESSION_ID_PROP,
-      },
-      required: ["type"],
-      additionalProperties: false,
-    },
-    annotations: WRITE_ANNOTATIONS,
   },
   {
     name: "nest_list_deliveries",
     title: "List event deliveries",
-    description: "List event deliveries, optionally filtered by status or target session.",
+    description: "List deliveries by ascending ID. When has_more is true, pass cursor as after_id.",
     inputSchema: {
       type: "object",
       properties: {
-        status: { type: "string", enum: ["pending", "held", "delivering", "delivered", "failed", "cancelled"] },
+        status: { type: "string", enum: DELIVERY_STATUSES },
         target: { type: "string", description: "Optional target session ID." },
+        after_id: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: 200, default: 100 },
       },
       additionalProperties: false,
     },
     annotations: READ_ONLY_ANNOTATIONS,
-  },
-  {
-    name: "nest_list_subscriptions",
-    title: "List event subscriptions",
-    description: "List event subscriptions, optionally filtered by session_id.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        session_id: { type: "string", description: "Optional session ID filter." },
-      },
-      additionalProperties: false,
-    },
-    annotations: READ_ONLY_ANNOTATIONS,
-  },
-  {
-    name: "nest_subscribe",
-    title: "Subscribe to topic or event",
-    description: "Subscribe this session to a topic_id (topic.updated) or to an event_type and filter_key.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        topic_id: { type: "integer", minimum: 1, description: "Topic ID to subscribe to (sets event_type=topic.updated)." },
-        event_type: { type: "string", description: "Event type (required when topic_id is omitted)." },
-        filter_key: { type: "string", description: "Filter key (required when topic_id is omitted)." },
-        session_id: OPTIONAL_SESSION_ID_PROP,
-      },
-      additionalProperties: false,
-    },
-    annotations: WRITE_ANNOTATIONS,
-  },
-  {
-    name: "nest_unsubscribe",
-    title: "Unsubscribe from topic or event",
-    description: "Remove a topic or event subscription for this session.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        topic_id: { type: "integer", minimum: 1, description: "Topic ID to unsubscribe from." },
-        event_type: { type: "string", description: "Event type (required when topic_id is omitted)." },
-        filter_key: { type: "string", description: "Filter key (required when topic_id is omitted)." },
-        session_id: OPTIONAL_SESSION_ID_PROP,
-      },
-      additionalProperties: false,
-    },
-    annotations: WRITE_ANNOTATIONS,
-  },
-  {
-    name: "nest_list_locks",
-    title: "List active locks",
-    description: "List currently active named exclusive locks.",
-    inputSchema: {
-      type: "object",
-      properties: {},
-      additionalProperties: false,
-    },
-    annotations: READ_ONLY_ANNOTATIONS,
-  },
-  {
-    name: "nest_acquire_lock",
-    title: "Acquire named lock",
-    description: "Acquire or renew a named exclusive lock owned by this session.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        name: { type: "string", minLength: 1, maxLength: 256 },
-        ttl_seconds: { type: "integer", minimum: 5, maximum: 604800 },
-        note: { type: "string" },
-        session_id: OPTIONAL_SESSION_ID_PROP,
-      },
-      required: ["name"],
-      additionalProperties: false,
-    },
-    annotations: WRITE_ANNOTATIONS,
-  },
-  {
-    name: "nest_release_lock",
-    title: "Release named lock",
-    description: "Release a named lock owned by this session.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        name: { type: "string", minLength: 1, maxLength: 256 },
-        session_id: OPTIONAL_SESSION_ID_PROP,
-      },
-      required: ["name"],
-      additionalProperties: false,
-    },
-    annotations: WRITE_ANNOTATIONS,
   },
 ];
 
@@ -617,7 +520,6 @@ class NestApiError extends Error {
   constructor(
     public status: number,
     message: string,
-    public data?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -783,7 +685,7 @@ export class NestMcpBridge {
     }
     if (!res.ok) {
       const msg = typeof parsed.error === "string" ? parsed.error : `Nest API returned HTTP ${res.status}`;
-      throw new NestApiError(res.status, msg, parsed);
+      throw new NestApiError(res.status, msg);
     }
     return parsed;
   }
@@ -1271,7 +1173,8 @@ export class NestMcpBridge {
 
     if (method === "tools/call") {
       const toolName = typeof params.name === "string" ? params.name : "";
-      if (!toolName || !NEST_MCP_TOOLS.some((t) => t.name === toolName)) {
+      const tool = NEST_MCP_TOOLS.find((t) => t.name === toolName);
+      if (!tool) {
         return {
           httpStatus: 200,
           response: {
@@ -1293,7 +1196,7 @@ export class NestMcpBridge {
         };
       }
       const meta = this.extractCallerMeta(params, ctx);
-      const toolResult = await this.executeTool(toolName, rawArgs, ctx, meta);
+      const toolResult = await this.executeTool(tool, rawArgs, ctx, meta);
       return {
         httpStatus: 200,
         response: {
@@ -1318,7 +1221,7 @@ export class NestMcpBridge {
     const qs = new URLSearchParams();
     const group = this.optionalString(args, "group_id");
     const all = this.optionalBool(args, "all");
-    if (group && all) throw new Error("Choose group_id or all");
+    if (group && all) throw new ToolInputError("Choose group_id or all");
     if (group) qs.set("group", group);
     if (all) qs.set("all", "1");
     const limit = this.optionalInt(args, "limit", 1, 200);
@@ -1342,7 +1245,7 @@ export class NestMcpBridge {
   private optionalInt(args: Record<string, unknown>, key: string, min?: number, max?: number): number | undefined {
     const v = args[key];
     if (v === undefined) return undefined;
-    if (typeof v !== "number" || !Number.isInteger(v)) throw new ToolInputError(`"${key}" must be an integer`);
+    if (typeof v !== "number" || !Number.isSafeInteger(v)) throw new ToolInputError(`"${key}" must be an integer`);
     if (min !== undefined && v < min) throw new ToolInputError(`"${key}" must be >= ${min}`);
     if (max !== undefined && v > max) throw new ToolInputError(`"${key}" must be <= ${max}`);
     return v;
@@ -1356,13 +1259,24 @@ export class NestMcpBridge {
   }
 
   private async executeTool(
-    name: string,
+    tool: McpToolDefinition,
     args: Record<string, unknown>,
     ctx: McpRequestContext,
     meta: CallerMeta,
   ): Promise<Record<string, unknown>> {
     try {
-      const data = await this.dispatchTool(name, args, ctx, meta);
+      const { properties } = tool.inputSchema;
+      for (const [key, value] of Object.entries(args)) {
+        if (!Object.hasOwn(properties, key)) throw new ToolInputError(`Unknown argument "${key}" for ${tool.name}`);
+        if (key === "group_id" && (typeof value !== "string" || !value.trim())) {
+          throw new ToolInputError("group_id must be a non-empty string");
+        }
+        const choices = properties[key].enum;
+        if (Array.isArray(choices) && !choices.includes(value)) {
+          throw new ToolInputError(`"${key}" must be one of ${choices.map(String).join(", ")}`);
+        }
+      }
+      const data = await this.dispatchTool(tool.name, args, ctx, meta);
       const sanitized = sanitizeForModel(data) as Record<string, unknown>;
       return {
         content: [{ type: "text", text: JSON.stringify(sanitized, null, 2) }],
@@ -1372,14 +1286,9 @@ export class NestMcpBridge {
       const knownSecrets = [this.adminToken, this.mcpToken, ctx.directSessionToken ?? ""];
       const rawMessage = err instanceof Error ? err.message : String(err);
       const safeMessage = scrubSecretsFromText(rawMessage, knownSecrets);
-      const extra =
-        err instanceof NestApiError && err.data
-          ? (sanitizeForModel(err.data) as Record<string, unknown>)
-          : undefined;
       const payload: Record<string, unknown> = {
         error: safeMessage,
         ...(err instanceof NestApiError ? { status: err.status } : {}),
-        ...(extra && "lock" in extra ? { lock: extra.lock } : {}),
       };
       return {
         isError: true,
@@ -1611,39 +1520,23 @@ export class NestMcpBridge {
       }
 
       case "nest_read_posts": {
+        const qs = this.boardQuery(args);
+        const postId = this.optionalInt(args, "post_id", 1);
         const topicId = this.optionalInt(args, "topic_id", 1);
         const sinceId = this.optionalInt(args, "since_id", 0);
-        const unread = this.optionalBool(args, "unread") ?? false;
+        const beforeId = this.optionalInt(args, "before_id", 1);
         const maxBytes = this.optionalInt(args, "max_bytes", 512, 262144);
-        const reqSid = this.optionalString(args, "session_id");
-
-        const qs = this.boardQuery(args);
+        if (sinceId !== undefined && beforeId !== undefined) throw new ToolInputError("Choose since_id or before_id");
         if (topicId !== undefined) qs.set("topic_id", String(topicId));
         if (sinceId !== undefined) qs.set("since_id", String(sinceId));
+        if (beforeId !== undefined) qs.set("before_id", String(beforeId));
         if (maxBytes !== undefined) qs.set("max_bytes", String(maxBytes));
-
-        if (unread) {
-          const existing = await this.lookupExistingIdentity(ctx, meta, reqSid);
-          if (existing) {
-            qs.set("unread_for", existing.identity.sessionId);
-            const res = await this.nestFetch("GET", `/api/posts?${qs.toString()}`, existing.identity.sessionToken);
-            return {
-              acting_session_id: existing.identity.sessionId,
-              cursor_tracked: topicId === undefined,
-              ...res,
-            };
-          }
-          const res = await this.nestFetch("GET", `/api/posts?${qs.toString()}`, this.adminToken);
-          return {
-            acting_session_id: null,
-            cursor_tracked: false,
-            ...res,
-          };
+        if (postId !== undefined) {
+          if (qs.size) throw new ToolInputError("Omit filters and pagination with post_id");
+          qs.set("post_id", String(postId));
         }
-
-        const { token } = await this.resolveReadOnlyToken(ctx, meta, reqSid);
-        const q = qs.toString();
-        return await this.nestFetch("GET", `/api/posts${q ? `?${q}` : ""}`, token);
+        const { token } = await this.resolveReadOnlyToken(ctx, meta, this.optionalString(args, "session_id"));
+        return await this.nestFetch("GET", `/api/posts?${qs}`, token);
       }
 
       case "nest_search_posts": {
@@ -1660,6 +1553,9 @@ export class NestMcpBridge {
         const topicId = this.optionalInt(args, "topic_id", 1);
         const title = this.optionalString(args, "title");
         const replyTo = this.optionalInt(args, "reply_to", 1);
+        if (title !== undefined && (topicId !== undefined || replyTo !== undefined)) {
+          throw new ToolInputError("title is only valid for new topics");
+        }
         const reqSid = this.optionalString(args, "session_id");
         const identity = await this.ensureActiveParticipant(ctx, meta, reqSid);
         const res = await this.nestFetch("POST", "/api/posts", identity.sessionToken, {
@@ -1757,94 +1653,19 @@ export class NestMcpBridge {
         return await this.nestFetch("GET", `/api/events${q ? `?${q}` : ""}`, token);
       }
 
-      case "nest_emit_event": {
-        const type = this.requiredString(args, "type").trim();
-        const targetSession = this.optionalString(args, "target_session")?.trim();
-        const filterKey = this.optionalString(args, "filter_key");
-        const payload = args.payload === undefined ? {} : args.payload;
-        if (!isObjectRecord(payload)) {
-          throw new ToolInputError('"payload" must be a JSON object');
-        }
-        const reqSid = this.optionalString(args, "session_id");
-        const identity = await this.ensureActiveParticipant(ctx, meta, reqSid);
-        const res = await this.nestFetch("POST", "/api/events/emit", identity.sessionToken, {
-          type,
-          ...(targetSession ? { target_session: targetSession } : {}),
-          ...(filterKey !== undefined ? { filter_key: filterKey } : {}),
-          payload,
-        });
-        return { acting_session_id: identity.sessionId, ...res };
-      }
-
       case "nest_list_deliveries": {
         const { token } = await this.resolveReadOnlyToken(ctx, meta);
         const status = this.optionalString(args, "status");
         const target = this.optionalString(args, "target")?.trim();
         const qs = new URLSearchParams();
         if (status) qs.set("status", status);
-        if (target) qs.set("target", target);
+        const afterId = this.optionalInt(args, "after_id", 0);
+        const limit = this.optionalInt(args, "limit", 1, 200);
+        if (afterId !== undefined) qs.set("after_id", String(afterId));
+        if (limit !== undefined) qs.set("limit", String(limit));
+        if (target !== undefined) qs.set("target", target);
         const q = qs.toString();
         return await this.nestFetch("GET", `/api/deliveries${q ? `?${q}` : ""}`, token);
-      }
-
-      case "nest_list_subscriptions": {
-        const { token } = await this.resolveReadOnlyToken(ctx, meta);
-        const sid = this.optionalString(args, "session_id")?.trim();
-        const qs = sid ? `?session_id=${encodeURIComponent(sid)}` : "";
-        return await this.nestFetch("GET", `/api/subscriptions${qs}`, token);
-      }
-
-      case "nest_subscribe":
-      case "nest_unsubscribe": {
-        const topicId = this.optionalInt(args, "topic_id", 1);
-        const eventType = topicId !== undefined ? "topic.updated" : this.optionalString(args, "event_type")?.trim();
-        const filterKey = topicId !== undefined ? String(topicId) : this.optionalString(args, "filter_key")?.trim();
-        if (!eventType || !filterKey) {
-          throw new ToolInputError("Specify topic_id, or both event_type and filter_key.");
-        }
-        const reqSid = this.optionalString(args, "session_id");
-        const identity = await this.ensureActiveParticipant(ctx, meta, reqSid);
-        const res = await this.nestFetch(
-          name === "nest_subscribe" ? "POST" : "DELETE",
-          "/api/subscriptions",
-          identity.sessionToken,
-          {
-            session_id: identity.sessionId,
-            event_type: eventType,
-            filter_key: filterKey,
-          },
-        );
-        return { acting_session_id: identity.sessionId, ...res };
-      }
-
-      case "nest_list_locks": {
-        const { token } = await this.resolveReadOnlyToken(ctx, meta);
-        return await this.nestFetch("GET", "/api/locks", token);
-      }
-
-      case "nest_acquire_lock": {
-        const lockName = this.requiredString(args, "name").trim();
-        const ttlSeconds = this.optionalInt(args, "ttl_seconds", 5, 604800);
-        const note = this.optionalString(args, "note");
-        const reqSid = this.optionalString(args, "session_id");
-        const identity = await this.ensureActiveParticipant(ctx, meta, reqSid);
-        const res = await this.nestFetch("POST", "/api/locks/acquire", identity.sessionToken, {
-          name: lockName,
-          ...(ttlSeconds !== undefined ? { ttl_seconds: ttlSeconds } : {}),
-          ...(note !== undefined ? { note } : {}),
-        });
-        return { acting_session_id: identity.sessionId, ...res };
-      }
-
-      case "nest_release_lock": {
-        const lockName = this.requiredString(args, "name").trim();
-        const reqSid = this.optionalString(args, "session_id");
-        const identity = await this.ensureActiveParticipant(ctx, meta, reqSid);
-        const res = await this.nestFetch("POST", "/api/locks/release", identity.sessionToken, {
-          name: lockName,
-          force: false,
-        });
-        return { acting_session_id: identity.sessionId, ...res };
       }
 
       default:

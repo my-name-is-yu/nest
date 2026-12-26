@@ -51,7 +51,6 @@ function makeDummySession(overrides: Partial<SessionRecord>): SessionRecord {
     stop_outcome: null,
     trust_tier: "standard",
     created_by: "human",
-    last_read_seq: 0,
     last_activity_at: now,
     created_at: now,
     updated_at: now,
@@ -429,7 +428,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       expect(launchedBlock.cmd).not.toContain("-a");
       expect(runner.sentInputs[0].text).toContain("env=cloud:research");
       expect(runner.sentInputs[0].text).toContain("url=https://nest.example.ts.net:8445");
-      expect(runner.sentInputs[0].text).toContain("cli=/tmp/nest");
+      expect(runner.sentInputs[0].text).toContain("cli='/tmp/nest'");
 
       // 4. Stopping a cloud session BEFORE native_id is captured -> resume MUST return HTTP 409 resume_unavailable (NEVER --last!)
       const stopResp = await fetch(`${baseUrl}/api/groups/g-cloud/stop`, {
@@ -487,7 +486,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       expect(reopened.cmd.slice(-4)).toEqual(["codex", "resume", "--cloud", exactUuid]);
       const resumeMsg = runner.sentInputs[runner.sentInputs.length - 1].text;
       expect(resumeMsg).toContain("url=https://nest.example.ts.net:8445");
-      expect(resumeMsg).toContain("cli=/tmp/nest");
+      expect(resumeMsg).toContain("cli='/tmp/nest'");
     } finally {
       srv.stop(true);
       dispatcher.stop();
@@ -999,7 +998,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
     }
   });
 
-  test("Regression Review #2: Secret fields in environments.json & harnesses.json (including unknown future secret keys) NEVER leak via API, Web UI, events, or CLI", async () => {
+  test("Regression Review #2: Secret fields in environments.json & harnesses.json (including unknown future secret keys) NEVER leak via API, events, or CLI", async () => {
     const dir = mkdtempSync(join(tmpdir(), "nest-secret-redact-"));
     cleanupDirs.push(dir);
     const paths = getNestPaths(dir);
@@ -1080,7 +1079,6 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
         "/api/hosts",
         "/api/sessions",
         "/api/events",
-        "/",
       ];
       const forbidden = [
         "SUPER-SECRET-ENV-999",
@@ -1207,7 +1205,11 @@ test("malformed policy cannot silently fall back to host permissions", () => {
 
 describe("agy permissions on Rex hosts", () => {
   const reg = new HarnessRegistry(join(import.meta.dir, "../examples/harnesses.json"));
-  const cfg = reg.get("agy")!;
+  const cfg = {
+    ...reg.get("agy")!,
+    permission_args: ["--mode", "auto", "--settings",
+      JSON.stringify({ permissions: { allow: ["command({{nest_bin}} post)"] } })],
+  };
   for (const host of ["local", "macbook"]) {
     test(`${host} uses only its own Nest post rule across start and resume`, () => {
       const nestBin = `/opt/${host}/bin/nest`;

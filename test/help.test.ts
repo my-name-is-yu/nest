@@ -17,3 +17,70 @@ test("command help returns just the selected syntax, including continuations and
 test("group help exposes only the on/off wake switches", () => {
   expect(help("group").match(/--monitor[\w-]*/g)).toEqual(["--monitor-on", "--monitor-off"]);
 });
+
+test("command help is inert with piped input and -- separates literal text", async () => {
+  const calls: URL[] = [];
+  const bodies: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      calls.push(url);
+      if (req.method === "POST") {
+        bodies.push((await req.json()).body);
+        return Response.json({ post: { id: 12, topic_id: 3 }, delivered_to: ["reader"] });
+      }
+      return Response.json({
+        posts: [{ id: 12, body: "x".repeat(139) + "🚀" }],
+        deliveries: [],
+        has_more: true,
+        cursor: 12,
+      });
+    },
+  });
+  async function cli(...args: string[]) {
+    const p = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), ...args], {
+      env: { NEST_URL: server.url.origin, NEST_TOKEN: "fixture" },
+      stdin: new Blob(["piped body"]),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [code, out, err] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()]);
+    return { code, out: out.trim(), err };
+  }
+  try {
+    for (const command of ["post", "group", "stop-all", "spawn", "daemon", "mcp"]) {
+      expect((await cli(command, "--help")).out).toBe(help(command));
+    }
+    expect((await cli("group", "stop", "g", "-h")).out).toBe(help("group"));
+    expect((await cli("help")).out).not.toMatch(/--unread|\b(?:subscribe|unsubscribe|lock|emit)\b/);
+    for (const args of [
+      ["read", "--topic-id", "1"], ["read", "--topic", "bad"], ["read", "--limit", "201"],
+      ["read", "--since", "0", "--before", "3"], ["read", "--post", "12", "--group", "g"],
+      ["read", "--unread"], ["post", "--topic"], ["post", "--reply-to", "0"], ["post", "--group", "--all"],
+      ["post", "--group", "a", "--group", "b"], ["spawn", "--harnes", "wrong"], ["hosts", "--verbose"],
+      ["group", "set", "g", "--monitor-on", "--monitor-off"], ["deliveries", "--status", "typo"],
+      ["events", "--since", "-1"], ["delivery", "approve", "bad"], ["stop-all", "extra"],
+      ["subscribe"], ["unsubscribe"], ["lock"], ["emit"],
+    ]) {
+      expect((await cli(...args)).code).toBe(1);
+    }
+    expect(calls).toHaveLength(0);
+    expect((await cli("post", "--", "--json", "--help")).out).toContain("queued: reader");
+    expect(bodies).toEqual(["--json --help"]);
+    expect((await cli("read")).out).toContain("--before 12");
+    expect(calls.at(-1)?.search).toBe("");
+    expect((await cli("read", "--since", "0")).out).toContain("--since 12");
+    expect(calls.at(-1)?.search).toBe("?since_id=0");
+    await cli("read", "--before", "10");
+    expect(calls.at(-1)?.search).toBe("?before_id=10");
+    await cli("read", "--post", "12");
+    expect(calls.at(-1)?.search).toBe("?post_id=12");
+    expect((await cli("search", "x")).out).toContain("x… [nest read --post 12]");
+    expect((await cli("deliveries", "--after", "9")).out).toContain("--after 12");
+    expect(calls.at(-1)?.search).toBe("?after_id=9");
+  } finally {
+    await server.stop(true);
+  }
+});

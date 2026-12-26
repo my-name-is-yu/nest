@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { describe, expect, test } from "bun:test";
 import { HttpError, NestStore, extractMentions, validateHandle } from "../src/store.ts";
 
-describe("NestStore — 5 Primitives & Monitor", () => {
+describe("NestStore", () => {
   test("handle validation and mention extraction", () => {
     expect(validateHandle("Alice_01")).toBe("alice_01");
     expect(() => validateHandle("all")).toThrow(HttpError);
@@ -53,7 +53,7 @@ describe("NestStore — 5 Primitives & Monitor", () => {
     store.close();
   });
 
-  test("Board Pull vs Push: mentions, warnings, FTS5 search, byte-capped pinned unread cursor", () => {
+  test("mentions, warnings, search and byte-capped board pages in both directions", () => {
     const store = new NestStore(":memory:");
     store.registerSession({ id: "alpha", harness: "codex", mode: "managed", transport: "rex" });
     store.registerSession({ id: "beta", harness: "agy", mode: "managed", transport: "rex" });
@@ -80,94 +80,32 @@ describe("NestStore — 5 Primitives & Monitor", () => {
     });
     expect(p2.delivered_to).toEqual(["alpha"]);
 
-    // Byte-capped unread read must NOT skip unread post #2
-    const page1 = store.readPosts({ unread_for: "gui", max_bytes: 700 });
+    const page1 = store.readPosts({ since_id: 0, max_bytes: 700 });
     expect(page1.posts.length).toBe(1);
     expect(page1.posts[0].id).toBe(p1.post.id);
     expect(page1.has_more).toBe(true);
     expect(page1.truncated_by_bytes).toBe(true);
-    expect(store.getSession("gui")!.last_read_seq).toBe(p1.post.id);
+    expect(page1.cursor).toBe(p1.post.id);
 
-    const page2 = store.readPosts({ unread_for: "gui", max_bytes: 700 });
+    const page2 = store.readPosts({ since_id: page1.cursor, max_bytes: 700 });
     expect(page2.posts.length).toBe(1);
     expect(page2.posts[0].id).toBe(p2.post.id);
     expect(page2.has_more).toBe(false);
-    expect(store.getSession("gui")!.last_read_seq).toBe(p2.post.id);
+    expect(page2.cursor).toBe(p2.post.id);
 
-    const page3 = store.readPosts({ unread_for: "gui" });
+    const page3 = store.readPosts({ since_id: page2.cursor });
     expect(page3.posts.length).toBe(0);
     expect(page3.cursor).toBe(p2.post.id);
+
+    const latest = store.readPosts({ max_bytes: 512 });
+    expect(latest.posts).toEqual([p2.post]);
+    expect(latest.has_more).toBe(true);
+    expect(store.readPosts({ before_id: latest.cursor }).posts).toEqual([p1.post]);
+    expect(store.listEvents().find(e => e.type === "mention")?.payload.preview_clipped).toBe(true);
 
     // FTS5 search + substring fallback
     expect(store.searchPosts("plasticity").length).toBe(2);
     expect(store.searchPosts("layer 7").length).toBe(1);
-    store.close();
-  });
-
-  test("Subscriptions: topic.updated without duplicate mention delivery & external events", () => {
-    const store = new NestStore(":memory:");
-    store.registerSession({ id: "a", harness: "codex", mode: "managed", transport: "rex" });
-    store.registerSession({ id: "b", harness: "codex", mode: "managed", transport: "rex" });
-    store.registerSession({ id: "c", harness: "agy", mode: "managed", transport: "rex" });
-
-    const p1 = store.createPost({ author: "a", author_trust_tier: "standard", body: "topic start" });
-    store.addSubscription("b", "topic.updated", String(p1.topic.id));
-    store.addSubscription("c", "topic.updated", String(p1.topic.id));
-
-    // Mention @b explicitly: b gets 1 delivery (mention, NOT duplicate), c gets 1 (topic.updated)
-    const p2 = store.createPost({
-      author: "a",
-      author_trust_tier: "standard",
-      topic_id: p1.topic.id,
-      body: "@b update ready",
-    });
-    expect(p2.delivered_to.sort()).toEqual(["b", "c"]);
-    expect(store.listDeliveries({ target_session: "b" }).length).toBe(1);
-    expect(store.listDeliveries({ target_session: "c" }).length).toBe(1);
-
-    // External event subscription (e.g., training job finished)
-    store.addSubscription("a", "process.exited", "job-42");
-    const ext = store.emitTargetedEvent({
-      type: "process.exited",
-      source: "system",
-      source_trust_tier: "human",
-      filter_key: "job-42",
-      payload: { exit_code: 0 },
-    });
-    expect(ext.delivered_to).toEqual(["a"]);
-    store.close();
-  });
-
-  test("Generic named locks: atomic acquire, renew, 409 conflict, owner-only release, TTL expiry", () => {
-    const store = new NestStore(":memory:");
-    const l1 = store.acquireLock({ name: "exp-42", owner: "alpha", ttl_seconds: 60, note: "gpu0" });
-    expect(l1.version).toBe(1);
-
-    // Same owner renews
-    const l2 = store.acquireLock({ name: "exp-42", owner: "alpha", ttl_seconds: 120 });
-    expect(l2.version).toBe(2);
-
-    // Different owner conflicts with 409
-    let err409: HttpError | null = null;
-    try {
-      store.acquireLock({ name: "exp-42", owner: "beta" });
-    } catch (e) {
-      err409 = e as HttpError;
-    }
-    expect(err409?.status).toBe(409);
-
-    // Non-owner cannot release without force
-    expect(() => store.releaseLock("exp-42", "beta")).toThrow(HttpError);
-    expect(store.releaseLock("exp-42", "alpha")).toBe(true);
-
-    // Expired lock can be claimed by another owner
-    store.acquireLock({ name: "exp-99", owner: "alpha", ttl_seconds: 10 });
-    store.db
-      .query(`UPDATE locks SET expires_at = ? WHERE name = ?`)
-      .run(new Date(Date.now() - 1000).toISOString(), "exp-99");
-    const claimed = store.acquireLock({ name: "exp-99", owner: "beta", ttl_seconds: 60 });
-    expect(claimed.owner).toBe("beta");
-    expect(claimed.version).toBe(2);
     store.close();
   });
 
@@ -348,17 +286,13 @@ describe("NestStore — 5 Primitives & Monitor", () => {
     store.close();
   });
 
-  test("external process wait is consumed, ordinary delivery and work run first", () => {
+  test("pending delivery and active work precede Monitor", () => {
     const { store, add, claim } = lab();
     add("worker");
     store.updateSession("worker", { state: "working" });
     store.updateSession("worker", { state: "idle" });
-    store.addSubscription("worker", "process.exited", "job");
-    expect(claim()).toBeUndefined();
-    const done = store.emitTargetedEvent({ type: "process.exited", source: "system",
-      source_trust_tier: "human", filter_key: "job", payload: { exit_code: 0 } });
-    expect(done.delivered_to).toEqual(["worker"]);
-    expect(store.listSubscriptions("worker")).toEqual([]);
+    store.emitTargetedEvent({ type: "session.resume", source: "system",
+      source_trust_tier: "human", target_session: "worker", payload: {} });
     expect(claim()).toBeUndefined();
     const batch = store.claimPendingBatch("worker");
     expect(claim()).toBeUndefined();
@@ -412,7 +346,7 @@ describe("NestStore — 5 Primitives & Monitor", () => {
 
 });
 
-test("legacy topics keep original groups and inherit the global unread floor across restarts", () => {
+test("legacy topics keep original groups and retired data survives restarts", () => {
   const dir = mkdtempSync(join(tmpdir(), "nest-board-"));
   const file = join(dir, "legacy.sqlite");
   let store = new NestStore(file);
@@ -430,17 +364,20 @@ test("legacy topics keep original groups and inherit the global unread floor acr
       DROP INDEX idx_topics_group;
       ALTER TABLE topics DROP COLUMN group_id;
       ALTER TABLE posts DROP COLUMN author_trust_tier;
-      DROP TABLE board_cursors;
+      CREATE TABLE board_cursors (session_id TEXT, last_read_seq INTEGER);
+      INSERT INTO board_cursors VALUES ('reader', ${watermark});
+      ALTER TABLE sessions ADD COLUMN last_read_seq INTEGER NOT NULL DEFAULT 0;
       UPDATE sessions SET last_read_seq = ${watermark} WHERE id = 'reader';
     `);
     store.close();
     store = new NestStore(file);
-    expect(store.readPosts({ unread_for: "reader" }).posts).toEqual([local]);
+    expect(store.readPosts({ group_id: "original", since_id: watermark }).posts).toEqual([local]);
     expect(store.searchPosts("pending", 30, "original")).toEqual([local]);
     store.close();
     store = new NestStore(file);
-    expect(store.readPosts({ unread_for: "reader", group_id: null }).posts).toEqual([pending]);
-    expect(store.readPosts({ unread_for: "reader", group_id: null }).posts).toEqual([]);
+    expect(store.readPosts({ group_id: null, since_id: watermark }).posts).toEqual([pending, local]);
+    expect(store.db.query("SELECT last_read_seq FROM board_cursors WHERE session_id='reader'").get())
+      .toEqual({ last_read_seq: watermark });
     expect(store.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   } finally {
     store.close();

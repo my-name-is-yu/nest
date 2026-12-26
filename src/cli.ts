@@ -1,3 +1,5 @@
+import { DELIVERY_STATUSES } from "./types.ts";
+import { preview } from "./preview.ts";
 import { chmodSync, existsSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { resolve } from "node:path";
@@ -21,6 +23,7 @@ Global flags:
   --token <TOKEN>   Bearer token (default: $NEST_TOKEN or local token file)
   --as <SESSION>    Act as session handle (default: $NEST_SESSION_ID)
   --json            Output raw JSON
+  --                Treat the remaining arguments as literal text
 
 Daemon:
   daemon start [--host 127.0.0.1] [--port 7431] [--public-url <URL>] [--no-rex]
@@ -38,15 +41,16 @@ MCP (Optional, loopback / Secure MCP Tunnel):
 
 Sessions, Hosts, Harnesses & Provider Usage:
   ls / list [--group <id>] [--host <name>] [--all]
-  register --id <name> [--group <g>] [--host <name>] [--harness <h>] [--provider <p>]
+  register --id <name> [--group <g>] [--host <name>] [--harness <h>] [--provider <p>] [--env <name>]
            [--mode attached|passive] [--transport rex|none] [--native-id <id>]
            [--rex-session <sid>] [--rex-block <bid>] [--cwd <dir>] [--desc <text>]
-  update "<description>" [--state working|idle|blocked|unknown] [--blocked-kind <k>] [--reason <text>]
+           [--state <state>] [--blocked-kind <k>] [--reason <text>] [--trust-tier <tier>]
+  update [description] [--id <name>] [--state working|idle|blocked|unknown] [--blocked-kind <k>] [--reason <text>]
   spawn "<prompt>" [--id <name>] [--host <name>] [--harness <name>] [--env <name>]
         [--group <g>] [--cwd <dir>] [--model <m>] [--desc <text>] [--rex-session <label>]
   resume <id> [prompt]
   retire <id>
-  sync [--host <name>] [--group <g>]
+  sync [--host <name>] [--group <g>] [--no-rex]
   hosts
   environments
   harnesses
@@ -57,21 +61,15 @@ Sessions, Hosts, Harnesses & Provider Usage:
 Board (Pull):
   post [body] [--topic <id> | --title <title>] [--group <id>] [--reply-to <post_id>]
   topics [--group <id> | --all] [--limit N]
-  read [--group <id> | --all] [--topic <id>] [--unread] [--since <id>] [--limit N] [--max-bytes N]
+  read [--group <id> | --all] [--topic <id>] [--before <id> | --since <id>] [--limit N] [--max-bytes N]
+       Latest posts in chronological order. --before loads older posts. --since 0 starts at the beginning.
+  read --post <id>
   search "<query>" [--group <id> | --all] [--limit N]
 
 Events & Deliveries (Push):
-  subscribe --topic <id> | --event <type> --filter <key>
-  unsubscribe --topic <id> | --event <type> --filter <key>
-  emit --event <type> [--target <session>] [--filter <key>] [--payload '<json>']
-  events [--since <seq>] [--follow]
-  deliveries [--status pending|held|failed] [--target <session>]
+  events [--since <seq>] [--limit N | --follow]
+  deliveries [--status <status>] [--target <session>] [--after <id>] [--limit N]
   delivery approve|reject <id>
-
-Locks:
-  lock acquire <name> [--ttl 3600] [--note "..."]
-  lock release <name> [--force]
-  lock ls
 
 Groups, Safety & Monitor:
   group ls
@@ -81,7 +79,7 @@ Groups, Safety & Monitor:
   group resume <group_id>
   stop-all`;
   if (!command) return console.log(help);
-  const name = command === "list" ? "ls" : command;
+  const name = command === "list" ? "ls" : command === "envs" ? "environments" : command;
   const lines = help.replace(/\n {4,}/g, " ").split("\n")
     .filter(line => line.startsWith("  ") && line.trimStart().split(" ")[0] === name);
   if (!lines.length) throw new Error(`Unknown command: ${command}. Run nest help.`);
@@ -94,57 +92,86 @@ function extractGlobalFlags(argv: string[]): { flags: GlobalFlags; rest: string[
   let as: string | undefined = process.env.NEST_SESSION_ID || undefined;
   let json = false;
   const rest: string[] = [];
+  const seen = new Set<string>();
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--url" && argv[i + 1]) url = argv[++i].replace(/\/+$/, "");
-    else if (a === "--home" && argv[i + 1]) process.env.NEST_HOME = argv[++i];
-    else if (a === "--token" && argv[i + 1]) token = argv[++i];
-    else if (a === "--as" && argv[i + 1]) as = argv[++i];
-    else if (a === "--json") json = true;
-    else rest.push(a);
+    if (a === "--") {
+      rest.push(...argv.slice(i));
+      break;
+    }
+    if (a === "--json") json = true;
+    else if (["--url", "--home", "--token", "--as"].includes(a)) {
+      if (seen.has(a)) throw new Error(`Duplicate option: ${a}`);
+      seen.add(a);
+      const value = argv[++i];
+      if (!value?.trim() || value.startsWith("--") || value === "-h") throw new Error(`${a} requires a value`);
+      if (a === "--url") url = value.replace(/\/+$/, "");
+      if (a === "--home") process.env.NEST_HOME = value;
+      if (a === "--token") token = value;
+      if (a === "--as") as = value;
+    } else rest.push(a);
   }
-  if (!token) token = loadLocalToken(as);
   return { flags: { url, token, as, json }, rest };
 }
 
-function parseOpts(args: string[]): { pos: string[]; opts: Record<string, string | boolean> } {
+function integer(option: string, value: string, min: number, max = Number.MAX_SAFE_INTEGER) {
+  if (!/^\d+$/.test(value) || Number(value) < min || Number(value) > max) {
+    throw new Error(`${option} must be an integer from ${min} to ${max}`);
+  }
+}
+
+const choices: Record<string, readonly string[]> = {
+  mode: ["attached", "passive"],
+  transport: ["rex", "none"],
+  state: ["working", "idle", "blocked", "unknown"],
+  "blocked-kind": ["permission", "question", "auth", "quota", "error", "other"],
+  "trust-tier": ["human", "standard", "untrusted"],
+  status: DELIVERY_STATUSES,
+};
+
+function parseOpts(args: string[], allowed: string, maxPos = 0, maxLimit = 200) {
   const pos: string[] = [];
   const opts: Record<string, string | boolean> = {};
-  const boolFlags = new Set([
-    "all",
-    "unread",
-    "follow",
-    "force",
-    "no-rex",
-    "monitor-on",
-    "monitor-off",
-    "detach",
-  ]);
+  const keys = allowed.split(" ");
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--") {
       pos.push(...args.slice(i + 1));
       break;
     }
-    if (a.startsWith("--")) {
-      const key = a.slice(2);
-      if (boolFlags.has(key) || !args[i + 1] || args[i + 1].startsWith("--")) {
-        opts[key] = true;
-      } else {
-        opts[key] = args[++i];
-      }
-    } else {
+    if (!a.startsWith("-") || a === "-") {
       pos.push(a);
+      continue;
     }
+    const key = a.slice(2);
+    if (!a.startsWith("--") || !keys.includes(key)) {
+      throw new Error(`Unknown option: ${a}` + (a === "--topic-id" ? ". Use --topic <id>." : ""));
+    }
+    if (Object.hasOwn(opts, key)) throw new Error(`Duplicate option: ${a}`);
+    if (["all", "follow", "no-rex", "monitor-on", "monitor-off", "detach"].includes(key)) {
+      opts[key] = true;
+      continue;
+    }
+    const value = args[++i];
+    if (value === undefined || value.startsWith("--") || (!value.trim() && key !== "reason")) {
+      throw new Error(`${a} requires a value`);
+    }
+    if (choices[key] && !choices[key].includes(value)) throw new Error(`${a} must be one of ${choices[key].join(", ")}`);
+    if (["post", "topic", "reply-to", "before"].includes(key)) integer(a, value, 1);
+    if (["since", "after"].includes(key)) integer(a, value, 0);
+    if (key === "limit") integer(a, value, 1, maxLimit);
+    if (key === "max-bytes") integer(a, value, 512, 262144);
+    if (key === "port") integer(a, value, 0, 65535);
+    opts[key] = value;
   }
+  if (pos.length > maxPos) throw new Error("Unexpected positional argument");
   return { pos, opts };
 }
 
 function boardQuery(opts: Record<string, string | boolean>, session?: string): URLSearchParams {
   const qs = new URLSearchParams();
   if (session) qs.set("session_id", session);
-  if (opts.group === true) throw new Error("--group requires an ID");
   if (opts.group && opts.all) throw new Error("Choose --group or --all");
   if (opts.group) qs.set("group", String(opts.group));
   if (opts.all) qs.set("all", "1");
@@ -189,10 +216,7 @@ async function api(
   }
   if (!res.ok) {
     const msg = data.error ? String(data.error) : `HTTP ${res.status}`;
-    const err = new Error(msg) as Error & { status?: number; data?: unknown };
-    err.status = res.status;
-    err.data = data;
-    throw err;
+    throw new Error(msg);
   }
   return data;
 }
@@ -295,6 +319,7 @@ async function manageService(
 
 async function handleDaemon(flags: GlobalFlags, args: string[]): Promise<void> {
   const sub = args[0] || "status";
+  parseOpts(args.slice(1), sub === "run" || sub === "start" ? "host port public-url no-rex" : "");
   const paths = getNestPaths();
   const daemonScript = resolve(import.meta.dir, "./daemon.ts");
 
@@ -330,6 +355,8 @@ async function handleMcp(flags: GlobalFlags, args: string[]): Promise<void> {
   const paths = getNestPaths();
   const mcpScript = resolve(import.meta.dir, "./mcp.ts");
   const extraArgs = args.slice(1);
+  const { opts } = parseOpts(extraArgs, sub === "tunnel-config" ? "tunnel-id mcp-url health-addr out"
+    : ["serve", "start", "status"].includes(sub) ? "host port" : "");
   const urlArgs = ["--url", flags.url];
 
   if (sub === "serve" || sub === "stdio" || sub === "tunnel-config") {
@@ -344,7 +371,6 @@ async function handleMcp(flags: GlobalFlags, args: string[]): Promise<void> {
   }
 
   if (sub === "status") {
-    const { opts } = parseOpts(extraArgs);
     const host = opts.host && opts.host !== "0.0.0.0" ? String(opts.host) : process.env.NEST_MCP_HOST || "127.0.0.1";
     const port = opts.port ? String(opts.port) : process.env.NEST_MCP_PORT || "7432";
     const healthUrl = `http://${host}:${port}/healthz`;
@@ -372,6 +398,12 @@ async function main() {
     return;
   }
   const args = rest.slice(1);
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (arg === "-h" || arg === "--help") return usage(cmd);
+  }
+  flags.token ??= loadLocalToken(flags.as);
+  if (["hosts", "harnesses", "bootstrap", "environments", "envs", "stop-all"].includes(cmd)) parseOpts(args, "");
 
   if ((cmd === "daemon" || cmd === "mcp") && args[0] && args[0] !== "status" &&
       (flags.as || process.argv.includes("--token") || process.env.NEST_SESSION_TOKEN || process.env.NEST_TOKEN_FILE || process.env.NEST_TOKEN)) {
@@ -388,7 +420,7 @@ async function main() {
   }
 
   if (cmd === "ls" || cmd === "list") {
-    const { opts } = parseOpts(args);
+    const { opts } = parseOpts(args, "group host all");
     const qs = new URLSearchParams();
     if (opts.group) qs.set("group", String(opts.group));
     if (opts.host) qs.set("host", String(opts.host));
@@ -445,7 +477,7 @@ async function main() {
   }
 
   if (cmd === "claim") {
-    const { pos, opts } = parseOpts(args);
+    const { pos, opts } = parseOpts(args, "out env-secret", 1);
     const code = pos[0]?.trim();
     if (!code) throw new Error("Claim code is required: nest claim <code>");
     const envSecret =
@@ -473,8 +505,7 @@ async function main() {
   }
 
   if (cmd === "bootstrap") {
-    const { opts } = parseOpts(args);
-    const targetUrl = (opts.url ? String(opts.url) : flags.url).replace(/\/+$/, "");
+    const targetUrl = flags.url.replace(/\/+$/, "");
     const cmdLine = `curl -fsSL -H "Authorization: Bearer $NEST_TOKEN" "${targetUrl}/cli/nest.mjs" -o /tmp/nest && chmod +x /tmp/nest`;
     if (flags.json) {
       return console.log(
@@ -506,7 +537,8 @@ async function main() {
   }
 
   if (cmd === "usage") {
-    const { pos, opts } = parseOpts(args);
+    const { pos, opts } = parseOpts(args, "provider", 1);
+    if (opts.provider && pos.length) throw new Error("Specify the provider once");
     const provider = opts.provider ? String(opts.provider) : pos[0] ? String(pos[0]) : undefined;
     const qs = provider ? `?provider=${encodeURIComponent(provider)}` : "";
     const d = await api(flags, "GET", `/api/usage${qs}`);
@@ -538,7 +570,7 @@ async function main() {
   }
 
   if (cmd === "register") {
-    const { opts } = parseOpts(args);
+    const { opts } = parseOpts(args, "id group host env harness provider mode transport native-id rex-session rex-block cwd desc state blocked-kind reason trust-tier");
     const id = String(opts.id || flags.as || "");
     if (!id) throw new Error("--id <name> (or --as / $NEST_SESSION_ID) is required");
     const rexLoc = detectRexLocation();
@@ -596,7 +628,7 @@ async function main() {
   }
 
   if (cmd === "update") {
-    const { pos, opts } = parseOpts(args);
+    const { pos, opts } = parseOpts(args, "id state blocked-kind reason", Infinity);
     const id = String(opts.id || flags.as || "");
     if (!id) throw new Error("Session id required via --as <id> or $NEST_SESSION_ID");
     const desc = pos.join(" ").trim();
@@ -612,7 +644,7 @@ async function main() {
   }
 
   if (cmd === "spawn") {
-    const { pos, opts } = parseOpts(args);
+    const { pos, opts } = parseOpts(args, "id harness host env group cwd model desc rex-session", Infinity);
     let prompt = pos.join(" ").trim();
     if (!prompt) prompt = (await readStdinIfPiped()).trim();
     if (!prompt) throw new Error("Prompt is required for nest spawn");
@@ -639,7 +671,7 @@ async function main() {
   }
 
   if (cmd === "resume") {
-    const { pos } = parseOpts(args);
+    const { pos } = parseOpts(args, "", Infinity);
     const id = pos[0];
     if (!id) throw new Error("Session id required");
     const prompt = pos.slice(1).join(" ").trim() || undefined;
@@ -652,7 +684,7 @@ async function main() {
   }
 
   if (cmd === "retire") {
-    const id = args[0];
+    const [id] = parseOpts(args, "", 1).pos;
     if (!id) throw new Error("Session id required");
     const d = await api(flags, "PATCH", `/api/sessions/${encodeURIComponent(id)}`, { state: "retired" });
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
@@ -661,7 +693,7 @@ async function main() {
   }
 
   if (cmd === "sync") {
-    const { opts } = parseOpts(args);
+    const { opts } = parseOpts(args, "host group no-rex");
     const d = await api(flags, "POST", "/api/sync", {
       host: opts.host ? String(opts.host) : undefined,
       import_rex: !opts["no-rex"],
@@ -673,8 +705,8 @@ async function main() {
   }
 
   if (cmd === "post") {
-    const { pos, opts } = parseOpts(args);
-    if (opts.all || opts.group === true) throw new Error("Post to one group with --group <id>");
+    const { pos, opts } = parseOpts(args, "topic title group reply-to", Infinity);
+    if (opts.title && (opts.topic || opts["reply-to"])) throw new Error("--title requires a new topic");
     let body = pos.join(" ").trim();
     if (!body) body = (await readStdinIfPiped()).trim();
     if (!body) throw new Error("Post body is required");
@@ -693,7 +725,7 @@ async function main() {
     const warnings = (d.warnings as string[]) || [];
     console.log(
       `posted #${post.id} in topic #${post.topic_id}` +
-        (delivered.length ? ` -> wake: ${delivered.join(", ")}` : "") +
+        (delivered.length ? ` -> queued: ${delivered.join(", ")}` : "") +
         (held.length ? ` -> held: ${held.join(", ")}` : ""),
     );
     for (const w of warnings) console.error(`warning: ${w}`);
@@ -701,7 +733,7 @@ async function main() {
   }
 
   if (cmd === "topics") {
-    const { opts } = parseOpts(args);
+    const { opts } = parseOpts(args, "group all limit");
     const d = await api(flags, "GET", `/api/topics?${boardQuery(opts, flags.as)}`);
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
     const topics = (d.topics as Record<string, unknown>[]) || [];
@@ -713,11 +745,14 @@ async function main() {
   }
 
   if (cmd === "read") {
-    const { opts } = parseOpts(args);
+    const { opts } = parseOpts(args, "group all topic post since before limit max-bytes");
     const qs = boardQuery(opts, flags.as);
     if (opts.topic) qs.set("topic_id", String(opts.topic));
     if (opts.since) qs.set("since_id", String(opts.since));
-    if (opts.unread && flags.as) qs.set("unread_for", flags.as);
+    if (opts.post && Object.keys(opts).length > 1) throw new Error("Use --post alone");
+    if (opts.before && opts.since) throw new Error("Choose --before or --since");
+    if (opts.before) qs.set("before_id", String(opts.before));
+    if (opts.post) qs.set("post_id", String(opts.post));
     if (opts["max-bytes"]) qs.set("max_bytes", String(opts["max-bytes"]));
     const d = await api(flags, "GET", `/api/posts?${qs.toString()}`);
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
@@ -729,13 +764,13 @@ async function main() {
       console.log("---");
     }
     if (d.has_more) {
-      console.log(`(more posts available; resume with --since ${d.cursor})`);
+      console.log(`(more posts available; repeat this read with ${opts.since ? "--since" : "--before"} ${d.cursor})`);
     }
     return;
   }
 
   if (cmd === "search") {
-    const { pos, opts } = parseOpts(args);
+    const { pos, opts } = parseOpts(args, "group all limit", Infinity);
     const q = pos.join(" ").trim();
     if (!q) throw new Error("Search query required");
     const d = await api(
@@ -747,46 +782,16 @@ async function main() {
     const posts = (d.posts as Record<string, unknown>[]) || [];
     if (posts.length === 0) return console.log("No matches.");
     for (const p of posts) {
-      console.log(`#${p.id} [group=${p.group_id} topic=#${p.topic_id} ${p.topic_title}] by ${p.author}: ${String(p.body).replace(/\s+/g, " ").slice(0, 140)}`);
+      const item = preview(String(p.body));
+      const suffix = item.preview_clipped ? `… [nest read --post ${p.id}]` : "";
+      console.log(`#${p.id} [group=${p.group_id} topic=#${p.topic_id} ${p.topic_title}] by ${p.author}: ${item.preview}${suffix}`);
     }
     return;
   }
 
-  if (cmd === "subscribe" || cmd === "unsubscribe") {
-    const { opts } = parseOpts(args);
-    const sid = String(opts.session || flags.as || "");
-    if (!sid) throw new Error("Session id required (--as or $NEST_SESSION_ID)");
-    const eventType = opts.topic ? "topic.updated" : String(opts.event || "");
-    const filterKey = opts.topic ? String(opts.topic) : String(opts.filter || "");
-    if (!eventType || !filterKey) throw new Error("Specify --topic <id> or --event <type> --filter <key>");
-    const d = await api(flags, cmd === "subscribe" ? "POST" : "DELETE", "/api/subscriptions", {
-      session_id: sid,
-      event_type: eventType,
-      filter_key: filterKey,
-    });
-    if (flags.json) return console.log(JSON.stringify(d, null, 2));
-    console.log(`${cmd}d ${sid} -> ${eventType}:${filterKey}`);
-    return;
-  }
-
-  if (cmd === "emit") {
-    const { opts } = parseOpts(args);
-    const type = String(opts.event || "");
-    if (!type) throw new Error("--event <type> required");
-    const payload = opts.payload ? JSON.parse(String(opts.payload)) : {};
-    const d = await api(flags, "POST", "/api/events/emit", {
-      type,
-      target_session: opts.target ? String(opts.target) : undefined,
-      filter_key: opts.filter ? String(opts.filter) : undefined,
-      payload,
-    });
-    if (flags.json) return console.log(JSON.stringify(d, null, 2));
-    console.log(JSON.stringify(d));
-    return;
-  }
-
   if (cmd === "events") {
-    const { opts } = parseOpts(args);
+    const { opts } = parseOpts(args, "since limit follow", 0, 500);
+    if (opts.follow && opts.limit) throw new Error("Choose --follow or --limit");
     if (opts.follow) {
       const headers: Record<string, string> = {};
       if (flags.token) headers["Authorization"] = `Bearer ${flags.token}`;
@@ -806,8 +811,10 @@ async function main() {
   }
 
   if (cmd === "deliveries") {
-    const { opts } = parseOpts(args);
+    const { opts } = parseOpts(args, "status target limit after");
     const qs = new URLSearchParams();
+    if (opts.after) qs.set("after_id", String(opts.after));
+    if (opts.limit) qs.set("limit", String(opts.limit));
     if (opts.status) qs.set("status", String(opts.status));
     if (opts.target) qs.set("target", String(opts.target));
     const d = await api(flags, "GET", `/api/deliveries?${qs.toString()}`);
@@ -815,65 +822,25 @@ async function main() {
     for (const del of (d.deliveries as Record<string, unknown>[]) || []) {
       console.log(`#${del.id} [${del.status}] -> ${del.target_session} (evt #${del.event_seq}) ${del.last_error || ""}`);
     }
+    if (d.has_more) console.log(`(more deliveries available; repeat with --after ${d.cursor})`);
     return;
   }
 
   if (cmd === "delivery") {
-    const action = args[0];
-    const id = args[1];
+    const [action, id] = parseOpts(args, "", 2).pos;
     if ((action !== "approve" && action !== "reject") || !id) {
       throw new Error("Usage: nest delivery approve|reject <id>");
     }
+    integer("Delivery ID", id, 1);
     const d = await api(flags, "POST", `/api/deliveries/${id}/${action}`, {});
     console.log(JSON.stringify(d, null, 2));
     return;
   }
 
-  if (cmd === "lock") {
-    const sub = args[0] || "ls";
-    const { pos, opts } = parseOpts(args.slice(1));
-    if (sub === "ls" || sub === "list") {
-      const d = await api(flags, "GET", "/api/locks");
-      if (flags.json) return console.log(JSON.stringify(d, null, 2));
-      const locks = (d.locks as Record<string, unknown>[]) || [];
-      if (locks.length === 0) return console.log("No active locks.");
-      for (const l of locks) {
-        console.log(`${l.name}  owner=${l.owner}  expires=${l.expires_at}  ${l.note || ""}`);
-      }
-      return;
-    }
-    if (sub === "acquire") {
-      const name = pos[0];
-      if (!name) throw new Error("Lock name required");
-      const d = await api(flags, "POST", "/api/locks/acquire", {
-        name,
-        owner: flags.as,
-        ttl_seconds: opts.ttl ? Number(opts.ttl) : undefined,
-        note: opts.note ? String(opts.note) : undefined,
-      });
-      if (flags.json) return console.log(JSON.stringify(d, null, 2));
-      const l = d.lock as Record<string, unknown>;
-      console.log(`acquired lock "${l.name}" (owner=${l.owner}, v${l.version}, expires=${l.expires_at})`);
-      return;
-    }
-    if (sub === "release") {
-      const name = pos[0];
-      if (!name) throw new Error("Lock name required");
-      const d = await api(flags, "POST", "/api/locks/release", {
-        name,
-        owner: flags.as,
-        force: Boolean(opts.force),
-      });
-      if (flags.json) return console.log(JSON.stringify(d, null, 2));
-      console.log(d.released ? `released lock "${name}"` : `lock "${name}" not found`);
-      return;
-    }
-    throw new Error(`Unknown lock subcommand: ${sub}`);
-  }
-
   if (cmd === "group") {
     const sub = args[0] || "ls";
-    const { pos, opts } = parseOpts(args.slice(1));
+    const allowed = sub === "set" ? "monitor-on monitor-off" : sub === "stop" ? "reason detach" : "";
+    const { pos, opts } = parseOpts(args.slice(1), allowed, sub === "ls" || sub === "list" ? 0 : 1);
     if (sub === "ls" || sub === "list") {
       const d = await api(flags, "GET", "/api/groups");
       if (flags.json) return console.log(JSON.stringify(d, null, 2));
@@ -892,14 +859,8 @@ async function main() {
       return;
     }
     if (sub === "set") {
-      const patch: Record<string, unknown> = {};
-      for (const key of Object.keys(opts)) {
-        if (!["monitor-on", "monitor-off"].includes(key)) {
-          throw new Error(`Unknown group setting --${key}`);
-        }
-      }
-      if (opts["monitor-on"]) patch.monitor_enabled = true;
-      if (opts["monitor-off"]) patch.monitor_enabled = false;
+      if (Object.keys(opts).length !== 1) throw new Error("Choose --monitor-on or --monitor-off");
+      const patch = { monitor_enabled: Boolean(opts["monitor-on"]) };
       const d = await api(flags, "PATCH", `/api/groups/${encodeURIComponent(gid)}`, patch);
       console.log(JSON.stringify(d, null, 2));
       return;
@@ -935,10 +896,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  const e = err as Error & { status?: number; data?: unknown };
-  console.error(`error: ${e.message}`);
-  if (e.data && typeof e.data === "object" && "lock" in (e.data as Record<string, unknown>)) {
-    console.error(JSON.stringify((e.data as Record<string, unknown>).lock));
-  }
+  console.error(`error: ${err.message}`);
   process.exit(1);
 });

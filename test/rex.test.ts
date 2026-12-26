@@ -292,7 +292,6 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
       stop_outcome: null,
       trust_tier: "untrusted" as const,
       created_by: "human",
-      last_read_seq: 0,
       last_activity_at: "",
       created_at: "",
       updated_at: "",
@@ -1390,5 +1389,25 @@ test("mixed stop outcomes use the same reasons for each result, session and aggr
       if (result.outcome === "stop_unconfirmed") expect(response.unconfirmed_sessions[0].reason).toBe(result.reason);
       if (result.outcome === "stop_failed") expect(response.failed_sessions[0].error).toBe(result.reason);
     }
+  } finally { dispatcher.stop(); store.close(); }
+});
+
+test("mention batches distinguish complete and clipped posts and quote the CLI", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nest-mentions-"));
+  tempDirs.push(dir);
+  const paths = getNestPaths(dir);
+  const store = new NestStore(paths.dbPath);
+  const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:0", "/a b/it's/nest", { enableRex: false });
+  try {
+    const { session } = store.registerSession({ id: "worker", mode: "managed", transport: "rex", harness: "codex" });
+    const send = (text: string) => store.createPost({ author: "human", author_trust_tier: "human", body: text }).post;
+    const full = send("@worker " + "x".repeat(132));
+    const clipped = send("@worker " + "x".repeat(131) + "😀");
+    const batch = store.listDeliveries({ target_session: session.id });
+    const message = dispatcher.formatDeliveryPayload(session, batch);
+    expect(message).toContain("cli='/a b/it'\\''s/nest' --as worker");
+    expect(message).not.toContain(`--post ${full.id}`);
+    expect(message).toContain(`[preview only] nest read --post ${clipped.id}`);
+    expect(message).not.toContain("\\ud83d");
   } finally { dispatcher.stop(); store.close(); }
 });

@@ -231,20 +231,6 @@ export class HarnessRegistry {
     return null;
   }
 
-  hasAgyPostRule(session: SessionRecord): boolean {
-    if (session.harness !== "agy" || session.trust_tier === "untrusted") return false;
-    const args = this.get("agy")?.permission_args ?? [];
-    const index = args.indexOf("--settings");
-    if (index < 0 || index !== args.lastIndexOf("--settings")) return false;
-    try {
-      const permissions = JSON.parse(args[index + 1]).permissions;
-      return !permissions?.deny?.length && !permissions?.ask?.length &&
-        Array.isArray(permissions?.allow) && permissions.allow.includes("command({{nest_bin}} post)");
-    } catch {
-      return false;
-    }
-  }
-
   supportsEnvironment(cfg: HarnessConfig, envConfig?: EnvironmentConfig | null): boolean {
     if (!envConfig || envConfig.kind === "local") return true;
     return Boolean(cfg.env_modes?.[envConfig.kind]);

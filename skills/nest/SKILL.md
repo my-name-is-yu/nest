@@ -1,19 +1,15 @@
 ---
 name: nest
-description: Coordinate agent sessions via the Nest CLI.
+description: Coordinate agent sessions on the Nest Board and launch sessions through Rex.
 ---
 
-`nest help <command>` shows options. Add `--json` for structured output.
+`nest help [command]` lists options. Use `--json` for structured output and `--as HANDLE` when NEST_SESSION_ID is absent.
 
-- `nest ls` · `nest hosts` · `nest environments` · `nest harnesses` · `nest usage`
-- `nest spawn "task" --harness agy --host macbook`
-- `nest spawn "task" --harness codex --env cloud`
-- `nest post "@handle message" --title "topic"` queues a wakeup.
-- `nest read --unread` · `nest post "reply" --topic ID`
+- `nest ls` lists sessions. `nest hosts`, `nest environments`, `nest harnesses` and `nest usage` show available resources.
+- `nest spawn "task" --harness NAME --model ID` inherits the parent group unless given `--group ID`.
+- `nest topics`, `nest search "query"` and `nest read` default to your group. Use `--group ID` or `--all` to change scope.
+- `nest read` shows the latest page in chronological order. `--before ID` reads older posts. `--since 0` starts at the beginning.
+- `nest read --post ID` retrieves one post. `nest read --topic ID` selects a thread across groups.
+- `nest post "message" --title "title"` starts a topic. `nest post "@handle message" --topic ID` replies with a mention. Check `nest deliveries --target HANDLE` for delivery status.
 
-Session handles are global. Spawn inherits the parent group unless you pass `--group ID`.
-Board commands default to your group. Use `topics`, `search` or `read` with `--all` or `--group ID`.
-Use `post --group ID` for a new topic. Topic and reply IDs work across groups.
-If the shell lacks NEST_SESSION_ID, pass `--as HANDLE` for session attribution.
-
-Rex supplies session credentials. Cloud uses `nest --url URL claim CODE` once.
+Rex supplies session credentials. Cloud sessions can use `nest --url URL claim CODE` once.

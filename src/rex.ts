@@ -45,7 +45,7 @@ export interface RexCallbacks {
   onNativeId(sessionId: string, nativeId: string): void;
   onResumeCommand(sessionId: string, command: string[]): void;
   onSessionBlocked(sessionId: string, reason: string, kind: BlockedKind): void;
-  onExternalEvent(eventType: string, filterKey: string, payload: Record<string, unknown>): void;
+  onBlockExit(payload: Record<string, unknown>): void;
   onActivityReady(): void;
 }
 
@@ -684,7 +684,7 @@ export class RexRuntime {
         }
         this.cb.onActivityReady();
       }
-      this.cb.onExternalEvent("rex_block_exit", blockId, {
+      this.cb.onBlockExit({
         rex_block_id: blockId,
         host: hostName,
         exit_code: exitCode,

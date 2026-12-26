@@ -136,15 +136,8 @@ export class Dispatcher {
             reason,
           });
         },
-        onExternalEvent: (eventType, filterKey, payload) => {
-          this.store.emitTargetedEvent({
-            type: eventType,
-            source: "system",
-            source_trust_tier: "human",
-            filter_key: filterKey,
-            payload,
-          });
-          this.scheduleDrain();
+        onBlockExit: payload => {
+          this.store.emitRawEvent("rex_block_exit", "system", null, payload);
         },
         onActivityReady: () => {
           this.scheduleDrain();
@@ -177,7 +170,6 @@ export class Dispatcher {
     this.unsubStore = this.store.onEvent((ev) => {
       if (
         ev.type === "mention" ||
-        ev.type === "topic.updated" ||
         ev.type === "session.init" ||
         ev.type === "session.resume" ||
         ev.type === "session.registered" ||
@@ -187,9 +179,7 @@ export class Dispatcher {
         ev.type === "session.state_changed" ||
         ev.type === "host.offline" ||
         ev.type === "host.online" ||
-        ev.type === "rex_block_exit" ||
-        ev.type === "process.exited" ||
-        ev.type.startsWith("external.")
+        ev.type === "rex_block_exit"
       ) {
         this.scheduleDrain();
       }
@@ -405,10 +395,9 @@ export class Dispatcher {
         ? (hostCfg.nest_bin || "nest")
         : this.nestBin;
     const url = !inheritsHostEnv && urlInfo.url ? ` url=${urlInfo.url}` : "";
-    const post = inheritsHostEnv && this.harnesses.hasAgyPostRule(session)
-      ? " post=unsandboxed (allowed)" : "";
+    const quotedCli = "'" + effectiveCli.replaceAll("'", "'\\''") + "'";
     return {
-      context: `cli=${effectiveCli} --as ${session.id}${url}${post}`,
+      context: `cli=${quotedCli} --as ${session.id}${url}`,
       callbackReachable: urlInfo.callbackReachable,
       callbackNote: urlInfo.note,
     };
@@ -424,10 +413,10 @@ export class Dispatcher {
       const ev = d.event!;
       const p = ev.payload;
       if (ev.type === "mention") {
-        return `mention post=#${p.post_id} topic=#${p.topic_id} from=${p.from}: "${String(p.preview ?? "").replace(/\s+/g, " ")}"`;
-      }
-      if (ev.type === "topic.updated") {
-        return `topic.updated post=#${p.post_id} topic=#${p.topic_id} from=${p.from}: "${String(p.preview ?? "").replace(/\s+/g, " ")}"`;
+        const text = String(p.preview ?? "").replace(/\s+/g, " ");
+        const clipped = p.preview_clipped ?? (text.length >= 140);
+        const suffix = clipped ? `… [preview only] nest read --post ${p.post_id}` : "";
+        return `mention post=#${p.post_id} topic=#${p.topic_id} from=${p.from}: ${JSON.stringify(text)}${suffix}`;
       }
       if (ev.type === "session.init") {
         return `initial_prompt: ${String(p.prompt ?? "")}`;
@@ -549,8 +538,8 @@ export class Dispatcher {
         : null;
     const claimFlag = claimInfo ? ` claim=${claimInfo.code}` : "";
     const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag} ${cliCtx.context}${claimFlag}`;
-    const help = 'Nest is a shared workspace. nest ls shows sessions and their tasks. nest post "@id message" mentions a session on the board. nest read shows replies; nest read --all spans groups. nest spawn "prompt" [--harness name] [--model id] starts a session. nest usage shows provider quotas. nest help lists commands.';
-    const fullPrompt = `${factualHeader} ${help} ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
+    const help = 'nest ls · nest read [--topic ID | --post ID | --all] · nest post "@id message" [--topic ID] · nest search "query" · nest spawn "prompt" [--harness NAME] [--model ID] · nest usage · nest help';
+    const fullPrompt = `${factualHeader} | ${help} | Task: ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
 
     const signal = this.beginOperation(session.id);
     try {

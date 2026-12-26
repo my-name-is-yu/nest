@@ -1,3 +1,4 @@
+import { preview } from "./preview.ts";
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import { chmodSync } from "node:fs";
@@ -10,14 +11,12 @@ import type {
   EventRecord,
   GroupRecord,
   HostStatus,
-  LockRecord,
   PostRecord,
   SessionMode,
   SessionRecord,
   SessionState,
   SessionTransport,
   StopOutcomeKind,
-  SubscriptionRecord,
   TopicRecord,
   TrustTier,
 } from "./types.ts";
@@ -34,7 +33,6 @@ export class HttpError extends Error {
 
 const HANDLE_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 const RESERVED_HANDLES = new Set(["all", "system", "admin", "monitor", "nest"]);
-const ONE_SHOT_WAIT_EVENTS = new Set(["process.exited", "rex_block_exit"]);
 
 export function validateHandle(id: string): string {
   const clean = id.trim().toLowerCase();
@@ -63,11 +61,6 @@ export function extractMentions(body: string): string[] {
 function nowIso(): string {
   return new Date().toISOString();
 }
-
-const SESSION_SELECT = `SELECT sessions.*, (
-  SELECT last_read_seq FROM board_cursors
-  WHERE session_id = sessions.id AND group_id = sessions.group_id
-) AS group_read_seq FROM sessions`;
 
 type EventListener = (ev: EventRecord) => void;
 
@@ -140,7 +133,6 @@ export class NestStore {
         stop_outcome TEXT,
         trust_tier TEXT NOT NULL DEFAULT 'standard',
         created_by TEXT NOT NULL DEFAULT 'human',
-        last_read_seq INTEGER NOT NULL DEFAULT 0,
         auth_token_hash TEXT,
         wake_turn INTEGER NOT NULL DEFAULT 0,
         last_activity_at TEXT NOT NULL DEFAULT '',
@@ -168,13 +160,6 @@ export class NestStore {
       CREATE INDEX IF NOT EXISTS idx_sessions_group ON sessions(group_id);
       CREATE INDEX IF NOT EXISTS idx_sessions_native ON sessions(harness, native_id);
       CREATE INDEX IF NOT EXISTS idx_sessions_rex_block ON sessions(rex_block_id);
-
-      CREATE TABLE IF NOT EXISTS board_cursors (
-        session_id TEXT NOT NULL REFERENCES sessions(id),
-        group_id TEXT NOT NULL REFERENCES groups(id),
-        last_read_seq INTEGER NOT NULL,
-        PRIMARY KEY(session_id, group_id)
-      );
 
       CREATE TABLE IF NOT EXISTS topics (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -237,27 +222,6 @@ export class NestStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_deliveries_status ON deliveries(status, target_session, id);
-
-      CREATE TABLE IF NOT EXISTS subscriptions (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        session_id TEXT NOT NULL REFERENCES sessions(id),
-        event_type TEXT NOT NULL,
-        filter_key TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        UNIQUE(session_id, event_type, filter_key)
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_subs_lookup ON subscriptions(event_type, filter_key);
-
-      CREATE TABLE IF NOT EXISTS locks (
-        name TEXT PRIMARY KEY,
-        owner TEXT NOT NULL,
-        version INTEGER NOT NULL DEFAULT 1,
-        ttl_seconds INTEGER NOT NULL,
-        acquired_at TEXT NOT NULL,
-        expires_at TEXT NOT NULL,
-        note TEXT NOT NULL DEFAULT ''
-      );
     `);
 
     // Non-destructive column migrations for pre-existing Nest SQLite DBs
@@ -617,7 +581,7 @@ export class NestStore {
 
   getSession(id: string): SessionRecord | null {
     const row = this.db
-      .query(`${SESSION_SELECT} WHERE id = ?`)
+      .query(`SELECT * FROM sessions WHERE id = ?`)
       .get(id) as Record<string, unknown> | null;
     return row ? this.mapSession(row) : null;
   }
@@ -625,7 +589,7 @@ export class NestStore {
   getSessionByToken(token: string): SessionRecord | null {
     const h = hashToken(token);
     const row = this.db
-      .query(`${SESSION_SELECT} WHERE auth_token_hash = ?`)
+      .query(`SELECT * FROM sessions WHERE auth_token_hash = ?`)
       .get(h) as Record<string, unknown> | null;
     return row ? this.mapSession(row) : null;
   }
@@ -733,9 +697,9 @@ export class NestStore {
     const row = (
       host
         ? this.db
-            .query(`${SESSION_SELECT} WHERE rex_block_id = ? AND host = ?`)
+            .query(`SELECT * FROM sessions WHERE rex_block_id = ? AND host = ?`)
             .get(rexBlockId, host.trim().toLowerCase())
-        : this.db.query(`${SESSION_SELECT} WHERE rex_block_id = ?`).get(rexBlockId)
+        : this.db.query(`SELECT * FROM sessions WHERE rex_block_id = ?`).get(rexBlockId)
     ) as Record<string, unknown> | null;
     return row ? this.mapSession(row) : null;
   }
@@ -756,7 +720,7 @@ export class NestStore {
     }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = this.db
-      .query(`${SESSION_SELECT} ${where} ORDER BY updated_at DESC, id ASC`)
+      .query(`SELECT * FROM sessions ${where} ORDER BY updated_at DESC, id ASC`)
       .all(...params) as Record<string, unknown>[];
     return rows.map((r) => this.mapSession(r));
   }
@@ -776,7 +740,7 @@ export class NestStore {
     if (!target) return [];
     const rows = this.db
       .query(
-        `${SESSION_SELECT} WHERE id != ? AND harness = ? AND host = ? AND state != 'retired'`,
+        `SELECT * FROM sessions WHERE id != ? AND harness = ? AND host = ? AND state != 'retired'`,
       )
       .all(sessionId, harness, host.trim().toLowerCase()) as Record<string, unknown>[];
     return rows
@@ -920,7 +884,6 @@ export class NestStore {
       stop_outcome: r.stop_outcome ? (String(r.stop_outcome) as StopOutcomeKind) : null,
       trust_tier: r.trust_tier as TrustTier,
       created_by: String(r.created_by ?? "human"),
-      last_read_seq: Number(r.group_read_seq ?? r.last_read_seq ?? 0),
       last_activity_at: String(r.last_activity_at || r.updated_at),
       created_at: String(r.created_at),
       updated_at: String(r.updated_at),
@@ -1031,18 +994,16 @@ export class NestStore {
         this.db.query(`UPDATE sessions SET last_activity_at = ?, updated_at = ? WHERE id = ?`).run(now, now, authorSession.id);
       }
 
-      // Queue targeted mention deliveries
-      const notifiedTargets = new Set<string>();
+      const excerpt = preview(body);
       for (const handle of resolvedMentions) {
         if (handle === input.author) continue;
         const target = this.getSession(handle)!;
-        notifiedTargets.add(handle);
         const mEv = this.insertEventTx("mention", input.author, target.group_id, {
           post_id: postId,
           topic_id: topicId,
           from: input.author,
           to: handle,
-          preview: body.replace(/\s+/g, " ").slice(0, 140),
+          ...excerpt,
         });
         emitted.push(mEv);
 
@@ -1057,35 +1018,6 @@ export class NestStore {
           ? "held"
           : "pending";
         this.insertDeliveryTx(mEv.seq, handle, status);
-        if (status === "held") heldFor.push(handle);
-        else deliveredTo.push(handle);
-      }
-
-      // Queue explicit topic.updated subscribers (opt-in only!)
-      const subs = this.db
-        .query(
-          `SELECT session_id FROM subscriptions WHERE event_type = 'topic.updated' AND filter_key = ?`,
-        )
-        .all(String(topicId)) as { session_id: string }[];
-      for (const sub of subs) {
-        const handle = sub.session_id;
-        if (handle === input.author || notifiedTargets.has(handle)) continue;
-        const target = this.getSession(handle);
-        if (!target || target.state === "retired" || target.transport === "none") continue;
-        const tEv = this.insertEventTx("topic.updated", input.author, target.group_id, {
-          post_id: postId,
-          topic_id: topicId,
-          from: input.author,
-          preview: body.replace(/\s+/g, " ").slice(0, 140),
-        });
-        emitted.push(tEv);
-        const status: DeliveryStatus = shouldHoldDelivery(
-          input.author_trust_tier,
-          target.trust_tier,
-        )
-          ? "held"
-          : "pending";
-        this.insertDeliveryTx(tEv.seq, handle, status);
         if (status === "held") heldFor.push(handle);
         else deliveredTo.push(handle);
       }
@@ -1169,28 +1101,25 @@ export class NestStore {
     group_id?: string | null;
     topic_id?: number;
     since_id?: number;
-    unread_for?: string;
+    before_id?: number;
     limit?: number;
     max_bytes?: number;
   }): { posts: PostRecord[]; has_more: boolean; cursor: number; truncated_by_bytes: boolean } {
     const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
     const maxBytes = Math.min(Math.max(opts.max_bytes ?? 16384, 512), 256 * 1024);
 
-    const reader = opts.unread_for
-      ? this.db.query("SELECT id, group_id, last_read_seq FROM sessions WHERE id = ?").get(opts.unread_for) as Pick<SessionRecord, "id" | "group_id" | "last_read_seq"> | null
-      : null;
-    if (opts.unread_for && !reader) throw new HttpError(404, "Unknown board reader");
-    const group = opts.group_id === undefined
-      ? (opts.topic_id === undefined ? reader?.group_id ?? "default" : null)
-      : opts.group_id;
-    let sinceId = Math.max(opts.since_id ?? 0, reader?.last_read_seq ?? 0);
-    if (reader && group !== null) {
-      const cursor = this.db.query("SELECT last_read_seq FROM board_cursors WHERE session_id = ? AND group_id = ?")
-        .get(reader.id, group) as { last_read_seq: number } | null;
-      sinceId = Math.max(sinceId, cursor?.last_read_seq ?? 0);
+    const group = opts.group_id === undefined ? (opts.topic_id === undefined ? "default" : null) : opts.group_id;
+    const { since_id: sinceId } = opts;
+    const forward = sinceId !== undefined;
+    const clauses: string[] = [];
+    const params: (number | string)[] = [];
+    if (forward) {
+      clauses.push("p.id > ?");
+      params.push(sinceId);
+    } else if (opts.before_id !== undefined) {
+      clauses.push("p.id < ?");
+      params.push(opts.before_id);
     }
-    const clauses = ["p.id > ?"];
-    const params: (number | string)[] = [sinceId];
     if (group !== null) {
       clauses.push("t.group_id = ?");
       params.push(group);
@@ -1199,20 +1128,12 @@ export class NestStore {
       clauses.push("p.topic_id = ?");
       params.push(opts.topic_id);
     }
-    if (reader && group === null) {
-      clauses.push(`NOT EXISTS (
-        SELECT 1 FROM board_cursors
-        WHERE session_id = ? AND group_id = t.group_id AND last_read_seq >= p.id
-      )`);
-      params.push(reader.id);
-    }
-
     const rows = this.db
       .query(
         `SELECT p.*, t.group_id, t.title AS topic_title
          FROM posts p JOIN topics t ON t.id = p.topic_id
-         WHERE ${clauses.join(" AND ")}
-         ORDER BY p.id ASC
+         ${clauses.length ? "WHERE " + clauses.join(" AND ") : ""}
+         ORDER BY p.id ${forward ? "ASC" : "DESC"}
          LIMIT ?`,
       )
       .all(...params, limit + 1) as Record<string, unknown>[];
@@ -1234,18 +1155,8 @@ export class NestStore {
       bytes += size;
     }
 
-    const lastId = selected.length > 0 ? selected[selected.length - 1].id : sinceId;
-    if (reader && opts.topic_id === undefined && selected.length) {
-      const cursors = new Map(selected.map((post) => [post.group_id, post.id]));
-      const advance = this.db.query(`
-        INSERT INTO board_cursors (session_id, group_id, last_read_seq) VALUES (?, ?, ?)
-        ON CONFLICT(session_id, group_id) DO UPDATE SET last_read_seq = MAX(last_read_seq, excluded.last_read_seq)
-      `);
-      this.db.transaction(() => {
-        for (const [groupId, postId] of cursors) advance.run(reader.id, groupId, postId);
-      })();
-    }
-
+    const lastId = selected.at(-1)?.id ?? opts.since_id ?? opts.before_id ?? 0;
+    if (!forward) selected.reverse();
     return {
       posts: selected,
       has_more: hasMoreByLimit || truncatedByBytes,
@@ -1319,8 +1230,6 @@ export class NestStore {
     };
   }
 
-  // ---- Events, Subscriptions & Deliveries ----
-
   private insertEventTx(
     type: string,
     source: string,
@@ -1384,52 +1293,19 @@ export class NestStore {
     type: string;
     source: string;
     source_trust_tier: TrustTier;
-    target_session?: string;
-    filter_key?: string;
+    target_session: string;
     payload: Record<string, unknown>;
-  }): { event: EventRecord; delivered_to: string[]; held_for: string[] } {
-    const deliveredTo: string[] = [];
-    const heldFor: string[] = [];
-    let ev!: EventRecord;
-
-    const tx = this.db.transaction(() => {
-      const targets = new Set<string>();
-      if (input.target_session) targets.add(input.target_session);
-      if (input.filter_key !== undefined) {
-        const subs = this.db
-          .query(`SELECT session_id FROM subscriptions WHERE event_type = ? AND filter_key = ?`)
-          .all(input.type, input.filter_key) as { session_id: string }[];
-        for (const s of subs) targets.add(s.session_id);
-        // Consume one-shot external completion waits once their exit event fires so Monitor is not permanently blocked
-        if (subs.length > 0 && ONE_SHOT_WAIT_EVENTS.has(input.type)) {
-          this.db
-            .query(`DELETE FROM subscriptions WHERE event_type = ? AND filter_key = ?`)
-            .run(input.type, input.filter_key);
-        }
+  }): void {
+    const ev = this.db.transaction(() => {
+      const target = this.getSession(input.target_session);
+      const event = this.insertEventTx(input.type, input.source, target?.group_id ?? null, input.payload);
+      if (target && target.state !== "retired" && target.transport !== "none") {
+        const status = shouldHoldDelivery(input.source_trust_tier, target.trust_tier) ? "held" : "pending";
+        this.insertDeliveryTx(event.seq, target.id, status);
       }
-
-      const firstTarget = [...targets][0];
-      const groupId = firstTarget ? (this.getSession(firstTarget)?.group_id ?? null) : null;
-      ev = this.insertEventTx(input.type, input.source, groupId, input.payload);
-
-      for (const handle of targets) {
-        const target = this.getSession(handle);
-        if (!target || target.state === "retired") continue;
-        if (target.transport === "none") continue;
-        const status: DeliveryStatus = shouldHoldDelivery(
-          input.source_trust_tier,
-          target.trust_tier,
-        )
-          ? "held"
-          : "pending";
-        this.insertDeliveryTx(ev.seq, handle, status);
-        if (status === "held") heldFor.push(handle);
-        else deliveredTo.push(handle);
-      }
-    });
-    tx();
+      return event;
+    })();
     this.notifyListeners(ev);
-    return { event: ev, delivered_to: deliveredTo, held_for: heldFor };
   }
 
   listEvents(sinceSeq = 0, limit = 100): EventRecord[] {
@@ -1446,59 +1322,13 @@ export class NestStore {
     }));
   }
 
-  addSubscription(sessionId: string, eventType: string, filterKey: string): SubscriptionRecord {
-    const s = this.getSession(sessionId);
-    if (!s) throw new HttpError(404, `Session "${sessionId}" not found`);
-    const now = nowIso();
-    this.db
-      .query(
-        `INSERT OR IGNORE INTO subscriptions (session_id, event_type, filter_key, created_at)
-         VALUES (?, ?, ?, ?)`,
-      )
-      .run(sessionId, eventType, filterKey, now);
-    const row = this.db
-      .query(
-        `SELECT * FROM subscriptions WHERE session_id = ? AND event_type = ? AND filter_key = ?`,
-      )
-      .get(sessionId, eventType, filterKey) as Record<string, unknown>;
-    return {
-      id: Number(row.id),
-      session_id: String(row.session_id),
-      event_type: String(row.event_type),
-      filter_key: String(row.filter_key),
-      created_at: String(row.created_at),
-    };
-  }
-
-  removeSubscription(sessionId: string, eventType: string, filterKey: string): boolean {
-    const res = this.db
-      .query(
-        `DELETE FROM subscriptions WHERE session_id = ? AND event_type = ? AND filter_key = ?`,
-      )
-      .run(sessionId, eventType, filterKey);
-    return res.changes > 0;
-  }
-
-  listSubscriptions(sessionId?: string): SubscriptionRecord[] {
-    const rows = (
-      sessionId
-        ? this.db
-            .query(`SELECT * FROM subscriptions WHERE session_id = ? ORDER BY id ASC`)
-            .all(sessionId)
-        : this.db.query(`SELECT * FROM subscriptions ORDER BY id ASC`).all()
-    ) as Record<string, unknown>[];
-    return rows.map((r) => ({
-      id: Number(r.id),
-      session_id: String(r.session_id),
-      event_type: String(r.event_type),
-      filter_key: String(r.filter_key),
-      created_at: String(r.created_at),
-    }));
-  }
-
-  listDeliveries(opts?: { status?: DeliveryStatus; target_session?: string; limit?: number }): DeliveryRecord[] {
+  listDeliveries(opts?: { status?: DeliveryStatus; target_session?: string; after_id?: number; limit?: number }): DeliveryRecord[] {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
+    if (opts?.after_id !== undefined) {
+      clauses.push("d.id > ?");
+      params.push(opts.after_id);
+    }
     if (opts?.status) {
       clauses.push("d.status = ?");
       params.push(opts.status);
@@ -1558,18 +1388,6 @@ export class NestStore {
                s.state IN ('working', 'unknown')
                OR (s.state = 'blocked' AND s.blocked_kind IN ('permission', 'question', 'auth'))
              )`,
-        )
-        .get(groupId) as { c: number }
-    ).c;
-  }
-
-  private countExternalWaitsTx(groupId: string): number {
-    return (
-      this.db
-        .query(
-          `SELECT COUNT(*) AS c FROM subscriptions
-           WHERE event_type IN ('process.exited', 'rex_block_exit')
-             AND session_id IN (SELECT id FROM sessions WHERE group_id = ? AND state != 'retired')`,
         )
         .get(groupId) as { c: number }
     ).c;
@@ -1697,10 +1515,9 @@ export class NestStore {
       throw new HttpError(400, `Delivery #${id} is "${row.status}", not "held"`);
     }
     this.db.query(`UPDATE deliveries SET status = 'pending' WHERE id = ?`).run(id);
-    const updated = this.listDeliveries({ status: "pending", limit: 200 }).find((d) => d.id === id);
-    const ev = this.emitRawEvent("delivery.approved", "human", null, { delivery_id: id });
-    void ev;
-    return updated!;
+    const [updated] = this.listDeliveries({ after_id: id - 1, limit: 1 });
+    this.emitRawEvent("delivery.approved", "human", null, { delivery_id: id });
+    return updated;
   }
 
   rejectHeldDelivery(id: number): void {
@@ -1718,7 +1535,7 @@ export class NestStore {
   }
 
   private groupIsQuiet(groupId: string): boolean {
-    return !this.countProgressingSessionsTx(groupId) && !this.countExternalWaitsTx(groupId)
+    return !this.countProgressingSessionsTx(groupId)
       && !this.countActionablePendingDeliveriesTx(groupId);
   }
 
@@ -1784,99 +1601,5 @@ export class NestStore {
     }).immediate();
     if (claim) this.notifyListeners(claim.event);
     return claim;
-  }
-
-  // ---- Generic Named Exclusive Locks ----
-
-  acquireLock(input: {
-    name: string;
-    owner: string;
-    ttl_seconds?: number;
-    note?: string;
-  }): LockRecord {
-    const name = input.name.trim();
-    if (!name || name.length > 256) throw new HttpError(400, "Invalid lock name");
-    const ttl = Math.min(Math.max(input.ttl_seconds ?? 3600, 5), 86400 * 7);
-    const nowMs = Date.now();
-    const now = new Date(nowMs).toISOString();
-    const exp = new Date(nowMs + ttl * 1000).toISOString();
-    let result!: LockRecord;
-
-    const tx = this.db.transaction(() => {
-      const existing = this.db
-        .query(`SELECT * FROM locks WHERE name = ?`)
-        .get(name) as Record<string, unknown> | null;
-
-      if (existing) {
-        const expMs = Date.parse(String(existing.expires_at));
-        const active = expMs > nowMs;
-        if (active && String(existing.owner) !== input.owner) {
-          throw new HttpError(409, `Lock "${name}" is held by "${existing.owner}"`, {
-            lock: this.mapLock(existing),
-          });
-        }
-        const nextVer = Number(existing.version) + 1;
-        this.db
-          .query(
-            `UPDATE locks SET owner = ?, version = ?, ttl_seconds = ?, acquired_at = ?, expires_at = ?, note = ?
-             WHERE name = ?`,
-          )
-          .run(input.owner, nextVer, ttl, now, exp, input.note ?? "", name);
-      } else {
-        this.db
-          .query(
-            `INSERT INTO locks (name, owner, version, ttl_seconds, acquired_at, expires_at, note)
-             VALUES (?, ?, 1, ?, ?, ?, ?)`,
-          )
-          .run(name, input.owner, ttl, now, exp, input.note ?? "");
-      }
-      result = this.mapLock(
-        this.db.query(`SELECT * FROM locks WHERE name = ?`).get(name) as Record<string, unknown>,
-      );
-    });
-    tx();
-    return result;
-  }
-
-  releaseLock(name: string, owner: string, force = false): boolean {
-    let released = false;
-    let ev: EventRecord | null = null;
-    const tx = this.db.transaction(() => {
-      const existing = this.db
-        .query(`SELECT * FROM locks WHERE name = ?`)
-        .get(name) as Record<string, unknown> | null;
-      if (!existing) return;
-      if (!force && String(existing.owner) !== owner) {
-        throw new HttpError(403, `Lock "${name}" is owned by "${existing.owner}", not "${owner}"`);
-      }
-      this.db.query(`DELETE FROM locks WHERE name = ?`).run(name);
-      released = true;
-      ev = this.insertEventTx("lock.released", owner, null, { name, owner });
-    });
-    tx();
-    if (ev) this.notifyListeners(ev);
-    return released;
-  }
-
-  listLocks(): LockRecord[] {
-    const now = nowIso();
-    // Prune expired locks lazily
-    this.db.query(`DELETE FROM locks WHERE expires_at <= ?`).run(now);
-    const rows = this.db
-      .query(`SELECT * FROM locks ORDER BY acquired_at DESC`)
-      .all() as Record<string, unknown>[];
-    return rows.map((r) => this.mapLock(r));
-  }
-
-  private mapLock(r: Record<string, unknown>): LockRecord {
-    return {
-      name: String(r.name),
-      owner: String(r.owner),
-      version: Number(r.version),
-      ttl_seconds: Number(r.ttl_seconds),
-      acquired_at: String(r.acquired_at),
-      expires_at: String(r.expires_at),
-      note: String(r.note ?? ""),
-    };
   }
 }
