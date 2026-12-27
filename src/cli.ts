@@ -49,7 +49,7 @@ Sessions, Hosts, Harnesses & Provider Usage:
   spawn "<prompt>" [--id <name>] [--host <name>] [--harness <name>] [--env <name>]
         [--group <g>] [--cwd <dir>] [--model <m>] [--desc <text>] [--rex-session <label>]
   resume <id> [prompt]
-  retire <id>
+  retire [id] [--handoff <target_id>] [--reason <text>]
   sync [--host <name>] [--group <g>] [--no-rex]
   hosts
   environments
@@ -74,7 +74,7 @@ Events & Deliveries (Push):
 Groups, Safety & Monitor:
   group ls
   group show <group_id>
-  group set <group_id> [--monitor-on|--monitor-off] [--max-sessions N]
+  group set <group_id> [--monitor-on|--monitor-off] [--max-sessions N] [--max-post-bytes N] [--brief <text>]
   group stop <group_id> [--reason "..."] [--detach]
   group resume <group_id>
   stop-all`;
@@ -438,9 +438,10 @@ async function main() {
       const hostLabel = s.host_status === "offline" ? `${s.host}(offline)` : String(s.host || "local");
       const envPart = s.environment && s.environment !== "local" ? ` env=${s.environment}` : "";
       const provPart = s.provider ? `(${s.provider})` : "";
+      const handoffPart = s.handoff_to ? ` handoff=->${s.handoff_to}` : "";
       const reasonPart = s.state_reason ? ` reason="${s.state_reason}"` : "";
       console.log(
-        `${String(s.id).padEnd(20)} [${stateLabel.padEnd(13)}] host=${hostLabel.padEnd(14)}${envPart} group=${s.group_id} ${s.harness}${provPart}/${s.mode}/${s.transport} active=${s.last_activity_at}${reasonPart}  ${s.description || ""}`,
+        `${String(s.id).padEnd(20)} [${stateLabel.padEnd(13)}] host=${hostLabel.padEnd(14)}${envPart} group=${s.group_id} ${s.harness}${provPart}/${s.mode}/${s.transport} active=${s.last_activity_at}${handoffPart}${reasonPart}  ${s.description || ""}`,
       );
     }
     return;
@@ -684,11 +685,16 @@ async function main() {
   }
 
   if (cmd === "retire") {
-    const [id] = parseOpts(args, "", 1).pos;
-    if (!id) throw new Error("Session id required");
-    const d = await api(flags, "PATCH", `/api/sessions/${encodeURIComponent(id)}`, { state: "retired" });
+    const { pos, opts } = parseOpts(args, "handoff reason", 1);
+    const id = pos[0] || flags.as || "";
+    if (!id) throw new Error("Session id required (pass <id> or run inside a session)");
+    const d = await api(flags, "POST", `/api/sessions/${encodeURIComponent(id)}/retire`, {
+      handoff_to: opts.handoff ? String(opts.handoff) : undefined,
+      reason: opts.reason ? String(opts.reason) : undefined,
+    });
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
-    console.log(`retired ${id}`);
+    const h = d.handoff_to ? ` -> handoff @${d.handoff_to}` : "";
+    console.log(`retired ${id}${h}`);
     return;
   }
 
@@ -844,15 +850,17 @@ async function main() {
 
   if (cmd === "group") {
     const sub = args[0] || "ls";
-    const allowed = sub === "set" ? "monitor-on monitor-off max-sessions" : sub === "stop" ? "reason detach" : "";
+    const allowed = sub === "set" ? "monitor-on monitor-off max-sessions max-post-bytes brief" : sub === "stop" ? "reason detach" : "";
     const { pos, opts } = parseOpts(args.slice(1), allowed, sub === "ls" || sub === "list" ? 0 : 1);
     if (sub === "ls" || sub === "list") {
       const d = await api(flags, "GET", "/api/groups");
       if (flags.json) return console.log(JSON.stringify(d, null, 2));
       for (const g of (d.groups as Record<string, unknown>[]) || []) {
         const cap = g.session_cap != null ? ` cap=${g.session_cap}` : "";
+        const mpb = g.max_post_bytes != null ? ` max_post=${g.max_post_bytes}B` : "";
+        const brf = g.brief ? " brief=set" : "";
         console.log(
-          `${String(g.id).padEnd(16)} stopped=${g.stopped} mon=${g.monitor_enabled ? "on" : "off"}${cap}`,
+          `${String(g.id).padEnd(16)} stopped=${g.stopped} mon=${g.monitor_enabled ? "on" : "off"}${cap}${mpb}${brf}`,
         );
       }
       return;
@@ -874,7 +882,16 @@ async function main() {
         if (!Number.isInteger(n) || n < 0) throw new Error("--max-sessions must be a non-negative integer (0 = unlimited)");
         patch.session_cap = n === 0 ? null : n;
       }
-      if (Object.keys(patch).length === 0) throw new Error("Specify --monitor-on, --monitor-off, or --max-sessions N");
+      if (opts["max-post-bytes"] !== undefined) {
+        const n = Number(opts["max-post-bytes"]);
+        if (!Number.isInteger(n) || n < 0) throw new Error("--max-post-bytes must be a non-negative integer (0 = unlimited)");
+        patch.max_post_bytes = n === 0 ? null : n;
+      }
+      if (opts.brief !== undefined) {
+        const b = String(opts.brief).trim();
+        patch.brief = b ? b : null;
+      }
+      if (Object.keys(patch).length === 0) throw new Error("Specify --monitor-on, --monitor-off, --max-sessions, --max-post-bytes, or --brief");
       const d = await api(flags, "PATCH", `/api/groups/${encodeURIComponent(gid)}`, patch);
       console.log(JSON.stringify(d, null, 2));
       return;

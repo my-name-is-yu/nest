@@ -292,6 +292,7 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
       stop_outcome: null,
       trust_tier: "untrusted" as const,
       created_by: "human",
+      handoff_to: null,
       last_activity_at: "",
       created_at: "",
       updated_at: "",

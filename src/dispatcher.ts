@@ -565,9 +565,11 @@ export class Dispatcher {
     const claimFlag = claimInfo ? ` claim=${claimInfo.code}` : "";
     const fsFlag = isNonLocalEnv ? " fs=isolated-ephemeral" : "";
     const deliveryMode = harnessCfg.working_delivery === "send" ? "delivers live" : "delivers on idle";
-    const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag}${fsFlag} ${cliCtx.context}${claimFlag}`;
-    const help = `nest ls · nest topics · nest read [--topic ID|--post ID|--all] · nest post "@id msg" --topic ID|--title T (no --topic=new topic; explicit @id only, no @all; ${deliveryMode}) · nest spawn "task" · nest help`;
-    const fullPrompt = `${factualHeader} | ${help} | Task: ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
+    const maxPostFlag = targetGroup.max_post_bytes != null ? ` max_post=${targetGroup.max_post_bytes}B` : "";
+    const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag}${fsFlag}${maxPostFlag} ${cliCtx.context}${claimFlag}`;
+    const help = `nest ls · nest topics · nest read [--topic ID|--post ID|--all] · nest post "@id msg" --topic ID|--title T (no --topic=new topic; explicit @id only, no @all; ${deliveryMode}) · nest spawn "task" [--harness H] · nest retire [--handoff @id] · nest help`;
+    const briefPart = targetGroup.brief ? ` | Brief: ${targetGroup.brief.replace(/[\r\n]+/g, " ").trim()}` : "";
+    const fullPrompt = `${factualHeader} | ${help}${briefPart} | Task: ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
 
     const signal = this.beginOperation(session.id);
     try {
@@ -810,6 +812,88 @@ export class Dispatcher {
       failed_sessions: stopResults.flatMap(r => r.outcome === "stop_failed" ? [{ session_id: r.session_id, error: r.reason }] : []),
       stop_results: stopResults,
     };
+  }
+
+  async retireSession(
+    id: string,
+    principal: AuthPrincipal,
+    opts?: { handoffTo?: string | null; reason?: string | null; stopDelayMs?: number },
+  ): Promise<{ session: SessionRecord; handoff_to: string | null }> {
+    if (!canActAs(principal, id)) {
+      throw new HttpError(403, `Cannot retire session "${id}" as "${principal.sessionId}"`);
+    }
+    const cur = this.store.getSession(id);
+    if (!cur) throw new HttpError(404, `Session "${id}" not found`);
+
+    let handoffId: string | null = null;
+    if (opts?.handoffTo !== undefined && opts.handoffTo !== null && String(opts.handoffTo).trim() !== "") {
+      const cleaned = validateHandle(String(opts.handoffTo).trim().replace(/^@/, ""));
+      if (cleaned === id) throw new HttpError(400, "Cannot hand off a session to itself");
+      const target = this.store.getSession(cleaned);
+      if (!target) throw new HttpError(404, `Handoff target "@${cleaned}" not found`);
+      if (target.state === "retired" || target.state === "stopped") {
+        throw new HttpError(409, `Handoff target "@${cleaned}" is ${target.state}`);
+      }
+      if (principal.kind !== "admin" && target.group_id !== cur.group_id) {
+        throw new HttpError(403, `Handoff target "@${cleaned}" belongs to another group`);
+      }
+      let probe: SessionRecord | null = target;
+      const seen = new Set<string>([id, target.id]);
+      while (probe?.handoff_to) {
+        if (seen.has(probe.handoff_to)) {
+          throw new HttpError(400, "Handoff chain would form a cycle");
+        }
+        seen.add(probe.handoff_to);
+        probe = this.store.getSession(probe.handoff_to);
+      }
+      handoffId = cleaned;
+    }
+
+    const reasonText =
+      opts?.reason && String(opts.reason).trim()
+        ? String(opts.reason).trim()
+        : handoffId
+          ? `handed off to @${handoffId}`
+          : "retired";
+
+    this.quotaRetries.delete(id);
+    this.busySessions.get(id)?.abort(new HttpError(409, "Session retired"));
+
+    const updated = this.store.updateSession(
+      id,
+      {
+        state: "retired",
+        handoff_to: handoffId,
+        rex_session_id: null,
+        rex_block_id: null,
+        blocked_kind: null,
+        state_reason: reasonText,
+      },
+      principal.sessionId || "human",
+    );
+
+    this.store.emitRawEvent("session.retired", principal.sessionId || "human", cur.group_id, {
+      session_id: id,
+      handoff_to: handoffId,
+      reason: reasonText,
+    });
+
+    const isSelf = principal.kind === "session" && principal.sessionId === id;
+    if (this.customHandler?.stop) {
+      await this.customHandler.stop(cur);
+    } else if (cur.mode === "managed" && cur.transport === "rex" && cur.rex_block_id) {
+      if (isSelf) {
+        const delay = opts?.stopDelayMs ?? 350;
+        setTimeout(() => {
+          void this.rex.stopSession(cur).catch(() => {});
+        }, delay);
+      } else {
+        await this.rex.stopSession(cur).catch(() => {});
+      }
+    }
+
+    this.scheduleDrain();
+    return { session: updated, handoff_to: handoffId };
   }
 
   async stopAll(reason = "stop-all") {

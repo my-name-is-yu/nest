@@ -107,6 +107,8 @@ export class NestStore {
         stopped INTEGER NOT NULL DEFAULT 0,
         monitor_enabled INTEGER NOT NULL DEFAULT 0,
         session_cap INTEGER,
+        max_post_bytes INTEGER,
+        brief TEXT,
         last_activity_seq INTEGER NOT NULL DEFAULT 0,
         last_monitor_seq INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
@@ -134,8 +136,11 @@ export class NestStore {
         stop_outcome TEXT,
         trust_tier TEXT NOT NULL DEFAULT 'standard',
         created_by TEXT NOT NULL DEFAULT 'human',
+        handoff_to TEXT,
         auth_token_hash TEXT,
         wake_turn INTEGER NOT NULL DEFAULT 0,
+        wake_count INTEGER NOT NULL DEFAULT 0,
+        last_wake_at TEXT NOT NULL DEFAULT '',
         last_activity_at TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -235,7 +240,16 @@ export class NestStore {
     if (!this.db.query("SELECT 1 FROM pragma_table_info('groups') WHERE name='session_cap'").get()) {
       this.db.exec("ALTER TABLE groups ADD COLUMN session_cap INTEGER");
     }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('groups') WHERE name='max_post_bytes'").get()) {
+      this.db.exec("ALTER TABLE groups ADD COLUMN max_post_bytes INTEGER");
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('groups') WHERE name='brief'").get()) {
+      this.db.exec("ALTER TABLE groups ADD COLUMN brief TEXT");
+    }
+    if (!cols.has("handoff_to")) this.db.exec(`ALTER TABLE sessions ADD COLUMN handoff_to TEXT`);
     if (!cols.has("wake_turn")) this.db.exec(`ALTER TABLE sessions ADD COLUMN wake_turn INTEGER NOT NULL DEFAULT 0`);
+    if (!cols.has("wake_count")) this.db.exec(`ALTER TABLE sessions ADD COLUMN wake_count INTEGER NOT NULL DEFAULT 0`);
+    if (!cols.has("last_wake_at")) this.db.exec(`ALTER TABLE sessions ADD COLUMN last_wake_at TEXT NOT NULL DEFAULT ''`);
     if (!cols.has("host")) this.db.exec(`ALTER TABLE sessions ADD COLUMN host TEXT NOT NULL DEFAULT 'local'`);
     if (!cols.has("environment")) this.db.exec(`ALTER TABLE sessions ADD COLUMN environment TEXT NOT NULL DEFAULT 'local'`);
     if (!cols.has("resume_command_json")) this.db.exec(`ALTER TABLE sessions ADD COLUMN resume_command_json TEXT`);
@@ -363,6 +377,8 @@ export class NestStore {
       stopped: boolean;
       monitor_enabled: boolean;
       session_cap: number | null;
+      max_post_bytes: number | null;
+      brief: string | null;
     }>,
   ): GroupRecord {
     const cur = this.ensureGroup(groupId);
@@ -370,18 +386,22 @@ export class NestStore {
     const stopped = patch.stopped !== undefined ? (patch.stopped ? 1 : 0) : cur.stopped ? 1 : 0;
     const monEnabled = patch.monitor_enabled ?? cur.monitor_enabled;
     const sessionCap = patch.session_cap !== undefined ? patch.session_cap : cur.session_cap;
+    const maxPostBytes = patch.max_post_bytes !== undefined ? patch.max_post_bytes : cur.max_post_bytes;
+    const brief = patch.brief !== undefined ? patch.brief : cur.brief;
 
     this.db
       .query(
         `UPDATE groups SET
           stopped = ?,
-          monitor_enabled = ?, session_cap = ?, updated_at = ?
+          monitor_enabled = ?, session_cap = ?, max_post_bytes = ?, brief = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
         stopped,
         monEnabled ? 1 : 0,
         sessionCap,
+        maxPostBytes,
+        brief,
         now,
         groupId,
       );
@@ -435,6 +455,8 @@ export class NestStore {
       stopped: Boolean(r.stopped),
       monitor_enabled: Boolean(r.monitor_enabled),
       session_cap: r.session_cap != null ? Number(r.session_cap) : null,
+      max_post_bytes: r.max_post_bytes != null ? Number(r.max_post_bytes) : null,
+      brief: r.brief != null && String(r.brief).length > 0 ? String(r.brief) : null,
       last_activity_seq: Number(r.last_activity_seq),
       last_monitor_seq: Number(r.last_monitor_seq),
       updated_at: String(r.updated_at),
@@ -784,6 +806,7 @@ export class NestStore {
       group_id: string;
       transport: SessionTransport;
       mode: SessionMode;
+      handoff_to: string | null;
       touch_activity: boolean;
     }>,
     source = id,
@@ -831,7 +854,7 @@ export class NestStore {
             description = ?, state = ?, provider = ?, blocked_kind = ?, state_reason = ?,
             stop_outcome = ?, native_id = ?, resume_command_json = ?, rex_session_id = ?,
             rex_block_id = ?, cwd = ?, model = ?, group_id = ?,
-            transport = ?, mode = ?, last_activity_at = ?, updated_at = ?
+            transport = ?, mode = ?, handoff_to = ?, last_activity_at = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
@@ -850,6 +873,7 @@ export class NestStore {
           nextGroup,
           patch.transport !== undefined ? patch.transport : cur.transport,
           patch.mode !== undefined ? patch.mode : cur.mode,
+          patch.handoff_to !== undefined ? patch.handoff_to : cur.handoff_to,
           nextLastActivityAt,
           now,
           id,
@@ -906,6 +930,7 @@ export class NestStore {
       stop_outcome: r.stop_outcome ? (String(r.stop_outcome) as StopOutcomeKind) : null,
       trust_tier: r.trust_tier as TrustTier,
       created_by: String(r.created_by ?? "human"),
+      handoff_to: r.handoff_to ? String(r.handoff_to) : null,
       last_activity_at: String(r.last_activity_at || r.updated_at),
       created_at: String(r.created_at),
       updated_at: String(r.updated_at),
@@ -983,18 +1008,48 @@ export class NestStore {
         topicId = Number(res.lastInsertRowid);
       }
 
+      const grpCfg = this.getGroup(topicGroup);
+      if (grpCfg?.max_post_bytes != null && grpCfg.max_post_bytes > 0) {
+        const byteLen = Buffer.byteLength(body, "utf8");
+        if (byteLen > grpCfg.max_post_bytes) {
+          throw new HttpError(
+            413,
+            `Post body (${byteLen} bytes) exceeds group "${topicGroup}" max_post_bytes (${grpCfg.max_post_bytes} bytes)`,
+          );
+        }
+      }
+
       const resolvedMentions: string[] = [];
+      const resolvedSet = new Set<string>();
       for (const handle of rawMentions) {
-        const target = this.getSession(handle);
+        let target = this.getSession(handle);
         if (!target) {
           warnings.push(`Unknown @${handle} (not registered)`);
           continue;
         }
-        if (target.state === "retired") {
+        let redirected = false;
+        const visited = new Set<string>([target.id]);
+        while (target && target.state === "retired" && target.handoff_to && visited.size <= 8) {
+          const nextId = target.handoff_to;
+          if (visited.has(nextId)) {
+            target = null;
+            break;
+          }
+          visited.add(nextId);
+          target = this.getSession(nextId);
+          redirected = true;
+        }
+        if (!target || target.state === "retired") {
           warnings.push(`@${handle} is retired`);
           continue;
         }
-        resolvedMentions.push(handle);
+        if (redirected) {
+          warnings.push(`@${handle} retired -> handed off to @${target.id}`);
+        }
+        if (!resolvedSet.has(target.id)) {
+          resolvedSet.add(target.id);
+          resolvedMentions.push(target.id);
+        }
       }
 
       const pres = this.db
@@ -1597,7 +1652,7 @@ export class NestStore {
   private startWakeDelivery(session: SessionRecord, event: EventRecord, epoch: number) {
     const id = this.insertDeliveryTx(event.seq, session.id, "delivering");
     this.db.query("UPDATE deliveries SET attempts = 1 WHERE id = ?").run(id);
-    this.db.query("UPDATE sessions SET wake_turn = 1 WHERE id = ?").run(session.id);
+    this.db.query("UPDATE sessions SET wake_turn = 1, wake_count = wake_count + 1, last_wake_at = ? WHERE id = ?").run(nowIso(), session.id);
     return { session, epoch, event, id };
   }
 
@@ -1620,7 +1675,8 @@ export class NestStore {
     if (!g?.monitor_enabled || g.stopped || g.last_monitor_seq >= g.last_activity_seq || !this.groupIsQuiet(groupId)) return;
     // Probe live transports outside the SQLite write transaction.
     const rows = this.db.query(`SELECT id FROM sessions WHERE group_id = ? AND state = 'idle'
-      AND transport = 'rex' AND mode != 'passive' ORDER BY last_activity_at DESC, rowid DESC`)
+      AND transport = 'rex' AND mode != 'passive'
+      ORDER BY wake_count ASC, last_wake_at ASC, last_activity_at DESC, rowid DESC`)
       .all(groupId) as { id: string }[];
     // Probe every idle peer. A stale idle record may hide active work or an approval wait.
     const remaining: SessionRecord[] = [];

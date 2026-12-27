@@ -141,7 +141,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
     for (const { sessionId, message } of env.delivered) {
       expect(message).toBe(
         `[nest session] id=${sessionId} group=default cli='/usr/local/bin/nest' --as ${sessionId} | ` +
-        'nest ls · nest topics · nest read [--topic ID|--post ID|--all] · nest post "@id msg" --topic ID|--title T (no --topic=new topic; explicit @id only, no @all; delivers on idle) · nest spawn "task" · nest help' +
+        'nest ls · nest topics · nest read [--topic ID|--post ID|--all] · nest post "@id msg" --topic ID|--title T (no --topic=new topic; explicit @id only, no @all; delivers on idle) · nest spawn "task" [--harness H] · nest retire [--handoff @id] · nest help' +
         ` | Task: hello ${sessionId}`,
       );
     }
@@ -749,6 +749,112 @@ test("S2-patched physics: @all warning, retire preserves last_activity_at, harne
     const ret = await req(env, "PATCH", "/api/sessions/lead", { token: env.adminToken, body: { state: "retired" } });
     expect(ret.status).toBe(200);
     expect(env.store.getSession("lead")!.last_activity_at).toBe(beforeRetire);
+  } finally {
+    env.dispatcher.stop(); env.server.stop(true); env.store.close(); rmSync(env.dir, { recursive: true, force: true });
+  }
+});
+
+test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_bytes 413, group brief injection, and rotating all_idle", async () => {
+  const env = await setupEnv();
+  try {
+    // 1. Configure group physics: session_cap=2, max_post_bytes=64, brief
+    const gRes = await req(env, "PATCH", "/api/groups/g32", {
+      token: env.adminToken,
+      body: {
+        session_cap: 2,
+        max_post_bytes: 64,
+        brief: "Read GOAL.md before acting.",
+        monitor_enabled: true,
+      },
+    });
+    expect(gRes.status).toBe(200);
+    const g = gRes.json.group as Record<string, unknown>;
+    expect(g.session_cap).toBe(2);
+    expect(g.max_post_bytes).toBe(64);
+    expect(g.brief).toBe("Read GOAL.md before acting.");
+
+    // 2. Spawn peer1 & peer2; verify group brief + max_post injected into EVERY spawned session
+    const s1 = await req(env, "POST", "/api/sessions/spawn", {
+      token: env.adminToken,
+      body: { id: "peer1", group_id: "g32", harness: "codex", prompt: "init p1" },
+    });
+    expect(s1.status).toBe(201);
+    const t1 = s1.json.token as string;
+    const p1Prompt = env.delivered.find((d) => d.sessionId === "peer1")!.message;
+    expect(p1Prompt).toContain("max_post=64B");
+    expect(p1Prompt).toContain("Brief: Read GOAL.md before acting.");
+
+    const s2 = await req(env, "POST", "/api/sessions/spawn", {
+      token: t1,
+      body: { id: "peer2", prompt: "init p2" },
+    });
+    expect(s2.status).toBe(201);
+    const t2 = s2.json.token as string;
+    const p2Prompt = env.delivered.find((d) => d.sessionId === "peer2")!.message;
+    expect(p2Prompt).toContain("Brief: Read GOAL.md before acting.");
+
+    // 3. Enforce max_post_bytes (UTF-8) with HTTP 413
+    const tooBig = await req(env, "POST", "/api/posts", {
+      token: t1,
+      body: { body: "x".repeat(65) },
+    });
+    expect(tooBig.status).toBe(413);
+    const okPost = await req(env, "POST", "/api/posts", {
+      token: t1,
+      body: { body: "@peer2 ok" },
+    });
+    expect(okPost.status).toBe(201);
+    const topicId = (okPost.json.post as { topic_id: number }).topic_id;
+
+    // 4. Cannot retire another session (403)
+    const forbid = await req(env, "POST", "/api/sessions/peer2/retire", {
+      token: t1,
+      body: { reason: "hijack" },
+    });
+    expect(forbid.status).toBe(403);
+
+    // 5. Managed self-retire with handoff stops session, frees session_cap slot, and redirects @peer1 -> @peer2
+    const selfRet = await req(env, "POST", "/api/sessions/peer1/retire", {
+      token: t1,
+      body: { handoff_to: "@peer2", reason: "done" },
+    });
+    expect(selfRet.status).toBe(200);
+    expect(selfRet.json.handoff_to).toBe("peer2");
+    expect(env.stoppedSessions).toContain("peer1");
+    expect(env.store.getSession("peer1")!.state).toBe("retired");
+    expect(env.store.getSession("peer1")!.handoff_to).toBe("peer2");
+
+    // Slot freed: spawning peer3 now succeeds under cap=2
+    const s3 = await req(env, "POST", "/api/sessions/spawn", {
+      token: t2,
+      body: { id: "peer3", prompt: "fresh worker" },
+    });
+    expect(s3.status).toBe(201);
+    const t3 = s3.json.token as string;
+
+    // Mentioning retired @peer1 redirects to @peer2
+    const redir = await req(env, "POST", "/api/posts", {
+      token: t3,
+      body: { topic_id: topicId, body: "@peer1 ping" },
+    });
+    expect(redir.status).toBe(201);
+    expect(redir.json.delivered_to).toEqual(["peer2"]);
+    expect((redir.json.warnings as string[]).some((w) => w.includes("handed off to @peer2"))).toBe(true);
+
+    // 6. Rotating all_idle: two wakes rotate across peer2 and peer3 instead of hammering one
+    env.store.updateSession("peer2", { state: "working" });
+    env.store.updateSession("peer2", { state: "idle" });
+    const w1 = env.store.claimIdleWake("g32", () => true)!;
+    expect(w1).toBeDefined();
+    env.store.completeDeliveries([w1.id]);
+    env.store.updateSession(w1.session.id, { state: "working" });
+    env.store.updateSession(w1.session.id, { state: "idle" });
+    // Create new non-wake activity on w1.session so last_activity_at favors w1.session again
+    env.store.updateSession(w1.session.id, { state: "working" });
+    env.store.updateSession(w1.session.id, { state: "idle" });
+    const w2 = env.store.claimIdleWake("g32", () => true)!;
+    expect(w2).toBeDefined();
+    expect(w2.session.id).not.toBe(w1.session.id);
   } finally {
     env.dispatcher.stop(); env.server.stop(true); env.store.close(); rmSync(env.dir, { recursive: true, force: true });
   }

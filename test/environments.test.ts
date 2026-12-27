@@ -51,6 +51,7 @@ function makeDummySession(overrides: Partial<SessionRecord>): SessionRecord {
     stop_outcome: null,
     trust_tier: "standard",
     created_by: "human",
+    handoff_to: null,
     last_activity_at: now,
     created_at: now,
     updated_at: now,

@@ -176,6 +176,7 @@ export interface SessionRecord {
   stop_outcome: StopOutcomeKind | null;
   trust_tier: TrustTier;
   created_by: string;
+  handoff_to: string | null;
   last_activity_at: string;
   created_at: string;
   updated_at: string;
@@ -186,6 +187,8 @@ export interface GroupRecord {
   stopped: boolean;
   monitor_enabled: boolean;
   session_cap: number | null;
+  max_post_bytes: number | null;
+  brief: string | null;
   last_activity_seq: number;
   last_monitor_seq: number;
   updated_at: string;

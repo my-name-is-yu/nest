@@ -370,6 +370,17 @@ export function createNestServer(cfg: ServerConfig) {
           }
         }
 
+        const retireMatch = path.match(/^\/api\/sessions\/([^/]+)\/retire$/);
+        if (method === "POST" && retireMatch) {
+          const id = decodeURIComponent(retireMatch[1]);
+          const body = await readJsonBody(req);
+          const res = await cfg.dispatcher.retireSession(id, principal, {
+            handoffTo: body.handoff_to !== undefined ? (body.handoff_to ? String(body.handoff_to) : null) : undefined,
+            reason: body.reason !== undefined ? (body.reason ? String(body.reason) : null) : undefined,
+          });
+          return jsonResp({ ...res, session: publicSession(res.session) });
+        }
+
         const resumeMatch = path.match(/^\/api\/sessions\/([^/]+)\/resume$/);
         if (method === "POST" && resumeMatch) {
           const id = decodeURIComponent(resumeMatch[1]);
@@ -551,10 +562,16 @@ export function createNestServer(cfg: ServerConfig) {
             requireAdmin(principal);
             const body = await readJsonBody(req);
             const keys = Object.keys(body);
-            if (keys.length === 0 || keys.some((k) => k !== "monitor_enabled" && k !== "session_cap")) {
-              throw new HttpError(400, "Expected monitor_enabled (boolean) and/or session_cap (positive integer or null)");
+            const allowedKeys = new Set(["monitor_enabled", "session_cap", "max_post_bytes", "brief"]);
+            if (keys.length === 0 || keys.some((k) => !allowedKeys.has(k))) {
+              throw new HttpError(400, "Expected monitor_enabled, session_cap, max_post_bytes, and/or brief");
             }
-            const patchObj: { monitor_enabled?: boolean; session_cap?: number | null } = {};
+            const patchObj: {
+              monitor_enabled?: boolean;
+              session_cap?: number | null;
+              max_post_bytes?: number | null;
+              brief?: string | null;
+            } = {};
             if ("monitor_enabled" in body) {
               if (typeof body.monitor_enabled !== "boolean") {
                 throw new HttpError(400, "monitor_enabled must be boolean");
@@ -568,6 +585,24 @@ export function createNestServer(cfg: ServerConfig) {
                 patchObj.session_cap = body.session_cap;
               } else {
                 throw new HttpError(400, "session_cap must be a positive integer, 0, or null");
+              }
+            }
+            if ("max_post_bytes" in body) {
+              if (body.max_post_bytes === null || body.max_post_bytes === 0) {
+                patchObj.max_post_bytes = null;
+              } else if (typeof body.max_post_bytes === "number" && Number.isInteger(body.max_post_bytes) && body.max_post_bytes > 0) {
+                patchObj.max_post_bytes = body.max_post_bytes;
+              } else {
+                throw new HttpError(400, "max_post_bytes must be a positive integer, 0, or null");
+              }
+            }
+            if ("brief" in body) {
+              if (body.brief === null) {
+                patchObj.brief = null;
+              } else if (typeof body.brief === "string") {
+                patchObj.brief = body.brief.trim() ? body.brief.trim() : null;
+              } else {
+                throw new HttpError(400, "brief must be a string or null");
               }
             }
             const g = cfg.store.updateGroup(gid, patchObj);
