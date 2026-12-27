@@ -424,11 +424,16 @@ async function main() {
     const qs = new URLSearchParams();
     if (opts.group) qs.set("group", String(opts.group));
     if (opts.host) qs.set("host", String(opts.host));
-    if (opts.all) qs.set("include_retired", "1");
+    if (opts.all) {
+      qs.set("include_retired", "1");
+      qs.set("include_stopped", "1");
+    }
     const d = await api(flags, "GET", `/api/sessions?${qs.toString()}`);
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
     const sessions = (d.sessions as Record<string, unknown>[]) || [];
-    if (sessions.length === 0) return console.log("No sessions registered.");
+    if (sessions.length === 0) {
+      return console.log(opts.all ? "No sessions registered." : "No active sessions (use --all for stopped/retired).");
+    }
     for (const s of sessions) {
       const stateLabel = s.blocked_kind
         ? `${s.state}:${s.blocked_kind}`

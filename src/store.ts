@@ -744,7 +744,12 @@ export class NestStore {
     return row ? this.mapSession(row) : null;
   }
 
-  listSessions(opts?: { group_id?: string; host?: string; include_retired?: boolean }): SessionRecord[] {
+  listSessions(opts?: {
+    group_id?: string;
+    host?: string;
+    include_retired?: boolean;
+    include_stopped?: boolean;
+  }): SessionRecord[] {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
     if (opts?.group_id) {
@@ -757,6 +762,9 @@ export class NestStore {
     }
     if (!opts?.include_retired) {
       clauses.push("state != 'retired'");
+    }
+    if (opts?.include_stopped === false) {
+      clauses.push("state != 'stopped'");
     }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = this.db

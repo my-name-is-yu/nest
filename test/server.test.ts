@@ -141,7 +141,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
     for (const { sessionId, message } of env.delivered) {
       expect(message).toBe(
         `[nest session] id=${sessionId} group=default cli='/usr/local/bin/nest' --as ${sessionId} | ` +
-        'nest ls · nest topics · nest read [--topic ID|--post ID|--all] · nest post "@id msg" --topic ID|--title T (no --topic=new topic; explicit @id only, no @all; delivers on idle) · nest spawn "task" [--harness H] · nest retire [--handoff @id] · nest help' +
+        'nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T (no --topic=new topic; explicit @id only, no @all; delivers on idle) · nest spawn "task" [--harness H] [--cwd DIR] · nest retire [--handoff @id] · nest help' +
         ` | Task: hello ${sessionId}`,
       );
     }
@@ -855,6 +855,21 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
     const w2 = env.store.claimIdleWake("g32", () => true)!;
     expect(w2).toBeDefined();
     expect(w2.session.id).not.toBe(w1.session.id);
+
+    // 7. GET /api/sessions hides stopped and retired sessions by default; include_stopped/include_retired reveal them
+    env.store.updateSession("peer3", { state: "stopped", state_reason: "done" });
+    const lsActive = await req(env, "GET", "/api/sessions?group=g32", { token: t2 });
+    expect(lsActive.status).toBe(200);
+    expect((lsActive.json.sessions as { id: string }[]).map((s) => s.id)).toEqual(["peer2"]);
+
+    const lsWithStopped = await req(env, "GET", "/api/sessions?group=g32&include_stopped=1", { token: t2 });
+    expect((lsWithStopped.json.sessions as { id: string }[]).map((s) => s.id).sort()).toEqual(["peer2", "peer3"]);
+
+    const lsAll = await req(env, "GET", "/api/sessions?group=g32&include_retired=1", { token: t2 });
+    expect((lsAll.json.sessions as { id: string }[]).map((s) => s.id).sort()).toEqual(["peer1", "peer2", "peer3"]);
+
+    // Internal store.listSessions() keeps returning stopped sessions unless include_stopped: false
+    expect(env.store.listSessions({ group_id: "g32" }).map((s) => s.id).sort()).toEqual(["peer2", "peer3"]);
   } finally {
     env.dispatcher.stop(); env.server.stop(true); env.store.close(); rmSync(env.dir, { recursive: true, force: true });
   }

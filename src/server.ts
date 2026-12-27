@@ -230,16 +230,19 @@ export function createNestServer(cfg: ServerConfig) {
         }
 
         if (method === "GET" && path === "/api/sessions") {
-          checkQuery(url.searchParams, ["group", "host", "include_retired"]);
+          checkQuery(url.searchParams, ["group", "host", "include_retired", "include_stopped"]);
           const groupId = url.searchParams.get("group") || undefined;
           const host = url.searchParams.get("host") || undefined;
           const includeRetired = url.searchParams.get("include_retired") === "1";
+          const rawStopped = url.searchParams.get("include_stopped");
+          const includeStopped = rawStopped !== null ? rawStopped === "1" : includeRetired;
           return jsonResp({
             sessions: cfg.store
               .listSessions({
                 group_id: groupId,
                 host,
                 include_retired: includeRetired,
+                include_stopped: includeStopped,
               })
               .map(publicSession),
           });

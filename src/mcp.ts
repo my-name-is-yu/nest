@@ -162,13 +162,14 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "nest_list_sessions",
     title: "List Nest sessions",
-    description: "List registered Nest sessions, optionally filtered by group_id, host, or including retired sessions.",
+    description: "List active Nest sessions by default, optionally filtered by group_id, host, or including stopped/retired sessions.",
     inputSchema: {
       type: "object",
       properties: {
         group_id: { type: "string" },
         host: { type: "string" },
         include_retired: { type: "boolean" },
+        include_stopped: { type: "boolean" },
       },
       additionalProperties: false,
     },
@@ -1500,9 +1501,11 @@ export class NestMcpBridge {
         const groupId = this.optionalString(args, "group_id");
         const host = this.optionalString(args, "host");
         const includeRetired = this.optionalBool(args, "include_retired");
+        const includeStopped = this.optionalBool(args, "include_stopped");
         if (groupId) qs.set("group", groupId);
         if (host) qs.set("host", host);
         if (includeRetired) qs.set("include_retired", "1");
+        if (includeStopped !== undefined) qs.set("include_stopped", includeStopped ? "1" : "0");
         const q = qs.toString();
         return await this.nestFetch("GET", `/api/sessions${q ? `?${q}` : ""}`, token);
       }
