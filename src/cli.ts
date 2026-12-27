@@ -74,7 +74,7 @@ Events & Deliveries (Push):
 Groups, Safety & Monitor:
   group ls
   group show <group_id>
-  group set <group_id> [--monitor-on|--monitor-off]
+  group set <group_id> [--monitor-on|--monitor-off] [--max-sessions N]
   group stop <group_id> [--reason "..."] [--detach]
   group resume <group_id>
   stop-all`;
@@ -651,7 +651,7 @@ async function main() {
     const d = await api(flags, "POST", "/api/sessions/spawn", {
       id: opts.id ? String(opts.id) : undefined,
       prompt,
-      harness: opts.harness ? String(opts.harness) : "codex",
+      harness: opts.harness ? String(opts.harness) : undefined,
       host: opts.host ? String(opts.host) : undefined,
       environment: opts.env ? String(opts.env) : undefined,
       group_id: opts.group ? String(opts.group) : undefined,
@@ -722,11 +722,15 @@ async function main() {
     const post = d.post as Record<string, unknown>;
     const delivered = (d.delivered_to as string[]) || [];
     const held = (d.held_for as string[]) || [];
+    const working = new Set((d.working_targets as string[]) || []);
     const warnings = (d.warnings as string[]) || [];
+    const topicLabel = d.auto_titled_topic ? `NEW topic #${post.topic_id} (auto-titled)` : `topic #${post.topic_id}`;
+    const fmtQueued = delivered.map((h) => (working.has(h) ? `${h}[working]` : h));
     console.log(
-      `posted #${post.id} in topic #${post.topic_id}` +
-        (delivered.length ? ` -> queued: ${delivered.join(", ")}` : "") +
-        (held.length ? ` -> held: ${held.join(", ")}` : ""),
+      `posted #${post.id} in ${topicLabel}` +
+        (fmtQueued.length ? ` -> queued: ${fmtQueued.join(", ")}` : "") +
+        (held.length ? ` -> held: ${held.join(", ")}` : "") +
+        (!fmtQueued.length && !held.length ? " (board-only; no @mentions)" : ""),
     );
     for (const w of warnings) console.error(`warning: ${w}`);
     return;
@@ -764,7 +768,8 @@ async function main() {
       console.log("---");
     }
     if (d.has_more) {
-      console.log(`(more posts available; repeat this read with ${opts.since ? "--since" : "--before"} ${d.cursor})`);
+      const capNote = d.truncated_by_bytes ? "16 KiB byte cap reached — pass --max-bytes N or " : "";
+      console.log(`(more posts available; ${capNote}repeat this read with ${opts.since ? "--since" : "--before"} ${d.cursor})`);
     }
     return;
   }
@@ -839,14 +844,15 @@ async function main() {
 
   if (cmd === "group") {
     const sub = args[0] || "ls";
-    const allowed = sub === "set" ? "monitor-on monitor-off" : sub === "stop" ? "reason detach" : "";
+    const allowed = sub === "set" ? "monitor-on monitor-off max-sessions" : sub === "stop" ? "reason detach" : "";
     const { pos, opts } = parseOpts(args.slice(1), allowed, sub === "ls" || sub === "list" ? 0 : 1);
     if (sub === "ls" || sub === "list") {
       const d = await api(flags, "GET", "/api/groups");
       if (flags.json) return console.log(JSON.stringify(d, null, 2));
       for (const g of (d.groups as Record<string, unknown>[]) || []) {
+        const cap = g.session_cap != null ? ` cap=${g.session_cap}` : "";
         console.log(
-          `${String(g.id).padEnd(16)} stopped=${g.stopped} mon=${g.monitor_enabled ? "on" : "off"}`,
+          `${String(g.id).padEnd(16)} stopped=${g.stopped} mon=${g.monitor_enabled ? "on" : "off"}${cap}`,
         );
       }
       return;
@@ -859,8 +865,16 @@ async function main() {
       return;
     }
     if (sub === "set") {
-      if (Object.keys(opts).length !== 1) throw new Error("Choose --monitor-on or --monitor-off");
-      const patch = { monitor_enabled: Boolean(opts["monitor-on"]) };
+      if (opts["monitor-on"] && opts["monitor-off"]) throw new Error("Choose --monitor-on or --monitor-off");
+      const patch: Record<string, unknown> = {};
+      if (opts["monitor-on"]) patch.monitor_enabled = true;
+      if (opts["monitor-off"]) patch.monitor_enabled = false;
+      if (opts["max-sessions"] !== undefined) {
+        const n = Number(opts["max-sessions"]);
+        if (!Number.isInteger(n) || n < 0) throw new Error("--max-sessions must be a non-negative integer (0 = unlimited)");
+        patch.session_cap = n === 0 ? null : n;
+      }
+      if (Object.keys(patch).length === 0) throw new Error("Specify --monitor-on, --monitor-off, or --max-sessions N");
       const d = await api(flags, "PATCH", `/api/groups/${encodeURIComponent(gid)}`, patch);
       console.log(JSON.stringify(d, null, 2));
       return;

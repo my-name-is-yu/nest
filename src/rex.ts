@@ -1964,7 +1964,7 @@ export class RexRuntime {
       allInterruptKeysFailed = keys.length > 0 && keySuccessCount === 0 && Boolean(interruptError);
     }
 
-    const waitLimit = envConfig?.interrupt_wait_ms ?? 2500;
+    const waitLimit = envConfig?.interrupt_wait_ms ?? 15000;
     if (isNonLocalEnv) {
       if (!remoteStopConfirmed && !allInterruptKeysFailed) {
         const deadline = Date.now() + waitLimit;

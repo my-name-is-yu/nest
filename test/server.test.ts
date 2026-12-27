@@ -141,8 +141,8 @@ describe("Nest HTTP Server & Dispatcher", () => {
     for (const { sessionId, message } of env.delivered) {
       expect(message).toBe(
         `[nest session] id=${sessionId} group=default cli='/usr/local/bin/nest' --as ${sessionId} | ` +
-        'nest ls · nest read [--topic ID | --post ID | --all] · nest post "@id message" [--topic ID] · ' +
-        `nest search "query" [--all | --group ID] · nest spawn "prompt" [--harness NAME] [--model ID] · nest usage · nest help · When useful, find peers and reuse results across permitted groups, share findings on the Board, or delegate independently. | Task: hello ${sessionId}`,
+        'nest ls · nest topics · nest read [--topic ID|--post ID|--all] · nest post "@id msg" --topic ID|--title T (no --topic=new topic; explicit @id only, no @all; delivers on idle) · nest spawn "task" · nest help' +
+        ` | Task: hello ${sessionId}`,
       );
     }
 
@@ -253,7 +253,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
     await env.dispatcher.drainOnce();
     expect(env.delivered.length).toBe(1);
     expect(env.delivered[0].sessionId).toBe("mon");
-    expect(env.delivered[0].message).toBe("The group is idle. Consider its goal and decide whether any work remains or new work is worthwhile. If there is none, finish.");
+    expect(env.delivered[0].message).toBe("[nest event] group.all_idle (one-shot; inspect nest ls / nest read if work remains).");
 
     // Subsequent drains do NOT re-trigger Monitor
     await env.dispatcher.drainOnce();
@@ -696,5 +696,60 @@ test("spawn without Rex fails cleanly without leaving a dead session, and CLI re
     await server.stop(true);
     store.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("S2-patched physics: @all warning, retire preserves last_activity_at, harness inheritance, and opt-in session_cap", async () => {
+  const env = await setupEnv();
+  try {
+    // 1. @all warning & auto_titled_topic & working_targets
+    const s1 = await req(env, "POST", "/api/sessions/spawn", {
+      token: env.adminToken,
+      body: { id: "lead", group_id: "capg", harness: "agy", prompt: "start" },
+    });
+    expect(s1.status).toBe(201);
+    const leadToken = s1.json.token as string;
+    const beforeActivity = env.store.getSession("lead")!.last_activity_at;
+
+    // 2. Harness inheritance: child spawned without --harness inherits parent 'agy'
+    const c1 = await req(env, "POST", "/api/sessions/spawn", {
+      token: leadToken,
+      body: { id: "child1", prompt: "subtask" },
+    });
+    expect(c1.status).toBe(201);
+    expect((c1.json.session as { harness: string }).harness).toBe("agy");
+
+    // 3. Opt-in session_cap enforces 429 on 3rd live session when cap=2
+    const capRes = await req(env, "PATCH", "/api/groups/capg", {
+      token: env.adminToken,
+      body: { session_cap: 2 },
+    });
+    expect(capRes.status).toBe(200);
+    expect((capRes.json.group as { session_cap: number }).session_cap).toBe(2);
+    const c2 = await req(env, "POST", "/api/sessions/spawn", {
+      token: leadToken,
+      body: { id: "child2", prompt: "overflow" },
+    });
+    expect(c2.status).toBe(429);
+
+    // 4. @all warning & working_targets & auto_titled_topic
+    env.store.updateSession("child1", { state: "working" });
+    const postRes = await req(env, "POST", "/api/posts", {
+      token: leadToken,
+      body: { body: "@all @child1 hello" },
+    });
+    expect(postRes.status).toBe(201);
+    expect(postRes.json.auto_titled_topic).toBe(true);
+    expect(postRes.json.working_targets).toEqual(["child1"]);
+    expect((postRes.json.warnings as string[]).some((w) => w.includes("@all"))).toBe(true);
+
+    // 5. Retire preserves last_activity_at
+    const beforeRetire = env.store.getSession("lead")!.last_activity_at;
+    await Bun.sleep(20);
+    const ret = await req(env, "PATCH", "/api/sessions/lead", { token: env.adminToken, body: { state: "retired" } });
+    expect(ret.status).toBe(200);
+    expect(env.store.getSession("lead")!.last_activity_at).toBe(beforeRetire);
+  } finally {
+    env.dispatcher.stop(); env.server.stop(true); env.store.close(); rmSync(env.dir, { recursive: true, force: true });
   }
 });

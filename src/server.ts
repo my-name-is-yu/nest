@@ -301,7 +301,7 @@ export function createNestServer(cfg: ServerConfig) {
           const body = await readJsonBody(req);
           const prompt = String(body.prompt || "").trim();
           if (!prompt) throw new HttpError(400, "prompt is required");
-          const harness = String(body.harness || "codex");
+          const harness = body.harness ? String(body.harness) : undefined;
           const res = await cfg.dispatcher.spawnSession(
             {
               id: body.id ? String(body.id) : undefined,
@@ -550,10 +550,27 @@ export function createNestServer(cfg: ServerConfig) {
           if (method === "PATCH") {
             requireAdmin(principal);
             const body = await readJsonBody(req);
-            if (typeof body.monitor_enabled !== "boolean" || Object.keys(body).length !== 1) {
-              throw new HttpError(400, "Expected only monitor_enabled (boolean)");
+            const keys = Object.keys(body);
+            if (keys.length === 0 || keys.some((k) => k !== "monitor_enabled" && k !== "session_cap")) {
+              throw new HttpError(400, "Expected monitor_enabled (boolean) and/or session_cap (positive integer or null)");
             }
-            const g = cfg.store.updateGroup(gid, { monitor_enabled: body.monitor_enabled });
+            const patchObj: { monitor_enabled?: boolean; session_cap?: number | null } = {};
+            if ("monitor_enabled" in body) {
+              if (typeof body.monitor_enabled !== "boolean") {
+                throw new HttpError(400, "monitor_enabled must be boolean");
+              }
+              patchObj.monitor_enabled = body.monitor_enabled;
+            }
+            if ("session_cap" in body) {
+              if (body.session_cap === null || body.session_cap === 0) {
+                patchObj.session_cap = null;
+              } else if (typeof body.session_cap === "number" && Number.isInteger(body.session_cap) && body.session_cap > 0) {
+                patchObj.session_cap = body.session_cap;
+              } else {
+                throw new HttpError(400, "session_cap must be a positive integer, 0, or null");
+              }
+            }
+            const g = cfg.store.updateGroup(gid, patchObj);
             cfg.dispatcher.scheduleDrain();
             return jsonResp({ group: g });
           }

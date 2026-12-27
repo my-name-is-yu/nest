@@ -26,14 +26,14 @@ export const BUILTIN_ENVIRONMENTS: Record<string, EnvironmentConfig> = {
     kind: "cloud",
     harnesses: ["codex"],
     nest_bin: "/tmp/nest",
-    interrupt_wait_ms: 2500,
+    interrupt_wait_ms: 15000,
     description: "Codex Cloud default container (use cloud:<env_id> for a specific saved environment)",
   },
   remote: {
     name: "remote",
     kind: "remote",
     harnesses: ["agy"],
-    interrupt_wait_ms: 2500,
+    interrupt_wait_ms: 15000,
     description: "Antigravity Remote Agent default project (use remote:<project> for a specific project)",
   },
 };

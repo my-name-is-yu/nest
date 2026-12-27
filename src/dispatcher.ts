@@ -412,6 +412,8 @@ export class Dispatcher {
 
   formatDeliveryPayload(session: SessionRecord, batch: DeliveryRecord[]): string {
     const { context } = this.resolveSessionCliContext(session);
+    const harnessCfg = this.harnesses.get(session.harness);
+    const deferNote = harnessCfg?.working_delivery === "send" ? "" : " queued-until-idle;";
     if (batch.length === 1 && batch[0].event?.type === "session.init") {
       return String(batch[0].event.payload.prompt ?? "");
     }
@@ -422,8 +424,9 @@ export class Dispatcher {
       if (ev.type === "mention") {
         const text = String(p.preview ?? "").replace(/\s+/g, " ");
         const clipped = p.preview_clipped ?? (text.length >= 140);
-        const suffix = clipped ? `… [preview only] nest read --post ${p.post_id}` : "";
-        return `mention post=#${p.post_id} topic=#${p.topic_id} from=${p.from}: ${JSON.stringify(text)}${suffix}`;
+        const suffix = clipped ? `… [truncated; read --post ${p.post_id}]` : "";
+        const at = ev.created_at ? ` at=${ev.created_at.slice(11, 19)}Z` : "";
+        return `mention post=#${p.post_id} topic=#${p.topic_id} from=${p.from}${at}: ${JSON.stringify(text)}${suffix}`;
       }
       if (ev.type === "session.init") {
         return `initial_prompt: ${String(p.prompt ?? "")}`;
@@ -432,7 +435,7 @@ export class Dispatcher {
     });
 
     const summary = parts.join(" | ");
-    return `[nest event] ${summary} (${session.id} ${context})`;
+    return `[nest event] ${summary} (${session.id} ${context};${deferNote} reply --topic ID)`;
   }
 
   async spawnSession(
@@ -447,12 +450,18 @@ export class Dispatcher {
     claim_expires_at?: string;
     blocked_reason?: string;
   }> {
-    const harnessCfg = this.harnesses.get(req.harness);
+    const parentForHarness = principal.sessionId ? this.store.getSession(principal.sessionId) : null;
+    const inheritedHarness =
+      parentForHarness?.harness && this.harnesses.get(parentForHarness.harness)
+        ? parentForHarness.harness
+        : "codex";
+    const requestedHarness = req.harness?.trim() || inheritedHarness;
+    const harnessCfg = this.harnesses.get(requestedHarness);
     if (!harnessCfg) {
       const available = this.harnesses.listPublic().map((h) => h.name).join(", ");
       throw new HttpError(
         400,
-        `Unknown harness "${req.harness}". Configured harnesses: ${available} (edit ${this.paths.harnessesPath} to add new harnesses).`,
+        `Unknown harness "${requestedHarness}". Configured harnesses: ${available} (edit ${this.paths.harnessesPath} to add new harnesses).`,
       );
     }
 
@@ -492,8 +501,18 @@ export class Dispatcher {
     if (parent && this.store.getGroup(parent.group_id)?.stopped) {
       throw new HttpError(429, `Group "${parent.group_id}" is stopped`);
     }
-    if (this.store.ensureGroup(groupId).stopped) {
+    const targetGroup = this.store.ensureGroup(groupId);
+    if (targetGroup.stopped) {
       throw new HttpError(429, `Group "${groupId}" is stopped`);
+    }
+    if (targetGroup.session_cap != null && targetGroup.session_cap > 0) {
+      const active = this.store.countActiveRexSessions(groupId);
+      if (active >= targetGroup.session_cap) {
+        throw new HttpError(
+          429,
+          `Group "${groupId}" reached session cap (${active}/${targetGroup.session_cap})`,
+        );
+      }
     }
 
     const requestedTier = req.trust_tier || (principal.trustTier === "untrusted" ? "untrusted" : "standard");
@@ -544,8 +563,10 @@ export class Dispatcher {
         ? this.store.createSessionClaim(session.id, { envSecret: envCfg.env_secret })
         : null;
     const claimFlag = claimInfo ? ` claim=${claimInfo.code}` : "";
-    const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag} ${cliCtx.context}${claimFlag}`;
-    const help = 'nest ls · nest read [--topic ID | --post ID | --all] · nest post "@id message" [--topic ID] · nest search "query" [--all | --group ID] · nest spawn "prompt" [--harness NAME] [--model ID] · nest usage · nest help · When useful, find peers and reuse results across permitted groups, share findings on the Board, or delegate independently.';
+    const fsFlag = isNonLocalEnv ? " fs=isolated-ephemeral" : "";
+    const deliveryMode = harnessCfg.working_delivery === "send" ? "delivers live" : "delivers on idle";
+    const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag}${fsFlag} ${cliCtx.context}${claimFlag}`;
+    const help = `nest ls · nest topics · nest read [--topic ID|--post ID|--all] · nest post "@id msg" --topic ID|--title T (no --topic=new topic; explicit @id only, no @all; ${deliveryMode}) · nest spawn "task" · nest help`;
     const fullPrompt = `${factualHeader} | ${help} | Task: ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
 
     const signal = this.beginOperation(session.id);

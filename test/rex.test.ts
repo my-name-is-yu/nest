@@ -1524,7 +1524,8 @@ test("mention batches distinguish complete and clipped posts and quote the CLI",
     const message = dispatcher.formatDeliveryPayload(session, batch);
     expect(message).toContain("cli='/a b/it'\\''s/nest' --as worker");
     expect(message).not.toContain(`--post ${full.id}`);
-    expect(message).toContain(`[preview only] nest read --post ${clipped.id}`);
+    expect(message).toContain(`[truncated; read --post ${clipped.id}]`);
+    expect(message).toContain("queued-until-idle; reply --topic ID");
     expect(message).not.toContain("\\ud83d");
   } finally { dispatcher.stop(); store.close(); }
 });

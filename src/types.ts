@@ -185,6 +185,7 @@ export interface GroupRecord {
   id: string;
   stopped: boolean;
   monitor_enabled: boolean;
+  session_cap: number | null;
   last_activity_seq: number;
   last_monitor_seq: number;
   updated_at: string;
@@ -294,7 +295,7 @@ export interface AuthPrincipal {
 export interface SpawnRequest {
   id?: string;
   prompt: string;
-  harness: string;
+  harness?: string;
   host?: string;
   environment?: string;
   group_id?: string;
@@ -315,4 +316,4 @@ export interface DeliverResult {
 }
 
 export const MONITOR_REVALUATION_PROMPT =
-  "The group is idle. Consider its goal and decide whether any work remains or new work is worthwhile. If there is none, finish.";
+  "[nest event] group.all_idle (one-shot; inspect nest ls / nest read if work remains).";

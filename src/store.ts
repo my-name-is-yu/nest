@@ -106,6 +106,7 @@ export class NestStore {
         id TEXT PRIMARY KEY,
         stopped INTEGER NOT NULL DEFAULT 0,
         monitor_enabled INTEGER NOT NULL DEFAULT 0,
+        session_cap INTEGER,
         last_activity_seq INTEGER NOT NULL DEFAULT 0,
         last_monitor_seq INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
@@ -230,6 +231,9 @@ export class NestStore {
     );
     if (!this.db.query("SELECT 1 FROM pragma_table_info('posts') WHERE name='author_trust_tier'").get()) {
       this.db.exec("ALTER TABLE posts ADD COLUMN author_trust_tier TEXT");
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('groups') WHERE name='session_cap'").get()) {
+      this.db.exec("ALTER TABLE groups ADD COLUMN session_cap INTEGER");
     }
     if (!cols.has("wake_turn")) this.db.exec(`ALTER TABLE sessions ADD COLUMN wake_turn INTEGER NOT NULL DEFAULT 0`);
     if (!cols.has("host")) this.db.exec(`ALTER TABLE sessions ADD COLUMN host TEXT NOT NULL DEFAULT 'local'`);
@@ -358,27 +362,40 @@ export class NestStore {
     patch: Partial<{
       stopped: boolean;
       monitor_enabled: boolean;
+      session_cap: number | null;
     }>,
   ): GroupRecord {
     const cur = this.ensureGroup(groupId);
     const now = nowIso();
     const stopped = patch.stopped !== undefined ? (patch.stopped ? 1 : 0) : cur.stopped ? 1 : 0;
     const monEnabled = patch.monitor_enabled ?? cur.monitor_enabled;
+    const sessionCap = patch.session_cap !== undefined ? patch.session_cap : cur.session_cap;
 
     this.db
       .query(
         `UPDATE groups SET
           stopped = ?,
-          monitor_enabled = ?, updated_at = ?
+          monitor_enabled = ?, session_cap = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
         stopped,
         monEnabled ? 1 : 0,
+        sessionCap,
         now,
         groupId,
       );
     return this.getGroup(groupId)!;
+  }
+
+  countActiveRexSessions(groupId: string): number {
+    const r = this.db
+      .query(
+        `SELECT COUNT(*) AS n FROM sessions
+         WHERE group_id = ? AND transport = 'rex' AND state NOT IN ('stopped', 'retired')`,
+      )
+      .get(groupId) as { n: number };
+    return Number(r?.n ?? 0);
   }
 
   stopGroup(groupId: string, reason = "manual"): { group: GroupRecord; cancelled_deliveries: number } {
@@ -417,6 +434,7 @@ export class NestStore {
       id: String(r.id),
       stopped: Boolean(r.stopped),
       monitor_enabled: Boolean(r.monitor_enabled),
+      session_cap: r.session_cap != null ? Number(r.session_cap) : null,
       last_activity_seq: Number(r.last_activity_seq),
       last_monitor_seq: Number(r.last_monitor_seq),
       updated_at: String(r.updated_at),
@@ -803,7 +821,7 @@ export class NestStore {
 
       const activityMoved =
         patch.touch_activity === true ||
-        (patch.state !== undefined && patch.state !== cur.state) ||
+        (patch.state !== undefined && patch.state !== cur.state && patch.state !== "retired") ||
         (patch.description !== undefined && patch.description !== cur.description);
       const nextLastActivityAt = activityMoved ? now : cur.last_activity_at || now;
 
@@ -909,6 +927,8 @@ export class NestStore {
     topic: TopicRecord;
     delivered_to: string[];
     held_for: string[];
+    working_targets: string[];
+    auto_titled_topic: boolean;
     warnings: string[];
   } {
     const body = input.body.trim();
@@ -920,10 +940,15 @@ export class NestStore {
     const now = nowIso();
     const rawMentions = extractMentions(body);
     const warnings: string[] = [];
+    if (/(^|[^a-zA-Z0-9_.-])@all(?![a-zA-Z0-9_.-])/i.test(body)) {
+      warnings.push("@all is reserved and wakes no one (use explicit @handle)");
+    }
     const deliveredTo: string[] = [];
     const heldFor: string[] = [];
+    const workingTargets: string[] = [];
     const emitted: EventRecord[] = [];
     let topicId = input.topic_id;
+    let autoTitledTopic = false;
     let postId = 0;
 
     const tx = this.db.transaction(() => {
@@ -950,6 +975,7 @@ export class NestStore {
       } else {
         topicGroup = requestedGroup ?? authorSession?.group_id ?? "default";
         this.ensureGroup(topicGroup);
+        autoTitledTopic = !input.title?.trim();
         const title = (input.title?.trim() || body.split("\n")[0].slice(0, 80)).trim();
         const res = this.db
           .query(`INSERT INTO topics (group_id, title, author, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`)
@@ -1027,7 +1053,10 @@ export class NestStore {
           : "pending";
         this.insertDeliveryTx(mEv.seq, handle, status);
         if (status === "held") heldFor.push(handle);
-        else deliveredTo.push(handle);
+        else {
+          deliveredTo.push(handle);
+          if (target.state === "working") workingTargets.push(handle);
+        }
       }
     });
 
@@ -1036,7 +1065,15 @@ export class NestStore {
 
     const post = this.getPost(postId)!;
     const topic = this.getTopic(topicId!)!;
-    return { post, topic, delivered_to: deliveredTo, held_for: heldFor, warnings };
+    return {
+      post,
+      topic,
+      delivered_to: deliveredTo,
+      held_for: heldFor,
+      working_targets: workingTargets,
+      auto_titled_topic: autoTitledTopic,
+      warnings,
+    };
   }
 
   getTopic(id: number): TopicRecord | null {
