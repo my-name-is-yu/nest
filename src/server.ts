@@ -57,6 +57,17 @@ function integer(query: URLSearchParams, key: string, min = 1, max = Number.MAX_
   return n;
 }
 
+function assertDescriptionLimit(raw: unknown): void {
+  if (raw === undefined || raw === null) return;
+  const descBytes = Buffer.byteLength(String(raw), "utf8");
+  if (descBytes > 512) {
+    throw new HttpError(
+      413,
+      `Session description (${descBytes} bytes) exceeds 512-byte limit (keep nest update to a concise 1-line status)`,
+    );
+  }
+}
+
 const boardFields = ["session_id", "group", "all", "limit"];
 
 async function readJsonBody(req: Request): Promise<Record<string, unknown>> {
@@ -283,6 +294,7 @@ export function createNestServer(cfg: ServerConfig) {
               throw new HttpError(403, "Use session update for managed sessions");
             }
           }
+          assertDescriptionLimit(body.description);
           const harnessName = String(body.harness || "external");
           const inferredProvider =
             body.provider !== undefined
@@ -325,6 +337,7 @@ export function createNestServer(cfg: ServerConfig) {
           const body = await readJsonBody(req);
           const prompt = String(body.prompt || "").trim();
           if (!prompt) throw new HttpError(400, "prompt is required");
+          assertDescriptionLimit(body.description);
           const harness = body.harness ? String(body.harness) : undefined;
           const res = await cfg.dispatcher.spawnSession(
             {
@@ -358,11 +371,21 @@ export function createNestServer(cfg: ServerConfig) {
               throw new HttpError(403, `Cannot update session "${id}" as "${principal.sessionId}"`);
             }
             const body = await readJsonBody(req);
-            if (principal.kind === "session" && cfg.store.getSession(id)?.mode === "managed") {
-              if (body.rex_session_id !== undefined || body.rex_block_id !== undefined || body.state === "retired") {
-                throw new HttpError(403, "Only an administrator may reassign or retire a managed session");
+            const targetSession = cfg.store.getSession(id);
+            if (principal.kind === "session" && targetSession?.mode === "managed") {
+              if (
+                body.rex_session_id !== undefined ||
+                body.rex_block_id !== undefined ||
+                body.state !== undefined ||
+                body.blocked_kind !== undefined
+              ) {
+                throw new HttpError(
+                  403,
+                  'Managed session state and Rex bindings are runtime-owned; use nest update "status" for description or nest retire to exit',
+                );
               }
             }
+            assertDescriptionLimit(body.description);
             const updated = cfg.store.updateSession(
               id,
               {

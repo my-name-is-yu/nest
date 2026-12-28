@@ -474,11 +474,21 @@ test("spawn inherits group and parent across generations, explicit groups never 
   expect((await req(env, "POST", "/api/sessions/register", {
     token, body: { id: "child-9", mode: "passive", transport: "none" },
   })).status).toBe(403);
-  for (const body of [{ rex_block_id: null }, { rex_session_id: "other" }, { state: "retired" }]) {
+  for (const body of [
+    { rex_block_id: null },
+    { rex_session_id: "other" },
+    { state: "retired" },
+    { state: "working" },
+    { state: "blocked", blocked_kind: "permission" },
+    { blocked_kind: "permission" },
+  ]) {
     expect((await req(env, "PATCH", "/api/sessions/child-9", { token, body })).status).toBe(403);
   }
   expect((await req(env, "PATCH", "/api/sessions/child-9", {
-    token, body: { state: "working", description: "active" },
+    token, body: { description: "x".repeat(513) },
+  })).status).toBe(413);
+  expect((await req(env, "PATCH", "/api/sessions/child-9", {
+    token, body: { description: "active" },
   })).status).toBe(200);
   await env.dispatcher.stopGroup("team");
   expect((await req(env, "POST", "/api/sessions/spawn", {
@@ -802,6 +812,7 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
       body: { body: "x".repeat(65) },
     });
     expect(tooBig.status).toBe(413);
+    expect(String(tooBig.json.error)).toContain("instead of splitting across multiple posts");
     const okPost = await req(env, "POST", "/api/posts", {
       token: t1,
       body: { body: "@peer2 ok" },

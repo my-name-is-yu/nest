@@ -1024,7 +1024,7 @@ export class NestStore {
         if (byteLen > grpCfg.max_post_bytes) {
           throw new HttpError(
             413,
-            `Post body (${byteLen} bytes) exceeds group "${topicGroup}" max_post_bytes (${grpCfg.max_post_bytes} bytes)`,
+            `Post body (${byteLen} bytes) exceeds group "${topicGroup}" max_post_bytes (${grpCfg.max_post_bytes} bytes); put detailed content in files/repo/storage and post a concise summary with paths instead of splitting across multiple posts`,
           );
         }
       }
