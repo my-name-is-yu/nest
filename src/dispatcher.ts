@@ -460,21 +460,6 @@ export class Dispatcher {
     claim_expires_at?: string;
     blocked_reason?: string;
   }> {
-    const parentForHarness = principal.sessionId ? this.store.getSession(principal.sessionId) : null;
-    const inheritedHarness =
-      parentForHarness?.harness && this.harnesses.get(parentForHarness.harness)
-        ? parentForHarness.harness
-        : "codex";
-    const requestedHarness = req.harness?.trim() || inheritedHarness;
-    const harnessCfg = this.harnesses.get(requestedHarness);
-    if (!harnessCfg) {
-      const available = this.harnesses.listPublic().map((h) => h.name).join(", ");
-      throw new HttpError(
-        400,
-        `Unknown harness "${requestedHarness}". Configured harnesses: ${available} (edit ${this.paths.harnessesPath} to add new harnesses).`,
-      );
-    }
-
     const hostName = (req.host || "local").trim().toLowerCase() || "local";
     const hostCfg = this.hosts.get(hostName);
     if (!hostCfg) {
@@ -493,10 +478,51 @@ export class Dispatcher {
         `Unknown environment "${req.environment}". Configured environments: ${availableEnvs} (or cloud:<env_id> / remote:<project>; edit ${this.paths.environmentsPath} to add aliases).`,
       );
     }
-    if (!this.harnesses.supportsEnvironment(harnessCfg, envCfg)) {
+
+    const parentForHarness = principal.sessionId ? this.store.getSession(principal.sessionId) : null;
+    const explicitHarness = req.harness?.trim() || "";
+    const inheritedHarness =
+      parentForHarness?.harness && this.harnesses.get(parentForHarness.harness)
+        ? parentForHarness.harness
+        : "codex";
+    let requestedHarness = explicitHarness || inheritedHarness;
+    let harnessCfg = this.harnesses.get(requestedHarness);
+    if (
+      !explicitHarness &&
+      envCfg.kind !== "local" &&
+      (!harnessCfg || !this.harnesses.supportsEnvironment(harnessCfg, envCfg))
+    ) {
+      const preferredNames = [
+        ...(envCfg.harnesses ?? []),
+        ...this.harnesses.listPublic().map((h) => h.name),
+      ];
+      const compatible = preferredNames
+        .map((name) => this.harnesses.get(name))
+        .find((cfg): cfg is HarnessConfig => Boolean(cfg && this.harnesses.supportsEnvironment(cfg, envCfg)));
+      if (compatible) {
+        requestedHarness = compatible.name;
+        harnessCfg = compatible;
+      }
+    }
+    if (!harnessCfg) {
+      const available = this.harnesses.listPublic().map((h) => h.name).join(", ");
       throw new HttpError(
         400,
-        `Harness "${harnessCfg.name}" does not support environment "${envCfg.name}" (kind=${envCfg.kind}).`,
+        `Unknown harness "${requestedHarness}". Configured harnesses: ${available} (edit ${this.paths.harnessesPath} to add new harnesses).`,
+      );
+    }
+    if (!this.harnesses.supportsEnvironment(harnessCfg, envCfg)) {
+      const compatible = this.harnesses
+        .listPublic()
+        .filter((h) => {
+          const c = this.harnesses.get(h.name);
+          return Boolean(c && this.harnesses.supportsEnvironment(c, envCfg));
+        })
+        .map((h) => h.name);
+      const hint = compatible.length > 0 ? ` Compatible harnesses: ${compatible.join(", ")}.` : "";
+      throw new HttpError(
+        400,
+        `Harness "${harnessCfg.name}" does not support environment "${envCfg.name}" (kind=${envCfg.kind}).${hint}`,
       );
     }
     const environment = envCfg.name;
@@ -575,10 +601,14 @@ export class Dispatcher {
     const claimFlag = claimInfo ? ` claim=${claimInfo.code}` : "";
     const fsFlag = isNonLocalEnv ? " fs=isolated-ephemeral" : "";
     const deliveryMode = harnessCfg.working_delivery === "send" ? "default steer" : "default queue";
-    const capFlag = targetGroup.session_cap != null && targetGroup.session_cap > 0 ? ` cap=${targetGroup.session_cap}` : "";
+    const activePeers = this.store.countActiveRexSessions(groupId);
+    const capFlag =
+      targetGroup.session_cap != null && targetGroup.session_cap > 0
+        ? ` peers=${activePeers}/${targetGroup.session_cap}`
+        : "";
     const maxPostFlag = targetGroup.max_post_bytes != null ? ` max_post=${targetGroup.max_post_bytes}B` : "";
     const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag}${fsFlag}${capFlag}${maxPostFlag} ${cliCtx.context}${claimFlag}`;
-    const help = `nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T [--deliver steer|queue] (no --topic=new topic; explicit @id only, no @all; ${deliveryMode}) · nest spawn "task" [--harness H] [--env E] [--cwd DIR] (spawns an equally capable autonomous peer with a fresh context) · nest retire [--handoff @id] · nest help`;
+    const help = `nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T [--deliver steer|queue] (no --topic=new topic; explicit @id only, no @all; ${deliveryMode}) · nest spawn "task" [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; spawn only when helpful) · nest retire [--handoff @id] · nest help`;
     const briefPart = targetGroup.brief ? ` | Brief: ${targetGroup.brief.replace(/[\r\n]+/g, " ").trim()}` : "";
     const fullPrompt = `${factualHeader} | ${help}${briefPart} | Task: ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
 

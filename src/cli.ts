@@ -433,7 +433,7 @@ async function main() {
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
     const sessions = (d.sessions as Record<string, unknown>[]) || [];
     if (sessions.length === 0) {
-      return console.log(opts.all ? "No sessions registered." : "No active sessions (use --all for stopped/retired).");
+      console.log(opts.all ? "No sessions registered." : "No active sessions (use --all for stopped/retired).");
     }
     for (const s of sessions) {
       const stateLabel = s.blocked_kind
@@ -450,6 +450,20 @@ async function main() {
         `${String(s.id).padEnd(20)} [${stateLabel.padEnd(13)}] host=${hostLabel.padEnd(14)}${envPart} group=${s.group_id} ${s.harness}${provPart}/${s.mode}/${s.transport} active=${s.last_activity_at}${handoffPart}${reasonPart}  ${s.description || ""}`,
       );
     }
+    const cap = d.group_capacity as { group_id: string; active_peers: number; session_cap: number | null } | undefined;
+    const harnesses = Array.isArray(d.harnesses) ? (d.harnesses as string[]).join(", ") : "";
+    const envs = Array.isArray(d.environments) ? (d.environments as string[]).join(", ") : "";
+    const metaParts: string[] = [];
+    if (cap) {
+      metaParts.push(
+        cap.session_cap != null && cap.session_cap > 0
+          ? `group=${cap.group_id} peers=${cap.active_peers}/${cap.session_cap}`
+          : `group=${cap.group_id} peers=${cap.active_peers}`,
+      );
+    }
+    if (harnesses) metaParts.push(`harnesses: ${harnesses}`);
+    if (envs) metaParts.push(`envs: ${envs}`);
+    if (metaParts.length > 0) console.log(metaParts.join(" · "));
     return;
   }
 

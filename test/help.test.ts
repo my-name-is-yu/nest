@@ -31,6 +31,14 @@ test("command help is inert with piped input and -- separates literal text", asy
         bodies.push((await req.json()).body);
         return Response.json({ post: { id: 12, topic_id: 3 }, delivered_to: ["reader"] });
       }
+      if (url.pathname === "/api/sessions") {
+        return Response.json({
+          sessions: [],
+          group_capacity: { group_id: "g1", active_peers: 1, session_cap: 8 },
+          harnesses: ["codex", "agy"],
+          environments: ["local", "cloud"],
+        });
+      }
       return Response.json({
         posts: [{ id: 12, body: "x".repeat(139) + "🚀" }],
         deliveries: [],
@@ -80,6 +88,7 @@ test("command help is inert with piped input and -- separates literal text", asy
     expect((await cli("search", "x")).out).toContain("x… [nest read --post 12]");
     expect((await cli("deliveries", "--after", "9")).out).toContain("--after 12");
     expect(calls.at(-1)?.search).toBe("?after_id=9");
+    expect((await cli("ls")).out).toContain("group=g1 peers=1/8 · harnesses: codex, agy · envs: local, cloud");
   } finally {
     await server.stop(true);
   }

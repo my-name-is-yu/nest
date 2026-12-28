@@ -262,12 +262,12 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "nest_spawn_session",
     title: "Spawn Coding Agent session",
-    description: "Spawn a Coding Agent session on a configured host, harness, and execution environment.",
+    description: "Spawn an equally capable autonomous peer session with a fresh context on a configured host, harness, and execution environment. Parallel peers are explicitly enabled in Nest; spawn only when it improves the outcome.",
     inputSchema: {
       type: "object",
       properties: {
         prompt: { type: "string", minLength: 1, description: "Initial prompt sent to the spawned session." },
-        harness: { type: "string", description: "Harness name (default: codex)." },
+        harness: { type: "string", description: "Harness name (optional; inherits parent harness or auto-selects a harness compatible with the requested environment)." },
         id: { type: "string", description: "Optional unique session handle." },
         host: { type: "string", description: "Target host name (default: local)." },
         environment: { type: "string", description: "Execution environment (e.g. local, cloud, cloud:<id>, remote, remote:<project>)." },
@@ -1579,7 +1579,7 @@ export class NestMcpBridge {
 
       case "nest_spawn_session": {
         const prompt = this.requiredString(args, "prompt");
-        const harness = this.optionalString(args, "harness")?.trim() || "codex";
+        const harness = this.optionalString(args, "harness")?.trim() || undefined;
         const id = this.optionalString(args, "id")?.trim() || undefined;
         const host = this.optionalString(args, "host")?.trim() || undefined;
         const environment = this.optionalString(args, "environment")?.trim() || undefined;
@@ -1593,7 +1593,7 @@ export class NestMcpBridge {
         const identity = await this.ensureActiveParticipant(ctx, meta, reqSid);
         const res = await this.nestFetch("POST", "/api/sessions/spawn", identity.sessionToken, {
           prompt,
-          harness,
+          ...(harness ? { harness } : {}),
           ...(id ? { id } : {}),
           ...(host ? { host } : {}),
           ...(environment ? { environment } : {}),

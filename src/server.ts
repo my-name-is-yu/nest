@@ -237,6 +237,15 @@ export function createNestServer(cfg: ServerConfig) {
           const includeRetired = url.searchParams.get("include_retired") === "1";
           const rawStopped = url.searchParams.get("include_stopped");
           const includeStopped = rawStopped !== null ? rawStopped === "1" : includeRetired;
+          const scopeGroupId =
+            groupId ||
+            (principal.kind === "session" && principal.sessionId
+              ? cfg.store.getSession(principal.sessionId)?.group_id
+              : undefined);
+          const scopeGroup = scopeGroupId ? cfg.store.getGroup(scopeGroupId) : null;
+          const activePeers = scopeGroupId ? cfg.store.countActiveRexSessions(scopeGroupId) : undefined;
+          const harnesses = cfg.dispatcher.harnesses.listPublic().map((h) => h.name);
+          const environments = cfg.dispatcher.environments.listPublic().map((e) => e.name);
           return jsonResp({
             sessions: cfg.store
               .listSessions({
@@ -246,6 +255,17 @@ export function createNestServer(cfg: ServerConfig) {
                 include_stopped: includeStopped,
               })
               .map(publicSession),
+            ...(scopeGroupId
+              ? {
+                  group_capacity: {
+                    group_id: scopeGroupId,
+                    active_peers: activePeers ?? 0,
+                    session_cap: scopeGroup?.session_cap ?? null,
+                  },
+                }
+              : {}),
+            harnesses,
+            environments,
           });
         }
 

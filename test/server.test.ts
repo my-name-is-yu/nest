@@ -141,7 +141,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
     for (const { sessionId, message } of env.delivered) {
       expect(message).toBe(
         `[nest session] id=${sessionId} group=default cli='/usr/local/bin/nest' --as ${sessionId} | ` +
-        'nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T [--deliver steer|queue] (no --topic=new topic; explicit @id only, no @all; default queue) · nest spawn "task" [--harness H] [--env E] [--cwd DIR] (spawns an equally capable autonomous peer with a fresh context) · nest retire [--handoff @id] · nest help' +
+        'nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T [--deliver steer|queue] (no --topic=new topic; explicit @id only, no @all; default queue) · nest spawn "task" [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; spawn only when helpful) · nest retire [--handoff @id] · nest help' +
         ` | Task: hello ${sessionId}`,
       );
     }
@@ -781,8 +781,8 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
     expect(s1.status).toBe(201);
     const t1 = s1.json.token as string;
     const p1Prompt = env.delivered.find((d) => d.sessionId === "peer1")!.message;
-    expect(p1Prompt).toContain("group=g32 cap=2 max_post=64B");
-    expect(p1Prompt).toContain("spawns an equally capable autonomous peer with a fresh context");
+    expect(p1Prompt).toContain("group=g32 peers=1/2 max_post=64B");
+    expect(p1Prompt).toContain("parallel peers enabled; equally capable fresh-context peer; spawn only when helpful");
     expect(p1Prompt).toContain("Brief: Read GOAL.md before acting.");
 
     const s2 = await req(env, "POST", "/api/sessions/spawn", {
@@ -792,6 +792,7 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
     expect(s2.status).toBe(201);
     const t2 = s2.json.token as string;
     const p2Prompt = env.delivered.find((d) => d.sessionId === "peer2")!.message;
+    expect(p2Prompt).toContain("group=g32 peers=2/2 max_post=64B");
     expect(p2Prompt).toContain("Brief: Read GOAL.md before acting.");
 
     // 3. Enforce max_post_bytes (UTF-8) with HTTP 413
@@ -892,6 +893,46 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
 
     // Internal store.listSessions() keeps returning stopped sessions unless include_stopped: false
     expect(env.store.listSessions({ group_id: "g32" }).map((s) => s.id).sort()).toEqual(["peer2", "peer3"]);
+
+    // 9. GET /api/sessions surfaces factual group_capacity, harnesses, and environments
+    expect(lsActive.json.group_capacity).toEqual({
+      group_id: "g32",
+      active_peers: 1,
+      session_cap: 2,
+    });
+    expect(lsActive.json.harnesses as string[]).toContain("codex");
+    expect(lsActive.json.environments as string[]).toContain("cloud");
+
+    // 10. Omitting --harness with --env auto-resolves a compatible harness; explicit mismatch still 400s
+    const agyParent = await req(env, "POST", "/api/sessions/spawn", {
+      token: env.adminToken,
+      body: { id: "agy-parent", group_id: "g-auto", harness: "agy", prompt: "root" },
+    });
+    expect(agyParent.status).toBe(201);
+    const agyTok = agyParent.json.token as string;
+
+    const autoCloud = await req(env, "POST", "/api/sessions/spawn", {
+      token: agyTok,
+      body: { id: "auto-cloud", environment: "cloud", prompt: "cloud worker" },
+    });
+    expect(autoCloud.status).toBe(201);
+    expect((autoCloud.json.session as { harness: string; environment: string }).harness).toBe("codex");
+    expect((autoCloud.json.session as { harness: string; environment: string }).environment).toBe("cloud");
+
+    const codexTok = autoCloud.json.token as string;
+    const autoRemote = await req(env, "POST", "/api/sessions/spawn", {
+      token: codexTok,
+      body: { id: "auto-remote", environment: "remote", prompt: "remote worker" },
+    });
+    expect(autoRemote.status).toBe(201);
+    expect((autoRemote.json.session as { harness: string; environment: string }).harness).toBe("agy");
+
+    const explicitMismatch = await req(env, "POST", "/api/sessions/spawn", {
+      token: agyTok,
+      body: { id: "bad-explicit", harness: "claude", environment: "cloud", prompt: "should fail" },
+    });
+    expect(explicitMismatch.status).toBe(400);
+    expect(String(explicitMismatch.json.error)).toContain("Compatible harnesses: codex");
   } finally {
     env.dispatcher.stop(); env.server.stop(true); env.store.close(); rmSync(env.dir, { recursive: true, force: true });
   }
