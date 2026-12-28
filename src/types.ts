@@ -277,6 +277,9 @@ export interface EventRecord {
 export const DELIVERY_STATUSES = ["pending", "held", "delivering", "delivered", "failed", "cancelled"] as const;
 export type DeliveryStatus = typeof DELIVERY_STATUSES[number];
 
+export const DELIVERY_MODES = ["steer", "queue"] as const;
+export type DeliveryMode = typeof DELIVERY_MODES[number];
+
 export interface DeliveryRecord {
   id: number;
   event_seq: number;

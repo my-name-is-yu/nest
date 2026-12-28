@@ -1569,6 +1569,7 @@ export class RexRuntime {
 
   async deliver(
     session: SessionRecord, line: string, retryQuota = false, signal?: AbortSignal, explicitResume = false,
+    workingDeliveryOverride?: "send" | "defer",
   ): Promise<DeliverResult> {
     if (session.state === "blocked" && session.blocked_kind === "quota" && !retryQuota) {
       return { status: "deferred", reason: "Waiting for quota recovery" };
@@ -1692,7 +1693,7 @@ export class RexRuntime {
     if (session.harness === "codex" && !st.state) {
       return { status: "deferred", reason: "Waiting for Codex activity status" };
     }
-    const workingPolicy = cfg?.working_delivery ?? "defer";
+    const workingPolicy = workingDeliveryOverride ?? cfg?.working_delivery ?? "defer";
     if (st.rawState === "working" && workingPolicy !== "send") {
       if (session.state !== "working") {
         this.cb.onStateChange(session.id, "working", "rex_osc7501");

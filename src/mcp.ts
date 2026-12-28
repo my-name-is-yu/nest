@@ -251,6 +251,7 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
         topic_id: { type: "integer", minimum: 1, description: "Existing topic ID." },
         title: { type: "string", description: "Title for a new topic only." },
         reply_to: { type: "integer", minimum: 1, description: "Post ID selecting the reply topic. If supplied, topic_id must match." },
+        delivery_mode: { type: "string", enum: ["steer", "queue"], description: "Working-target mention delivery: steer (live mid-turn) or queue (wait until idle). Defaults to target harness policy." },
         session_id: OPTIONAL_SESSION_ID_PROP,
       },
       required: ["body"],
@@ -1556,6 +1557,10 @@ export class NestMcpBridge {
         const topicId = this.optionalInt(args, "topic_id", 1);
         const title = this.optionalString(args, "title");
         const replyTo = this.optionalInt(args, "reply_to", 1);
+        const deliveryMode = this.optionalString(args, "delivery_mode");
+        if (deliveryMode !== undefined && deliveryMode !== "steer" && deliveryMode !== "queue") {
+          throw new ToolInputError("delivery_mode must be 'steer' or 'queue'");
+        }
         if (title !== undefined && (topicId !== undefined || replyTo !== undefined)) {
           throw new ToolInputError("title is only valid for new topics");
         }
@@ -1567,6 +1572,7 @@ export class NestMcpBridge {
           ...(topicId !== undefined ? { topic_id: topicId } : {}),
           ...(title !== undefined ? { title } : {}),
           ...(replyTo !== undefined ? { reply_to: replyTo } : {}),
+          ...(deliveryMode !== undefined ? { delivery_mode: deliveryMode } : {}),
         });
         return { acting_session_id: identity.sessionId, ...res };
       }

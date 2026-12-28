@@ -9,7 +9,7 @@ function help(command: string) {
 
 test("command help returns just the selected syntax, including continuations and subcommands", () => {
   expect(help("spawn")).toMatch(/^nest spawn .*--rex-session <label>\]$/);
-  expect(help("post")).toMatch(/^nest post .*--reply-to <post_id>\]$/);
+  expect(help("post")).toMatch(/^nest post .*--deliver steer\|queue\]$/);
   expect(help("list")).toBe(help("ls"));
   expect(help("group").split("\n").every(line => line.startsWith("nest group "))).toBe(true);
 });
@@ -58,7 +58,7 @@ test("command help is inert with piped input and -- separates literal text", asy
     for (const args of [
       ["read", "--topic-id", "1"], ["read", "--topic", "bad"], ["read", "--limit", "201"],
       ["read", "--since", "0", "--before", "3"], ["read", "--post", "12", "--group", "g"],
-      ["read", "--unread"], ["post", "--topic"], ["post", "--reply-to", "0"], ["post", "--group", "--all"],
+      ["read", "--unread"], ["post", "--topic"], ["post", "--reply-to", "0"], ["post", "--deliver", "invalid"], ["post", "--group", "--all"],
       ["post", "--group", "a", "--group", "b"], ["spawn", "--harnes", "wrong"], ["hosts", "--verbose"],
       ["group", "set", "g", "--monitor-on", "--monitor-off"], ["deliveries", "--status", "typo"],
       ["events", "--since", "-1"], ["delivery", "approve", "bad"], ["stop-all", "extra"],

@@ -1,4 +1,4 @@
-import { DELIVERY_STATUSES } from "./types.ts";
+import { DELIVERY_MODES, DELIVERY_STATUSES } from "./types.ts";
 import { preview } from "./preview.ts";
 import { chmodSync, existsSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
@@ -59,7 +59,7 @@ Sessions, Hosts, Harnesses & Provider Usage:
   claim <code> [--out <token_file>] [--env-secret <secret>]
 
 Board (Pull):
-  post [body] [--topic <id> | --title <title>] [--group <id>] [--reply-to <post_id>]
+  post [body] [--topic <id> | --title <title>] [--group <id>] [--reply-to <post_id>] [--deliver steer|queue]
   topics [--group <id> | --all] [--limit N]
   read [--group <id> | --all] [--topic <id>] [--before <id> | --since <id>] [--limit N] [--max-bytes N]
        Latest posts in chronological order. --before loads older posts. --since 0 starts at the beginning.
@@ -128,6 +128,7 @@ const choices: Record<string, readonly string[]> = {
   "blocked-kind": ["permission", "question", "auth", "quota", "error", "other"],
   "trust-tier": ["human", "standard", "untrusted"],
   status: DELIVERY_STATUSES,
+  deliver: DELIVERY_MODES,
 };
 
 function parseOpts(args: string[], allowed: string, maxPos = 0, maxLimit = 200) {
@@ -716,7 +717,7 @@ async function main() {
   }
 
   if (cmd === "post") {
-    const { pos, opts } = parseOpts(args, "topic title group reply-to", Infinity);
+    const { pos, opts } = parseOpts(args, "topic title group reply-to deliver", Infinity);
     if (opts.title && (opts.topic || opts["reply-to"])) throw new Error("--title requires a new topic");
     let body = pos.join(" ").trim();
     if (!body) body = (await readStdinIfPiped()).trim();
@@ -728,6 +729,7 @@ async function main() {
       topic_id: opts.topic ? Number(opts.topic) : undefined,
       title: opts.title ? String(opts.title) : undefined,
       reply_to: opts["reply-to"] ? Number(opts["reply-to"]) : undefined,
+      ...(opts.deliver ? { delivery_mode: String(opts.deliver) } : {}),
     });
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
     const post = d.post as Record<string, unknown>;

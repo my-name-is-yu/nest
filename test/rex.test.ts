@@ -1530,3 +1530,21 @@ test("mention batches distinguish complete and clipped posts and quote the CLI",
     expect(message).not.toContain("\\ud83d");
   } finally { dispatcher.stop(); store.close(); }
 });
+
+test("per-post delivery_mode overrides working_delivery (queue defers on send harness, steer sends on defer harness)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nest-deliver-mode-"));
+  tempDirs.push(dir);
+  const paths = getNestPaths(dir);
+  const store = new NestStore(paths.dbPath);
+  const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:0", "nest", { enableRex: false });
+  try {
+    const { session } = store.registerSession({ id: "w", mode: "managed", transport: "rex", harness: "codex" });
+    store.createPost({ author: "human", author_trust_tier: "human", body: "@w q1", delivery_mode: "queue" });
+    const qBatch = store.listDeliveries({ target_session: "w" });
+    expect(dispatcher.formatDeliveryPayload(session, qBatch)).toContain("queued-until-idle;");
+
+    store.createPost({ author: "human", author_trust_tier: "human", body: "@w s1", delivery_mode: "steer" });
+    const mixedBatch = store.listDeliveries({ target_session: "w" });
+    expect(dispatcher.formatDeliveryPayload(session, mixedBatch)).not.toContain("queued-until-idle;");
+  } finally { dispatcher.stop(); store.close(); }
+});

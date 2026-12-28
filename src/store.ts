@@ -7,6 +7,7 @@ import { constantTimeHexEqual, generateToken, hashToken, shouldHoldDelivery } fr
 import type {
   BlockedKind,
   DeliveryRecord,
+  DeliveryMode,
   DeliveryStatus,
   EventRecord,
   GroupRecord,
@@ -955,6 +956,7 @@ export class NestStore {
     topic_id?: number;
     title?: string;
     reply_to?: number | null;
+    delivery_mode?: DeliveryMode;
   }): {
     post: PostRecord;
     topic: TopicRecord;
@@ -1096,6 +1098,7 @@ export class NestStore {
           topic_id: topicId,
           from: input.author,
           to: handle,
+          ...(input.delivery_mode ? { delivery_mode: input.delivery_mode } : {}),
           ...excerpt,
         });
         emitted.push(mEv);

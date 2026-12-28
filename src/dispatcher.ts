@@ -278,6 +278,13 @@ export class Dispatcher {
 
       const ids = batch.map((d) => d.id);
       const explicitResume = batch.some(d => d.event?.type === "session.resume");
+      const hasSteer = batch.some(d => d.event?.payload?.delivery_mode === "steer");
+      const allQueue = batch.length > 0 && batch.every(d => d.event?.payload?.delivery_mode === "queue");
+      const workingDeliveryOverride: "send" | "defer" | undefined = hasSteer
+        ? "send"
+        : allQueue
+          ? "defer"
+          : undefined;
       const text = this.formatDeliveryPayload(session, batch);
 
       let result: DeliverResult;
@@ -286,7 +293,7 @@ export class Dispatcher {
         if (this.customHandler) {
           result = await this.customHandler.deliver(session, text, batch);
         } else if (session.transport === "rex") {
-          result = await this.rex.deliver(session, text, retryQuota, signal, explicitResume);
+          result = await this.rex.deliver(session, text, retryQuota, signal, explicitResume, workingDeliveryOverride);
         } else {
           result = {
             status: "failed",
@@ -413,7 +420,10 @@ export class Dispatcher {
   formatDeliveryPayload(session: SessionRecord, batch: DeliveryRecord[]): string {
     const { context } = this.resolveSessionCliContext(session);
     const harnessCfg = this.harnesses.get(session.harness);
-    const deferNote = harnessCfg?.working_delivery === "send" ? "" : " queued-until-idle;";
+    const hasSteer = batch.some((d) => d.event?.payload?.delivery_mode === "steer");
+    const allQueue = batch.length > 0 && batch.every((d) => d.event?.payload?.delivery_mode === "queue");
+    const effectiveWorking = hasSteer ? "send" : allQueue ? "defer" : (harnessCfg?.working_delivery ?? "defer");
+    const deferNote = effectiveWorking === "send" ? "" : " queued-until-idle;";
     if (batch.length === 1 && batch[0].event?.type === "session.init") {
       return String(batch[0].event.payload.prompt ?? "");
     }
@@ -564,11 +574,11 @@ export class Dispatcher {
         : null;
     const claimFlag = claimInfo ? ` claim=${claimInfo.code}` : "";
     const fsFlag = isNonLocalEnv ? " fs=isolated-ephemeral" : "";
-    const deliveryMode = harnessCfg.working_delivery === "send" ? "delivers live" : "delivers on idle";
+    const deliveryMode = harnessCfg.working_delivery === "send" ? "default steer" : "default queue";
     const capFlag = targetGroup.session_cap != null && targetGroup.session_cap > 0 ? ` cap=${targetGroup.session_cap}` : "";
     const maxPostFlag = targetGroup.max_post_bytes != null ? ` max_post=${targetGroup.max_post_bytes}B` : "";
     const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag}${fsFlag}${capFlag}${maxPostFlag} ${cliCtx.context}${claimFlag}`;
-    const help = `nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T (no --topic=new topic; explicit @id only, no @all; ${deliveryMode}) · nest spawn "task" [--harness H] [--cwd DIR] (spawns an equally capable autonomous peer with a fresh context) · nest retire [--handoff @id] · nest help`;
+    const help = `nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T [--deliver steer|queue] (no --topic=new topic; explicit @id only, no @all; ${deliveryMode}) · nest spawn "task" [--harness H] [--env E] [--cwd DIR] (spawns an equally capable autonomous peer with a fresh context) · nest retire [--handoff @id] · nest help`;
     const briefPart = targetGroup.brief ? ` | Brief: ${targetGroup.brief.replace(/[\r\n]+/g, " ").trim()}` : "";
     const fullPrompt = `${factualHeader} | ${help}${briefPart} | Task: ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
 

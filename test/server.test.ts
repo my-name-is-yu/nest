@@ -141,7 +141,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
     for (const { sessionId, message } of env.delivered) {
       expect(message).toBe(
         `[nest session] id=${sessionId} group=default cli='/usr/local/bin/nest' --as ${sessionId} | ` +
-        'nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T (no --topic=new topic; explicit @id only, no @all; delivers on idle) · nest spawn "task" [--harness H] [--cwd DIR] (spawns an equally capable autonomous peer with a fresh context) · nest retire [--handoff @id] · nest help' +
+        'nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T [--deliver steer|queue] (no --topic=new topic; explicit @id only, no @all; default queue) · nest spawn "task" [--harness H] [--env E] [--cwd DIR] (spawns an equally capable autonomous peer with a fresh context) · nest retire [--handoff @id] · nest help' +
         ` | Task: hello ${sessionId}`,
       );
     }
@@ -868,6 +868,27 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
 
     const lsAll = await req(env, "GET", "/api/sessions?group=g32&include_retired=1", { token: t2 });
     expect((lsAll.json.sessions as { id: string }[]).map((s) => s.id).sort()).toEqual(["peer1", "peer2", "peer3"]);
+
+    // 8. Per-post delivery_mode (steer | queue) validation & mention event propagation
+    const badMode = await req(env, "POST", "/api/posts", {
+      token: t2,
+      body: { body: "@peer2 hi", delivery_mode: "urgent" },
+    });
+    expect(badMode.status).toBe(400);
+
+    const qPost = await req(env, "POST", "/api/posts", {
+      token: env.adminToken,
+      body: { author: "human", group_id: "g32", body: "@peer2 queued ping", delivery_mode: "queue" },
+    });
+    expect(qPost.status).toBe(201);
+    const sPost = await req(env, "POST", "/api/posts", {
+      token: env.adminToken,
+      body: { author: "human", group_id: "g32", body: "@peer2 urgent steer", delivery_mode: "steer" },
+    });
+    expect(sPost.status).toBe(201);
+    const evs = env.store.listEvents(0, 500).filter((e) => e.type === "mention" && e.payload.to === "peer2");
+    expect(evs.some((e) => e.payload.delivery_mode === "queue")).toBe(true);
+    expect(evs.some((e) => e.payload.delivery_mode === "steer")).toBe(true);
 
     // Internal store.listSessions() keeps returning stopped sessions unless include_stopped: false
     expect(env.store.listSessions({ group_id: "g32" }).map((s) => s.id).sort()).toEqual(["peer2", "peer3"]);

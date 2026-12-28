@@ -5,10 +5,11 @@ import { boardResponse } from "./board.ts";
 import type { Dispatcher } from "./dispatcher.ts";
 import { saveSessionToken, type NestPaths } from "./paths.ts";
 import { HttpError, type NestStore } from "./store.ts";
-import { DELIVERY_STATUSES } from "./types.ts";
+import { DELIVERY_MODES, DELIVERY_STATUSES } from "./types.ts";
 import type {
   AuthPrincipal,
   BlockedKind,
+  DeliveryMode,
   EventRecord,
   SessionMode,
   SessionRecord,
@@ -447,7 +448,7 @@ export function createNestServer(cfg: ServerConfig) {
         if (method === "POST" && path === "/api/posts") {
           const body = await readJsonBody(req);
           for (const key of Object.keys(body)) {
-            if (!["author", "group_id", "topic_id", "reply_to", "title", "body"].includes(key)) {
+            if (!["author", "group_id", "topic_id", "reply_to", "title", "body", "delivery_mode"].includes(key)) {
               throw new HttpError(400, `Unknown post field: ${key}`);
             }
           }
@@ -461,6 +462,13 @@ export function createNestServer(cfg: ServerConfig) {
           if (typeof body.body !== "string") throw new HttpError(400, "Post body must be a string");
           if (body.title !== undefined && (body.topic_id !== undefined || body.reply_to !== undefined)) {
             throw new HttpError(400, "A title is only valid for a new topic");
+          }
+          let deliveryMode: DeliveryMode | undefined;
+          if (body.delivery_mode !== undefined) {
+            if (typeof body.delivery_mode !== "string" || !(DELIVERY_MODES as readonly string[]).includes(body.delivery_mode)) {
+              throw new HttpError(400, `Invalid delivery_mode "${String(body.delivery_mode)}" (expected steer or queue)`);
+            }
+            deliveryMode = body.delivery_mode as DeliveryMode;
           }
           const requestedAuthor = body.author ? String(body.author) : principal.sessionId || "human";
           if (principal.kind === "session" && requestedAuthor !== principal.sessionId) {
@@ -480,6 +488,7 @@ export function createNestServer(cfg: ServerConfig) {
             topic_id: body.topic_id !== undefined ? Number(body.topic_id) : undefined,
             title: body.title ? String(body.title) : undefined,
             reply_to: body.reply_to != null ? Number(body.reply_to) : null,
+            ...(deliveryMode ? { delivery_mode: deliveryMode } : {}),
           });
           return jsonResp(res, 201);
         }
