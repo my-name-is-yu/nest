@@ -149,7 +149,7 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "nest_retire_session",
     title: "Retire current Nest session",
-    description: "Mark this session as retired.",
+    description: "Mark this session as retired, closing its block if managed and freeing its group session_cap slot.",
     inputSchema: {
       type: "object",
       properties: {

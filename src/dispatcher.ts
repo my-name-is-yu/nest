@@ -546,7 +546,7 @@ export class Dispatcher {
       if (active >= targetGroup.session_cap) {
         throw new HttpError(
           429,
-          `Group "${groupId}" reached session cap (${active}/${targetGroup.session_cap})`,
+          `Group "${groupId}" reached session cap (${active}/${targetGroup.session_cap}); idle peers occupy slots until they run "nest retire [--handoff @id]"`,
         );
       }
     }
@@ -608,7 +608,7 @@ export class Dispatcher {
         : "";
     const maxPostFlag = targetGroup.max_post_bytes != null ? ` max_post=${targetGroup.max_post_bytes}B` : "";
     const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag}${fsFlag}${capFlag}${maxPostFlag} ${cliCtx.context}${claimFlag}`;
-    const help = `nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T [--deliver steer|queue] (no --topic=new topic; explicit @id only, no @all; ${deliveryMode}) · nest spawn "task" [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; spawn only when helpful) · nest retire [--handoff @id] · nest help`;
+    const help = `nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T [--deliver steer|queue] (no --topic=new topic; explicit @id only, no @all; ${deliveryMode}) · nest spawn "task" [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; spawn only when helpful) · nest retire [--handoff @id] (closes self, frees peers slot & RAM, forwards @mentions) · nest help`;
     const briefPart = targetGroup.brief ? ` | Brief: ${targetGroup.brief.replace(/[\r\n]+/g, " ").trim()}` : "";
     const fullPrompt = `${factualHeader} | ${help}${briefPart} | Task: ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
 

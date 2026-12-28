@@ -141,7 +141,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
     for (const { sessionId, message } of env.delivered) {
       expect(message).toBe(
         `[nest session] id=${sessionId} group=default cli='/usr/local/bin/nest' --as ${sessionId} | ` +
-        'nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T [--deliver steer|queue] (no --topic=new topic; explicit @id only, no @all; default queue) · nest spawn "task" [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; spawn only when helpful) · nest retire [--handoff @id] · nest help' +
+        'nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T [--deliver steer|queue] (no --topic=new topic; explicit @id only, no @all; default queue) · nest spawn "task" [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; spawn only when helpful) · nest retire [--handoff @id] (closes self, frees peers slot & RAM, forwards @mentions) · nest help' +
         ` | Task: hello ${sessionId}`,
       );
     }
@@ -783,6 +783,7 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
     const p1Prompt = env.delivered.find((d) => d.sessionId === "peer1")!.message;
     expect(p1Prompt).toContain("group=g32 peers=1/2 max_post=64B");
     expect(p1Prompt).toContain("parallel peers enabled; equally capable fresh-context peer; spawn only when helpful");
+    expect(p1Prompt).toContain("closes self, frees peers slot & RAM, forwards @mentions");
     expect(p1Prompt).toContain("Brief: Read GOAL.md before acting.");
 
     const s2 = await req(env, "POST", "/api/sessions/spawn", {
