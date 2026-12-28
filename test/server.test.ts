@@ -141,7 +141,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
     for (const { sessionId, message } of env.delivered) {
       expect(message).toBe(
         `[nest session] id=${sessionId} group=default cli='/usr/local/bin/nest' --as ${sessionId} | ` +
-        'nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T (no --topic=new topic; explicit @id only, no @all; delivers on idle) · nest spawn "task" [--harness H] [--cwd DIR] · nest retire [--handoff @id] · nest help' +
+        'nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T (no --topic=new topic; explicit @id only, no @all; delivers on idle) · nest spawn "task" [--harness H] [--cwd DIR] (spawns an equally capable autonomous peer with a fresh context) · nest retire [--handoff @id] · nest help' +
         ` | Task: hello ${sessionId}`,
       );
     }
@@ -781,7 +781,8 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
     expect(s1.status).toBe(201);
     const t1 = s1.json.token as string;
     const p1Prompt = env.delivered.find((d) => d.sessionId === "peer1")!.message;
-    expect(p1Prompt).toContain("max_post=64B");
+    expect(p1Prompt).toContain("group=g32 cap=2 max_post=64B");
+    expect(p1Prompt).toContain("spawns an equally capable autonomous peer with a fresh context");
     expect(p1Prompt).toContain("Brief: Read GOAL.md before acting.");
 
     const s2 = await req(env, "POST", "/api/sessions/spawn", {

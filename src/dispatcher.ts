@@ -565,9 +565,10 @@ export class Dispatcher {
     const claimFlag = claimInfo ? ` claim=${claimInfo.code}` : "";
     const fsFlag = isNonLocalEnv ? " fs=isolated-ephemeral" : "";
     const deliveryMode = harnessCfg.working_delivery === "send" ? "delivers live" : "delivers on idle";
+    const capFlag = targetGroup.session_cap != null && targetGroup.session_cap > 0 ? ` cap=${targetGroup.session_cap}` : "";
     const maxPostFlag = targetGroup.max_post_bytes != null ? ` max_post=${targetGroup.max_post_bytes}B` : "";
-    const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag}${fsFlag}${maxPostFlag} ${cliCtx.context}${claimFlag}`;
-    const help = `nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T (no --topic=new topic; explicit @id only, no @all; ${deliveryMode}) · nest spawn "task" [--harness H] [--cwd DIR] · nest retire [--handoff @id] · nest help`;
+    const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag}${fsFlag}${capFlag}${maxPostFlag} ${cliCtx.context}${claimFlag}`;
+    const help = `nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T (no --topic=new topic; explicit @id only, no @all; ${deliveryMode}) · nest spawn "task" [--harness H] [--cwd DIR] (spawns an equally capable autonomous peer with a fresh context) · nest retire [--handoff @id] · nest help`;
     const briefPart = targetGroup.brief ? ` | Brief: ${targetGroup.brief.replace(/[\r\n]+/g, " ").trim()}` : "";
     const fullPrompt = `${factualHeader} | ${help}${briefPart} | Task: ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
 
