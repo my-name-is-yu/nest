@@ -6,11 +6,17 @@ export type HostStatus = "online" | "offline";
 export type EnvironmentKind = "local" | "cloud" | "remote";
 export type StopOutcomeKind =
   | "stopped"
+  | "hibernated"
   | "detached"
   | "stop_unconfirmed"
   | "status_unavailable"
   | "stop_failed";
 export type TrustTier = "human" | "standard" | "untrusted";
+
+export const POST_KINDS = ["note", "finding", "falsification", "question", "artifact"] as const;
+export type PostKind = typeof POST_KINDS[number];
+export type IdleIntent = "parked";
+export type WatchKind = "topic" | "tag";
 
 export type SessionStopResult =
   | { session_id: string; outcome: "stopped" }
@@ -177,6 +183,10 @@ export interface SessionRecord {
   trust_tier: TrustTier;
   created_by: string;
   handoff_to: string | null;
+  idle_intent?: IdleIntent | null;
+  last_read_post_id?: number;
+  work_epoch_seq?: number;
+  checkpoint_epoch_seq?: number;
   last_activity_at: string;
   created_at: string;
   updated_at: string;
@@ -189,6 +199,7 @@ export interface GroupRecord {
   session_cap: number | null;
   max_post_bytes: number | null;
   brief: string | null;
+  default_env: string | null;
   last_activity_seq: number;
   last_monitor_seq: number;
   updated_at: string;
@@ -260,9 +271,44 @@ export interface PostRecord {
   topic_title?: string;
   author: string;
   body: string;
+  kind?: PostKind;
+  tags?: string[];
+  refs?: number[];
   reply_to: number | null;
   mentions: string[];
   created_at: string;
+}
+
+export interface SessionWatchRecord {
+  session_id: string;
+  group_id: string;
+  kind: WatchKind;
+  target: string;
+  latched_post_id: number | null;
+  created_at: string;
+}
+
+export interface ArtifactRecord {
+  id: number;
+  group_id: string;
+  logical_path: string;
+  rev: number;
+  sha256: string;
+  size_bytes: number;
+  author: string;
+  topic_id: number | null;
+  summary: string;
+  blob_relpath: string;
+  created_at: string;
+}
+
+export interface SwarmStatus {
+  active_peers: number;
+  working_peers: number;
+  idle_peers: number;
+  session_cap: number | null;
+  unread_watched: number;
+  frontier_count: number;
 }
 
 export interface EventRecord {
@@ -310,6 +356,8 @@ export interface SpawnRequest {
   description?: string;
   trust_tier?: TrustTier;
   rex_session?: string;
+  topics?: number[];
+  watch_tags?: string[];
 }
 
 export interface DeliverResult {
@@ -323,3 +371,6 @@ export interface DeliverResult {
 
 export const MONITOR_REVALUATION_PROMPT =
   "[nest event] group.all_idle (one-shot; inspect nest ls / nest read if work remains).";
+
+export const SESSION_CHECKPOINT_PROMPT =
+  "[nest event] session.checkpoint (one-shot unparked idle check; inspect nest read --unread / nest frontier, queue follow-up via nest next, park intentionally via nest wait, or retire via nest retire).";

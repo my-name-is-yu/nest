@@ -1,16 +1,19 @@
 import { spawnSync } from "node:child_process";
-import { resolve } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
+import { closeSync, mkdirSync, openSync, unlinkSync, writeSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { canActAs, constantTimeHexEqual, hashToken } from "./auth.ts";
 import { boardResponse } from "./board.ts";
 import type { Dispatcher } from "./dispatcher.ts";
 import { saveSessionToken, type NestPaths } from "./paths.ts";
-import { HttpError, type NestStore } from "./store.ts";
-import { DELIVERY_MODES, DELIVERY_STATUSES } from "./types.ts";
+import { HttpError, resolveMaxArtifactBytes, type NestStore } from "./store.ts";
+import { DELIVERY_MODES, DELIVERY_STATUSES, POST_KINDS } from "./types.ts";
 import type {
   AuthPrincipal,
   BlockedKind,
   DeliveryMode,
   EventRecord,
+  PostKind,
   SessionMode,
   SessionRecord,
   SessionState,
@@ -69,6 +72,90 @@ function assertDescriptionLimit(raw: unknown): void {
 }
 
 const boardFields = ["session_id", "group", "all", "limit"];
+
+function parseIntListField(raw: unknown, fieldName: string): number[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) throw new HttpError(400, `${fieldName} must be an array of positive integers`);
+  return raw.map((item) => {
+    if (typeof item !== "number" || !Number.isSafeInteger(item) || item < 1) {
+      throw new HttpError(400, `${fieldName} entries must be positive integers`);
+    }
+    return item;
+  });
+}
+
+function parseStringListField(raw: unknown, fieldName: string): string[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) throw new HttpError(400, `${fieldName} must be an array of strings`);
+  return raw.map((item) => {
+    if (typeof item !== "string" || !item.trim()) {
+      throw new HttpError(400, `${fieldName} entries must be non-empty strings`);
+    }
+    return item.trim();
+  });
+}
+
+function renderBootstrapScript(defaultBaseUrl: string): string {
+  const safeDefault = "'" + defaultBaseUrl.replace(/'/g, "'\\''") + "'";
+  return `#!/bin/sh
+set -eu
+CLAIM_CODE="\${1:-}"
+ENV_SECRET="\${2:-\${NEST_ENV_SECRET:-}}"
+if [ -z "$CLAIM_CODE" ]; then
+  echo "usage: sh -s -- <claim_code> [env_secret]" >&2
+  exit 1
+fi
+DEFAULT_BASE_URL=${safeDefault}
+BASE_URL="\${NEST_URL:-\$DEFAULT_BASE_URL}"
+BASE_URL="\${BASE_URL%/}"
+TMP_DIR="\${NEST_BOOTSTRAP_DIR:-/tmp}"
+TOKEN_FILE="$TMP_DIR/.nest-claim-token"
+MJS_FILE="$TMP_DIR/nest.mjs"
+BIN_FILE="$TMP_DIR/nest"
+umask 077
+PAYLOAD="$(CLAIM_CODE="$CLAIM_CODE" node -e 'process.stdout.write(JSON.stringify({code:process.env.CLAIM_CODE}))')"
+if [ -n "$ENV_SECRET" ]; then
+  CLAIM_RESP="$(curl -fsSL -X POST -H "Content-Type: application/json" -H "X-Nest-Env-Secret: $ENV_SECRET" --data "$PAYLOAD" "$BASE_URL/api/auth/claim")"
+else
+  CLAIM_RESP="$(curl -fsSL -X POST -H "Content-Type: application/json" --data "$PAYLOAD" "$BASE_URL/api/auth/claim")"
+fi
+SID="$(CLAIM_RESP="$CLAIM_RESP" TOKEN_FILE="$TOKEN_FILE" node -e '
+  const fs = require("node:fs");
+  const d = JSON.parse(process.env.CLAIM_RESP || "{}");
+  if (!d.session_id || !d.token) {
+    process.stderr.write("Invalid claim response\\n");
+    process.exit(1);
+  }
+  fs.writeFileSync(process.env.TOKEN_FILE, String(d.token) + "\\n", { mode: 0o600 });
+  process.stdout.write(String(d.session_id));
+')"
+chmod 600 "$TOKEN_FILE"
+TOKEN="$(cat "$TOKEN_FILE")"
+curl -fsSL -H "Authorization: Bearer $TOKEN" "$BASE_URL/cli/nest.mjs" -o "$MJS_FILE"
+chmod 600 "$MJS_FILE"
+BASE_URL="$BASE_URL" SID="$SID" TOKEN_FILE="$TOKEN_FILE" MJS_FILE="$MJS_FILE" BIN_FILE="$BIN_FILE" node -e '
+  const fs = require("node:fs");
+  const q = (s) => "\\x27" + String(s).replace(/\\x27/g, "\\x27\\\\\\x27\\x27") + "\\x27";
+  const lines = [
+    "#!/bin/sh",
+    "set -eu",
+    "export NEST_URL=" + q(process.env.BASE_URL),
+    "export NEST_SESSION_ID=" + q(process.env.SID),
+    "SID=\\"$NEST_SESSION_ID\\"",
+    "export NEST_TOKEN=\\"$(cat " + q(process.env.TOKEN_FILE) + ")\\"",
+    "export NODE_USE_ENV_PROXY=1",
+    "case \\" $* \\" in",
+    "  *\\" --as \\"*) exec node " + q(process.env.MJS_FILE) + " \\"$@\\" ;;",
+    "  *) exec node " + q(process.env.MJS_FILE) + " --as \\"$SID\\" \\"$@\\" ;;",
+    "esac",
+    ""
+  ];
+  fs.writeFileSync(process.env.BIN_FILE, lines.join("\\n"), { mode: 0o700 });
+'
+chmod 700 "$BIN_FILE"
+echo "bootstrapped nest session=$SID cli=$BIN_FILE url=$BASE_URL"
+`;
+}
 
 async function readJsonBody(req: Request): Promise<Record<string, unknown>> {
   const text = await req.text();
@@ -149,10 +236,22 @@ export function createNestServer(cfg: ServerConfig) {
     }
   }
 
+  function withInboxHint<T extends Record<string, unknown>>(principal: AuthPrincipal, payload: T): T & { inbox_pending?: number } {
+    if (principal.kind === "session" && principal.sessionId) {
+      return {
+        ...payload,
+        inbox_pending: cfg.store.countPendingInboxNotifications(principal.sessionId),
+      };
+    }
+    return payload;
+  }
+
+  const maxRequestBodySize = Math.max(134_217_728, resolveMaxArtifactBytes() + 1_048_576);
   const server = Bun.serve({
     hostname: cfg.host,
     port: cfg.port,
     idleTimeout: 120,
+    maxRequestBodySize,
     fetch: async (req: Request, listener): Promise<Response> => {
       const url = new URL(req.url);
       const path = url.pathname;
@@ -183,6 +282,22 @@ export function createNestServer(cfg: ServerConfig) {
             group_id: session.group_id,
             trust_tier: session.trust_tier,
             token,
+          });
+        }
+
+        if (method === "GET" && path === "/cli/bootstrap") {
+          checkQuery(url.searchParams, ["url"]);
+          const rawUrl = url.searchParams.get("url")?.trim() || `${url.protocol}//${url.host}`;
+          const cleanBaseUrl = rawUrl.replace(/\/+$/, "");
+          if (!/^https?:\/\/[A-Za-z0-9._~:/?#\[\]@!&()*+,;=%-]+$/.test(cleanBaseUrl)) {
+            throw new HttpError(400, "Invalid bootstrap url parameter");
+          }
+          return new Response(renderBootstrapScript(cleanBaseUrl), {
+            status: 200,
+            headers: {
+              "Content-Type": "text/x-shellscript; charset=utf-8",
+              "Cache-Control": "no-store",
+            },
           });
         }
 
@@ -242,8 +357,15 @@ export function createNestServer(cfg: ServerConfig) {
         }
 
         if (method === "GET" && path === "/api/sessions") {
-          checkQuery(url.searchParams, ["group", "host", "include_retired", "include_stopped"]);
+          checkQuery(url.searchParams, ["group", "host", "include_retired", "include_stopped", "all_groups"]);
           const groupId = url.searchParams.get("group") || undefined;
+          const allGroups = url.searchParams.get("all_groups") === "1";
+          if (url.searchParams.has("all_groups") && !allGroups) {
+            throw new HttpError(400, "Use all_groups=1 for all groups");
+          }
+          if (allGroups && groupId) {
+            throw new HttpError(400, "Choose group or all_groups=1");
+          }
           const host = url.searchParams.get("host") || undefined;
           const includeRetired = url.searchParams.get("include_retired") === "1";
           const rawStopped = url.searchParams.get("include_stopped");
@@ -253,14 +375,15 @@ export function createNestServer(cfg: ServerConfig) {
             (principal.kind === "session" && principal.sessionId
               ? cfg.store.getSession(principal.sessionId)?.group_id
               : undefined);
+          const filterGroupId = allGroups ? undefined : (groupId || scopeGroupId);
           const scopeGroup = scopeGroupId ? cfg.store.getGroup(scopeGroupId) : null;
           const activePeers = scopeGroupId ? cfg.store.countActiveRexSessions(scopeGroupId) : undefined;
           const harnesses = cfg.dispatcher.harnesses.listPublic().map((h) => h.name);
           const environments = cfg.dispatcher.environments.listPublic().map((e) => e.name);
-          return jsonResp({
+          return jsonResp(withInboxHint(principal, {
             sessions: cfg.store
               .listSessions({
-                group_id: groupId,
+                group_id: filterGroupId,
                 host,
                 include_retired: includeRetired,
                 include_stopped: includeStopped,
@@ -277,7 +400,7 @@ export function createNestServer(cfg: ServerConfig) {
               : {}),
             harnesses,
             environments,
-          });
+          }));
         }
 
         if (method === "POST" && path === "/api/sessions/register") {
@@ -339,6 +462,8 @@ export function createNestServer(cfg: ServerConfig) {
           if (!prompt) throw new HttpError(400, "prompt is required");
           assertDescriptionLimit(body.description);
           const harness = body.harness ? String(body.harness) : undefined;
+          const topics = parseIntListField(body.topics, "topics");
+          const watchTags = parseStringListField(body.watch_tags, "watch_tags");
           const res = await cfg.dispatcher.spawnSession(
             {
               id: body.id ? String(body.id) : undefined,
@@ -349,9 +474,11 @@ export function createNestServer(cfg: ServerConfig) {
               group_id: body.group_id ? String(body.group_id) : undefined,
               cwd: body.cwd ? String(body.cwd) : undefined,
               model: body.model ? String(body.model) : undefined,
-              description: body.description ? String(body.description) : undefined,
+              description: body.description !== undefined ? String(body.description) : undefined,
               trust_tier: body.trust_tier as TrustTier | undefined,
               rex_session: body.rex_session ? String(body.rex_session) : undefined,
+              ...(topics ? { topics } : {}),
+              ...(watchTags ? { watch_tags: watchTags } : {}),
             },
             principal,
           );
@@ -413,7 +540,102 @@ export function createNestServer(cfg: ServerConfig) {
               principal.sessionId || "human",
             );
             if (updated.rex_session_id) cfg.dispatcher.rex.watchSession(updated.rex_session_id, updated.host);
-            return jsonResp({ session: publicSession(updated) });
+            return jsonResp(withInboxHint(principal, { session: publicSession(updated) }));
+          }
+        }
+
+        const nextMatch = path.match(/^\/api\/sessions\/([^/]+)\/next$/);
+        if (method === "POST" && nextMatch) {
+          const id = decodeURIComponent(nextMatch[1]);
+          if (!canActAs(principal, id)) {
+            throw new HttpError(403, `Cannot queue next turn for session "${id}" as "${principal.sessionId}"`);
+          }
+          const body = await readJsonBody(req);
+          if (typeof body.agenda !== "string" || !body.agenda.trim()) {
+            throw new HttpError(400, "agenda is required");
+          }
+          const res = cfg.store.enqueueSessionNext(
+            id,
+            body.agenda,
+            principal.sessionId || "human",
+            principal.trustTier,
+          );
+          return jsonResp({
+            session: publicSession(res.session),
+            replaced: res.replaced,
+            event_seq: res.event.seq,
+          });
+        }
+
+        const waitMatch = path.match(/^\/api\/sessions\/([^/]+)\/wait$/);
+        if (method === "POST" && waitMatch) {
+          const id = decodeURIComponent(waitMatch[1]);
+          if (!canActAs(principal, id)) {
+            throw new HttpError(403, `Cannot park session "${id}" as "${principal.sessionId}"`);
+          }
+          const body = await readJsonBody(req);
+          const topics = parseIntListField(body.topics, "topics");
+          const tags = parseStringListField(body.tags ?? body.watch_tags, "tags");
+          const res = cfg.store.parkSessionWait(id, {
+            reason: body.reason !== undefined ? (body.reason === null ? null : String(body.reason)) : undefined,
+            topics,
+            tags,
+            group_id: body.group_id ? String(body.group_id) : undefined,
+          });
+          return jsonResp({
+            session: publicSession(res.session),
+            watches: res.watches,
+          });
+        }
+
+        const watchesMatch = path.match(/^\/api\/sessions\/([^/]+)\/watches$/);
+        if (watchesMatch) {
+          const id = decodeURIComponent(watchesMatch[1]);
+          if (!canActAs(principal, id)) {
+            throw new HttpError(403, `Cannot manage watches for session "${id}" as "${principal.sessionId}"`);
+          }
+          if (method === "GET") {
+            checkQuery(url.searchParams, ["group"]);
+            const groupId = url.searchParams.get("group")?.trim() || undefined;
+            if (!cfg.store.getSession(id)) throw new HttpError(404, `Session "${id}" not found`);
+            return jsonResp({
+              session_id: id,
+              watches: cfg.store.listSessionWatches(id, groupId),
+            });
+          }
+          if (method === "POST") {
+            const body = await readJsonBody(req);
+            const topics = parseIntListField(body.topics, "topics") ?? [];
+            const tags = parseStringListField(body.tags, "tags") ?? [];
+            if (topics.length === 0 && tags.length === 0) {
+              throw new HttpError(400, "Specify topics and/or tags to watch");
+            }
+            const watches = cfg.store.addSessionWatches(id, {
+              group_id: body.group_id ? String(body.group_id) : undefined,
+              topics,
+              tags,
+            });
+            return jsonResp({ session_id: id, watches });
+          }
+          if (method === "DELETE") {
+            const body = await readJsonBody(req);
+            const qTopic = integer(url.searchParams, "topic_id", 1);
+            const qTag = url.searchParams.get("tag")?.trim();
+            const topics = parseIntListField(body.topics, "topics") ?? (qTopic ? [qTopic] : []);
+            const tags = parseStringListField(body.tags, "tags") ?? (qTag ? [qTag] : []);
+            if (topics.length === 0 && tags.length === 0) {
+              throw new HttpError(400, "Specify topics and/or tags to unwatch");
+            }
+            const groupId =
+              (body.group_id ? String(body.group_id) : undefined) ||
+              url.searchParams.get("group")?.trim() ||
+              undefined;
+            const res = cfg.store.removeSessionWatches(id, {
+              group_id: groupId,
+              topics,
+              tags,
+            });
+            return jsonResp({ session_id: id, ...res });
           }
         }
 
@@ -451,10 +673,129 @@ export function createNestServer(cfg: ServerConfig) {
           return jsonResp(res);
         }
 
+        if (path === "/api/artifacts" || path === "/api/artifacts/content") {
+          const query = url.searchParams;
+          const actSession = query.get("session_id")?.trim() || principal.sessionId;
+          if (actSession && !canActAs(principal, actSession)) {
+            throw new HttpError(403, `Cannot act as session "${actSession}"`);
+          }
+          const resolvedGroup =
+            query.get("group")?.trim() ||
+            (actSession ? cfg.store.getSession(actSession)?.group_id : undefined) ||
+            "default";
+
+          if (method === "PUT" && path === "/api/artifacts") {
+            checkQuery(query, ["path", "group", "topic_id", "summary", "session_id"]);
+            const logicalPath = query.get("path") || "";
+            if (!logicalPath.trim()) throw new HttpError(400, "path query parameter is required");
+            const topicId = integer(query, "topic_id", 1);
+            const summary = query.get("summary") ?? undefined;
+            const maxBytes = resolveMaxArtifactBytes();
+            const contentLengthHeader = req.headers.get("content-length");
+            if (contentLengthHeader && Number(contentLengthHeader) > maxBytes) {
+              throw new HttpError(413, `Artifact exceeds limit (${maxBytes} bytes)`);
+            }
+            const stagingDir = join(cfg.paths.home, "artifacts", ".staging");
+            mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
+            const tmpUpload = join(stagingDir, `upload-${randomBytes(8).toString("hex")}.part`);
+            const fd = openSync(tmpUpload, "w", 0o600);
+            const hasher = createHash("sha256");
+            let sizeBytes = 0;
+            try {
+              if (req.body) {
+                for await (const chunk of req.body) {
+                  const buf = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+                  sizeBytes += buf.byteLength;
+                  if (sizeBytes > maxBytes) {
+                    throw new HttpError(413, `Artifact "${logicalPath}" (${sizeBytes} bytes) exceeds limit (${maxBytes} bytes)`);
+                  }
+                  hasher.update(buf);
+                  writeSync(fd, buf);
+                }
+              }
+            } catch (err) {
+              try { closeSync(fd); } catch {}
+              try { unlinkSync(tmpUpload); } catch {}
+              throw err;
+            }
+            closeSync(fd);
+            const sha256 = hasher.digest("hex");
+            const author = actSession || "human";
+            const authorSession = cfg.store.getSession(author);
+            const authorTier: TrustTier =
+              principal.kind === "admin"
+                ? (authorSession?.trust_tier ?? "human")
+                : principal.trustTier;
+            const res = cfg.store.putArtifact({
+              group_id: query.get("group")?.trim() || undefined,
+              logical_path: logicalPath,
+              temp_file_path: tmpUpload,
+              sha256,
+              size_bytes: sizeBytes,
+              author,
+              author_trust_tier: authorTier,
+              topic_id: topicId,
+              summary,
+              home_dir: cfg.paths.home,
+            });
+            return jsonResp(withInboxHint(principal, res), 201);
+          }
+
+          if (method === "GET" && path === "/api/artifacts") {
+            checkQuery(query, ["group", "topic_id", "prefix", "all_revs", "session_id"]);
+            if (query.has("all_revs") && query.get("all_revs") !== "1") {
+              throw new HttpError(400, "Use all_revs=1 to include all revisions");
+            }
+            const topicId = integer(query, "topic_id", 1);
+            const prefix = query.get("prefix") ?? undefined;
+            const allRevs = query.get("all_revs") === "1";
+            const artifacts = cfg.store.listArtifacts({
+              group_id: resolvedGroup,
+              topic_id: topicId,
+              prefix,
+              all_revs: allRevs,
+            });
+            return jsonResp(withInboxHint(principal, {
+              group_id: resolvedGroup,
+              artifacts,
+            }));
+          }
+
+          if (method === "GET" && path === "/api/artifacts/content") {
+            checkQuery(query, ["path", "group", "rev", "session_id"]);
+            const logicalPath = query.get("path") || "";
+            if (!logicalPath.trim()) throw new HttpError(400, "path query parameter is required");
+            const rev = integer(query, "rev", 1);
+            const { artifact, blobAbsPath } = cfg.store.getArtifactBlob({
+              group_id: resolvedGroup,
+              logical_path: logicalPath,
+              rev,
+              home_dir: cfg.paths.home,
+            });
+            const inboxCount =
+              principal.kind === "session" && principal.sessionId
+                ? cfg.store.countPendingInboxNotifications(principal.sessionId)
+                : 0;
+            return new Response(Bun.file(blobAbsPath), {
+              status: 200,
+              headers: {
+                "Content-Type": "application/octet-stream",
+                "Content-Length": String(artifact.size_bytes),
+                "x-nest-artifact-rev": String(artifact.rev),
+                "x-nest-artifact-sha256": artifact.sha256,
+                ...(principal.kind === "session" ? { "x-nest-inbox-pending": String(inboxCount) } : {}),
+                "Cache-Control": "no-store",
+              },
+            });
+          }
+        }
+
         if (method === "GET" && path === "/api/topics") {
           checkQuery(url.searchParams, boardFields);
           const limit = integer(url.searchParams, "limit", 1, 200);
-          return jsonResp({ topics: cfg.store.listTopics(limit, boardGroup(principal, url.searchParams)) });
+          return jsonResp(withInboxHint(principal, {
+            topics: cfg.store.listTopics(limit, boardGroup(principal, url.searchParams)),
+          }));
         }
 
         if (method === "GET" && path === "/api/posts") {
@@ -465,19 +806,76 @@ export function createNestServer(cfg: ServerConfig) {
             boardGroup(principal, query, postId);
             const post = cfg.store.getPost(postId);
             if (!post) throw new HttpError(404, `Post #${postId} not found`);
+            const readerSid = principal.sessionId || query.get("session_id") || undefined;
+            if (readerSid) {
+              cfg.store.coalesceReadForSession(readerSid, [post], { advance_cursor: false });
+            }
             return jsonResp({ posts: [post], has_more: false, cursor: postId, truncated_by_bytes: false });
           }
-          checkQuery(query, [...boardFields, "topic_id", "since_id", "before_id", "max_bytes"]);
+          checkQuery(query, [
+            ...boardFields,
+            "topic_id",
+            "since_id",
+            "before_id",
+            "max_bytes",
+            "unread",
+            "watched",
+            "frontier",
+            "kind",
+            "tag",
+          ]);
           if (query.has("since_id") && query.has("before_id")) throw new HttpError(400, "Choose since_id or before_id");
+          if (query.has("unread") && query.get("unread") !== "1") throw new HttpError(400, "Use unread=1");
+          if (query.has("watched") && query.get("watched") !== "1") throw new HttpError(400, "Use watched=1");
+          if (query.has("frontier") && query.get("frontier") !== "1") throw new HttpError(400, "Use frontier=1");
+
+          const unread = query.get("unread") === "1";
+          const watched = query.get("watched") === "1";
+          const frontier = query.get("frontier") === "1";
+          if (watched && !unread) throw new HttpError(400, "watched=1 requires unread=1");
+          if (unread && (query.has("since_id") || query.has("before_id"))) {
+            throw new HttpError(400, "Cannot combine unread=1 with since_id or before_id");
+          }
           const topicId = integer(query, "topic_id");
-          return jsonResp(cfg.store.readPosts({
-            group_id: boardGroup(principal, query, topicId),
+          const resolvedGroup = boardGroup(principal, query, topicId);
+          const readerSessionId = query.get("session_id")?.trim() || principal.sessionId;
+          if (unread && !readerSessionId) {
+            throw new HttpError(400, "unread=1 requires a session identity (--as <session>)");
+          }
+          let kinds: PostKind[] | undefined;
+          const rawKind = query.get("kind")?.trim();
+          if (rawKind) {
+            kinds = rawKind.split(",").map((k) => {
+              const clean = k.trim();
+              if (!(POST_KINDS as readonly string[]).includes(clean)) {
+                throw new HttpError(400, `Invalid kind "${clean}" (expected ${POST_KINDS.join(", ")})`);
+              }
+              return clean as PostKind;
+            });
+          }
+
+          const readRes = cfg.store.readPosts({
+            group_id: resolvedGroup,
             topic_id: topicId,
             since_id: integer(query, "since_id", 0),
             before_id: integer(query, "before_id"),
             limit: integer(query, "limit", 1, 200),
             max_bytes: integer(query, "max_bytes", 512, 262144),
-          }));
+            unread_for: unread ? readerSessionId : undefined,
+            watched_only: watched,
+            frontier,
+            kinds,
+            tag: query.get("tag")?.trim() || undefined,
+          });
+
+          if (readerSessionId && readRes.posts.length > 0) {
+            cfg.store.coalesceReadForSession(readerSessionId, readRes.posts, {
+              group_id: resolvedGroup,
+              topic_id: topicId,
+              advance_cursor: !frontier && !query.has("before_id"),
+            });
+          }
+          return jsonResp(readRes);
         }
 
         if (method === "GET" && path === "/api/posts/search") {
@@ -491,7 +889,20 @@ export function createNestServer(cfg: ServerConfig) {
         if (method === "POST" && path === "/api/posts") {
           const body = await readJsonBody(req);
           for (const key of Object.keys(body)) {
-            if (!["author", "group_id", "topic_id", "reply_to", "title", "body", "delivery_mode"].includes(key)) {
+            if (
+              ![
+                "author",
+                "group_id",
+                "topic_id",
+                "reply_to",
+                "title",
+                "body",
+                "delivery_mode",
+                "kind",
+                "tags",
+                "no_watch",
+              ].includes(key)
+            ) {
               throw new HttpError(400, `Unknown post field: ${key}`);
             }
           }
@@ -513,6 +924,17 @@ export function createNestServer(cfg: ServerConfig) {
             }
             deliveryMode = body.delivery_mode as DeliveryMode;
           }
+          let postKind: PostKind | undefined;
+          if (body.kind !== undefined) {
+            if (typeof body.kind !== "string" || !(POST_KINDS as readonly string[]).includes(body.kind)) {
+              throw new HttpError(400, `Invalid kind "${String(body.kind)}" (expected ${POST_KINDS.join(", ")})`);
+            }
+            postKind = body.kind as PostKind;
+          }
+          const tags = parseStringListField(body.tags, "tags");
+          if (body.no_watch !== undefined && typeof body.no_watch !== "boolean") {
+            throw new HttpError(400, "no_watch must be boolean");
+          }
           const requestedAuthor = body.author ? String(body.author) : principal.sessionId || "human";
           if (principal.kind === "session" && requestedAuthor !== principal.sessionId) {
             throw new HttpError(403, `Session "${principal.sessionId}" cannot post as "${requestedAuthor}"`);
@@ -532,8 +954,11 @@ export function createNestServer(cfg: ServerConfig) {
             title: body.title ? String(body.title) : undefined,
             reply_to: body.reply_to != null ? Number(body.reply_to) : null,
             ...(deliveryMode ? { delivery_mode: deliveryMode } : {}),
+            ...(postKind ? { kind: postKind } : {}),
+            ...(tags ? { tags } : {}),
+            ...(body.no_watch !== undefined ? { no_watch: Boolean(body.no_watch) } : {}),
           });
-          return jsonResp(res, 201);
+          return jsonResp(withInboxHint(principal, res), 201);
         }
 
         if (method === "GET" && path === "/api/events") {
@@ -617,15 +1042,19 @@ export function createNestServer(cfg: ServerConfig) {
             requireAdmin(principal);
             const body = await readJsonBody(req);
             const keys = Object.keys(body);
-            const allowedKeys = new Set(["monitor_enabled", "session_cap", "max_post_bytes", "brief"]);
+            const allowedKeys = new Set(["monitor_enabled", "session_cap", "max_post_bytes", "brief", "default_env"]);
             if (keys.length === 0 || keys.some((k) => !allowedKeys.has(k))) {
-              throw new HttpError(400, "Expected monitor_enabled, session_cap, max_post_bytes, and/or brief");
+              throw new HttpError(
+                400,
+                "Expected monitor_enabled, session_cap, max_post_bytes, brief, and/or default_env",
+              );
             }
             const patchObj: {
               monitor_enabled?: boolean;
               session_cap?: number | null;
               max_post_bytes?: number | null;
               brief?: string | null;
+              default_env?: string | null;
             } = {};
             if ("monitor_enabled" in body) {
               if (typeof body.monitor_enabled !== "boolean") {
@@ -658,6 +1087,28 @@ export function createNestServer(cfg: ServerConfig) {
                 patchObj.brief = body.brief.trim() ? body.brief.trim() : null;
               } else {
                 throw new HttpError(400, "brief must be a string or null");
+              }
+            }
+            if ("default_env" in body) {
+              if (body.default_env === null) {
+                patchObj.default_env = null;
+              } else if (typeof body.default_env === "string") {
+                const rawEnv = body.default_env.trim();
+                if (!rawEnv || rawEnv.toLowerCase() === "none") {
+                  patchObj.default_env = null;
+                } else {
+                  const resolved = cfg.dispatcher.environments.resolve(rawEnv);
+                  if (!resolved) {
+                    const availableEnvs = cfg.dispatcher.environments.listPublic().map((e) => e.name).join(", ");
+                    throw new HttpError(
+                      400,
+                      `Unknown default_env "${rawEnv}". Configured environments: ${availableEnvs}`,
+                    );
+                  }
+                  patchObj.default_env = resolved.name;
+                }
+              } else {
+                throw new HttpError(400, "default_env must be a string or null");
               }
             }
             const g = cfg.store.updateGroup(gid, patchObj);

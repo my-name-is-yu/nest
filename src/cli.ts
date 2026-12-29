@@ -1,8 +1,22 @@
-import { DELIVERY_MODES, DELIVERY_STATUSES } from "./types.ts";
+import { DELIVERY_MODES, DELIVERY_STATUSES, POST_KINDS } from "./types.ts";
 import { preview } from "./preview.ts";
-import { chmodSync, existsSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
+import { Readable } from "node:stream";
 import { spawn, spawnSync } from "node:child_process";
-import { resolve } from "node:path";
+import { basename, dirname, relative, resolve } from "node:path";
 import { getDefaultNestUrl, getNestPaths, loadLocalToken } from "./paths.ts";
 
 interface GlobalFlags {
@@ -40,14 +54,18 @@ MCP (Optional, loopback / Secure MCP Tunnel):
   mcp tunnel-config [--tunnel-id <id>] [--mcp-url <URL>] [--health-addr <addr>] [--out <file>]
 
 Sessions, Hosts, Harnesses & Provider Usage:
-  ls / list [--group <id>] [--host <name>] [--all]
+  ls / list [--group <id> | --all-groups] [--host <name>] [--all]
   register --id <name> [--group <g>] [--host <name>] [--harness <h>] [--provider <p>] [--env <name>]
            [--mode attached|passive] [--transport rex|none] [--native-id <id>]
            [--rex-session <sid>] [--rex-block <bid>] [--cwd <dir>] [--desc <text>]
            [--state <state>] [--blocked-kind <k>] [--reason <text>] [--trust-tier <tier>]
   update [description] [--id <name>] [--state working|idle|blocked|unknown] [--blocked-kind <k>] [--reason <text>]
   invite "<context>" [--id <name>] [--host <name>] [--harness <name>] [--env <name>]
-        [--group <g>] [--cwd <dir>] [--model <m>] [--desc <text>] [--rex-session <label>]
+        [--group <g>] [--cwd <dir>] [--model <m>] [--desc <text>] [--topic <id>] [--watch <tags>] [--rex-session <label>]
+  next "<agenda>"
+  wait [reason] [--topic <id>] [--tag <t1,t2>] [--group <g>]
+  watch [--topic <id>] [--tag <t1,t2>] [--group <g>]
+  unwatch [--topic <id>] [--tag <t1,t2>] [--group <g>]
   resume <id> [prompt]
   retire [id] [--handoff <target_id>] [--reason <text>]
   sync [--host <name>] [--group <g>] [--no-rex]
@@ -58,13 +76,18 @@ Sessions, Hosts, Harnesses & Provider Usage:
   bootstrap [--url <URL>]
   claim <code> [--out <token_file>] [--env-secret <secret>]
 
-Board (Pull):
-  post [body] [--topic <id> | --title <title>] [--group <id>] [--reply-to <post_id>] [--deliver steer|queue]
+Board & Artifacts (Pull & Stigmergy):
+  post [body] [--topic <id> | --title <title>] [--group <id>] [--reply-to <post_id>]
+       [--kind note|finding|falsification|question] [--tag <t1,t2>] [--no-watch] [--deliver steer|queue]
   topics [--group <id> | --all] [--limit N]
-  read [--group <id> | --all] [--topic <id>] [--before <id> | --since <id>] [--limit N] [--max-bytes N]
-       Latest posts in chronological order. --before loads older posts. --since 0 starts at the beginning.
+  frontier [--group <id> | --all] [--tag <tag>] [--limit N]
+  read [--group <id> | --all] [--topic <id>] [--unread [--watched] | --before <id> | --since <id>] [--limit N] [--max-bytes N]
+       Latest posts in chronological order. --unread reads posts > last_read_post_id. --before loads older posts.
   read --post <id>
   search "<query>" [--group <id> | --all] [--limit N]
+  artifact put <local_file> [logical_path] [--group <id>] [--topic <id>] [--summary <text>]
+  artifact get <logical_path> [dest_file] [--group <id>] [--rev <n>]
+  artifact ls [--group <id>] [--topic <id>] [--prefix <p>] [--all-revs]
 
 Events & Deliveries (Push):
   events [--since <seq>] [--limit N | --follow]
@@ -74,7 +97,7 @@ Events & Deliveries (Push):
 Groups, Safety & Monitor:
   group ls
   group show <group_id>
-  group set <group_id> [--monitor-on|--monitor-off] [--max-sessions N] [--max-post-bytes N] [--brief <text>]
+  group set <group_id> [--monitor-on|--monitor-off] [--max-sessions N] [--max-post-bytes N] [--brief <text>] [--default-env <env|none>]
   group stop <group_id> [--reason "..."] [--detach]
   group resume <group_id>
   stop-all`;
@@ -129,12 +152,76 @@ const choices: Record<string, readonly string[]> = {
   "trust-tier": ["human", "standard", "untrusted"],
   status: DELIVERY_STATUSES,
   deliver: DELIVERY_MODES,
+  kind: POST_KINDS,
 };
 
-function parseOpts(args: string[], allowed: string, maxPos = 0, maxLimit = 200) {
+function parseTopicIdsOption(raw: string | boolean | undefined): number[] {
+  if (!raw || typeof raw !== "string") return [];
+  const out: number[] = [];
+  for (const part of raw.split(",")) {
+    const clean = part.trim();
+    if (!clean) continue;
+    if (!/^[1-9]\d*$/.test(clean) || !Number.isSafeInteger(Number(clean))) {
+      throw new Error(`--topic must be positive integer(s), got "${part}"`);
+    }
+    const n = Number(clean);
+    if (!out.includes(n)) out.push(n);
+  }
+  if (out.length === 0) throw new Error("--topic requires at least one positive integer");
+  return out;
+}
+
+function parseTagsOption(raw: string | boolean | undefined, flagName = "--tag"): string[] {
+  if (!raw || typeof raw !== "string") return [];
+  const out: string[] = [];
+  for (const part of raw.split(",")) {
+    const clean = part.trim().replace(/^#+/, "").toLowerCase();
+    if (!clean) continue;
+    if (!/^[a-z][a-z0-9_-]{1,31}$/.test(clean)) {
+      throw new Error(`Invalid tag "${part}" for ${flagName} (expected [a-z][a-z0-9_-]{1,31})`);
+    }
+    if (!out.includes(clean)) out.push(clean);
+  }
+  if (out.length === 0) throw new Error(`${flagName} requires at least one tag`);
+  return out;
+}
+
+function maybePrintInboxHint(data: Record<string, unknown> | number): void {
+  const n =
+    typeof data === "number"
+      ? data
+      : typeof data.inbox_pending === "number"
+        ? data.inbox_pending
+        : 0;
+  if (n > 0) {
+    console.error(`[nest inbox: ${n} pending notifications — run: nest read --unread]`);
+  }
+}
+
+const BOOLEAN_OPT_KEYS = new Set([
+  "all",
+  "all-groups",
+  "all-revs",
+  "unread",
+  "watched",
+  "no-watch",
+  "follow",
+  "no-rex",
+  "monitor-on",
+  "monitor-off",
+  "detach",
+]);
+
+function parseOpts(
+  args: string[],
+  allowed: string,
+  maxPos = 0,
+  maxLimit = 200,
+  repeatableKeys: readonly string[] = [],
+) {
   const pos: string[] = [];
   const opts: Record<string, string | boolean> = {};
-  const keys = allowed.split(" ");
+  const keys = allowed ? allowed.split(" ") : [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--") {
@@ -149,22 +236,30 @@ function parseOpts(args: string[], allowed: string, maxPos = 0, maxLimit = 200) 
     if (!a.startsWith("--") || !keys.includes(key)) {
       throw new Error(`Unknown option: ${a}` + (a === "--topic-id" ? ". Use --topic <id>." : ""));
     }
-    if (Object.hasOwn(opts, key)) throw new Error(`Duplicate option: ${a}`);
-    if (["all", "follow", "no-rex", "monitor-on", "monitor-off", "detach"].includes(key)) {
+    const isRepeatable = repeatableKeys.includes(key);
+    if (Object.hasOwn(opts, key) && !isRepeatable) throw new Error(`Duplicate option: ${a}`);
+    if (BOOLEAN_OPT_KEYS.has(key)) {
       opts[key] = true;
       continue;
     }
     const value = args[++i];
-    if (value === undefined || value.startsWith("--") || (!value.trim() && key !== "reason")) {
+    if (value === undefined || value.startsWith("--") || (!value.trim() && key !== "reason" && key !== "default-env")) {
       throw new Error(`${a} requires a value`);
     }
     if (choices[key] && !choices[key].includes(value)) throw new Error(`${a} must be one of ${choices[key].join(", ")}`);
-    if (["post", "topic", "reply-to", "before"].includes(key)) integer(a, value, 1);
+    if (["post", "reply-to", "before", "rev"].includes(key)) integer(a, value, 1);
+    if (key === "topic") {
+      if (isRepeatable) parseTopicIdsOption(value);
+      else integer(a, value, 1);
+    }
+    if (key === "tag" || key === "watch") {
+      parseTagsOption(value, a);
+    }
     if (["since", "after"].includes(key)) integer(a, value, 0);
     if (key === "limit") integer(a, value, 1, maxLimit);
     if (key === "max-bytes") integer(a, value, 512, 262144);
     if (key === "port") integer(a, value, 0, 65535);
-    opts[key] = value;
+    opts[key] = Object.hasOwn(opts, key) ? `${String(opts[key])},${value}` : value;
   }
   if (pos.length > maxPos) throw new Error("Unexpected positional argument");
   return { pos, opts };
@@ -421,15 +516,19 @@ async function main() {
   }
 
   if (cmd === "ls" || cmd === "list") {
-    const { opts } = parseOpts(args, "group host all");
+    const { opts } = parseOpts(args, "group all-groups host all");
+    if (opts.group && opts["all-groups"]) throw new Error("Choose --group or --all-groups");
     const qs = new URLSearchParams();
     if (opts.group) qs.set("group", String(opts.group));
+    if (opts["all-groups"]) qs.set("all_groups", "1");
     if (opts.host) qs.set("host", String(opts.host));
     if (opts.all) {
       qs.set("include_retired", "1");
       qs.set("include_stopped", "1");
     }
-    const d = await api(flags, "GET", `/api/sessions?${qs.toString()}`);
+    const queryStr = qs.toString();
+    const d = await api(flags, "GET", `/api/sessions${queryStr ? `?${queryStr}` : ""}`);
+    maybePrintInboxHint(d);
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
     const sessions = (d.sessions as Record<string, unknown>[]) || [];
     if (sessions.length === 0) {
@@ -438,9 +537,11 @@ async function main() {
     for (const s of sessions) {
       const stateLabel = s.blocked_kind
         ? `${s.state}:${s.blocked_kind}`
-        : s.state === "unknown" && s.stop_outcome
+        : (s.state === "unknown" && s.stop_outcome) || (s.state === "stopped" && s.stop_outcome === "hibernated")
           ? `${s.state}:${s.stop_outcome}`
-          : String(s.state);
+          : s.idle_intent === "parked" && s.state === "idle"
+            ? "idle:parked"
+            : String(s.state);
       const hostLabel = s.host_status === "offline" ? `${s.host}(offline)` : String(s.host || "local");
       const envPart = s.environment && s.environment !== "local" ? ` env=${s.environment}` : "";
       const provPart = s.provider ? `(${s.provider})` : "";
@@ -659,16 +760,25 @@ async function main() {
       blocked_kind: opts["blocked-kind"] ? String(opts["blocked-kind"]) : undefined,
       state_reason: opts.reason !== undefined ? String(opts.reason) : undefined,
     });
+    maybePrintInboxHint(d);
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
     console.log(`updated ${id}`);
     return;
   }
 
   if (cmd === "invite") {
-    const { pos, opts } = parseOpts(args, "id harness host env group cwd model desc rex-session", Infinity);
+    const { pos, opts } = parseOpts(
+      args,
+      "id harness host env group cwd model desc topic watch rex-session",
+      Infinity,
+      200,
+      ["topic", "watch"],
+    );
     let prompt = pos.join(" ").trim();
     if (!prompt) prompt = (await readStdinIfPiped()).trim();
     if (!prompt) throw new Error("Context is required for nest invite");
+    const topics = opts.topic ? parseTopicIdsOption(opts.topic) : undefined;
+    const watchTags = opts.watch ? parseTagsOption(opts.watch, "--watch") : undefined;
     const d = await api(flags, "POST", "/api/sessions/invite", {
       id: opts.id ? String(opts.id) : undefined,
       prompt,
@@ -680,6 +790,8 @@ async function main() {
       model: opts.model ? String(opts.model) : undefined,
       description: opts.desc ? String(opts.desc) : undefined,
       rex_session: opts["rex-session"] ? String(opts["rex-session"]) : undefined,
+      ...(topics && topics.length ? { topics } : {}),
+      ...(watchTags && watchTags.length ? { watch_tags: watchTags } : {}),
     });
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
     const s = d.session as Record<string, unknown>;
@@ -688,6 +800,80 @@ async function main() {
       `invited ${s.id} (host=${s.host}, env=${s.environment}, group=${s.group_id}, ${s.harness}/${s.transport}, state=${s.state}, rex=${s.rex_session_id || "-"}/${s.rex_block_id || "-"})` +
         (d.blocked_reason ? `\n  blocked:${s.blocked_kind ?? "other"}: ${d.blocked_reason}` : ""),
     );
+    return;
+  }
+
+  if (cmd === "next") {
+    const { pos } = parseOpts(args, "", Infinity);
+    const id = flags.as || "";
+    if (!id) throw new Error("Session id required via --as <id> or $NEST_SESSION_ID");
+    let agenda = pos.join(" ").trim();
+    if (!agenda) agenda = (await readStdinIfPiped()).trim();
+    if (!agenda) throw new Error("Agenda is required for nest next");
+    const d = await api(flags, "POST", `/api/sessions/${encodeURIComponent(id)}/next`, { agenda });
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    const rep = Number(d.replaced ?? 0) > 0 ? " (replaced prior pending next)" : "";
+    console.log(`queued next turn for ${id}${rep}: ${agenda}`);
+    return;
+  }
+
+  if (cmd === "wait") {
+    const { pos, opts } = parseOpts(args, "topic tag group", Infinity, 200, ["topic", "tag"]);
+    const id = flags.as || "";
+    if (!id) throw new Error("Session id required via --as <id> or $NEST_SESSION_ID");
+    const reason = pos.join(" ").trim() || undefined;
+    const topics = opts.topic ? parseTopicIdsOption(opts.topic) : undefined;
+    const tags = opts.tag ? parseTagsOption(opts.tag, "--tag") : undefined;
+    const d = await api(flags, "POST", `/api/sessions/${encodeURIComponent(id)}/wait`, {
+      ...(reason !== undefined ? { reason } : {}),
+      ...(topics && topics.length ? { topics } : {}),
+      ...(tags && tags.length ? { tags } : {}),
+      ...(opts.group ? { group_id: String(opts.group) } : {}),
+    });
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    const watchNotes = [
+      ...(topics ?? []).map((t) => `topic=#${t}`),
+      ...(tags ?? []).map((t) => `#${t}`),
+    ];
+    console.log(
+      `parked ${id} (idle_intent=parked)` +
+        (reason ? ` reason="${reason}"` : "") +
+        (watchNotes.length ? ` watching=${watchNotes.join(",")}` : ""),
+    );
+    return;
+  }
+
+  if (cmd === "watch" || cmd === "unwatch") {
+    const { opts } = parseOpts(args, "topic tag group", 0, 200, ["topic", "tag"]);
+    const id = flags.as || "";
+    if (!id) throw new Error("Session id required via --as <id> or $NEST_SESSION_ID");
+    const topics = opts.topic ? parseTopicIdsOption(opts.topic) : [];
+    const tags = opts.tag ? parseTagsOption(opts.tag, "--tag") : [];
+    if (topics.length === 0 && tags.length === 0) {
+      if (cmd === "unwatch") {
+        throw new Error("Specify --topic <id> and/or --tag <t1,t2> for nest unwatch");
+      }
+      const qs = opts.group ? `?group=${encodeURIComponent(String(opts.group))}` : "";
+      const d = await api(flags, "GET", `/api/sessions/${encodeURIComponent(id)}/watches${qs}`);
+      if (flags.json) return console.log(JSON.stringify(d, null, 2));
+      const watches = (d.watches as Record<string, unknown>[]) || [];
+      if (watches.length === 0) return console.log("No active watches.");
+      for (const w of watches) {
+        const latched = w.latched_post_id != null ? ` (unread latched=#${w.latched_post_id})` : "";
+        const label = w.kind === "topic" ? `topic:#${w.target}` : `tag:#${w.target}`;
+        console.log(`${label} [group=${w.group_id}]${latched}`);
+      }
+      return;
+    }
+    const method = cmd === "watch" ? "POST" : "DELETE";
+    const d = await api(flags, method, `/api/sessions/${encodeURIComponent(id)}/watches`, {
+      ...(opts.group ? { group_id: String(opts.group) } : {}),
+      ...(topics.length ? { topics } : {}),
+      ...(tags.length ? { tags } : {}),
+    });
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    const labels = [...topics.map((t) => `topic:#${t}`), ...tags.map((t) => `#${t}`)];
+    console.log(`${cmd === "watch" ? "watching" : "unwatched"} ${labels.join(", ")} for ${id}`);
     return;
   }
 
@@ -731,11 +917,18 @@ async function main() {
   }
 
   if (cmd === "post") {
-    const { pos, opts } = parseOpts(args, "topic title group reply-to deliver", Infinity);
+    const { pos, opts } = parseOpts(
+      args,
+      "topic title group reply-to kind tag no-watch deliver",
+      Infinity,
+      200,
+      ["tag"],
+    );
     if (opts.title && (opts.topic || opts["reply-to"])) throw new Error("--title requires a new topic");
     let body = pos.join(" ").trim();
     if (!body) body = (await readStdinIfPiped()).trim();
     if (!body) throw new Error("Post body is required");
+    const tags = opts.tag ? parseTagsOption(opts.tag, "--tag") : undefined;
     const d = await api(flags, "POST", "/api/posts", {
       author: flags.as,
       group_id: opts.group,
@@ -743,8 +936,12 @@ async function main() {
       topic_id: opts.topic ? Number(opts.topic) : undefined,
       title: opts.title ? String(opts.title) : undefined,
       reply_to: opts["reply-to"] ? Number(opts["reply-to"]) : undefined,
+      ...(opts.kind ? { kind: String(opts.kind) } : {}),
+      ...(tags && tags.length ? { tags } : {}),
+      ...(opts["no-watch"] ? { no_watch: true } : {}),
       ...(opts.deliver ? { delivery_mode: String(opts.deliver) } : {}),
     });
+    maybePrintInboxHint(d);
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
     const post = d.post as Record<string, unknown>;
     const delivered = (d.delivered_to as string[]) || [];
@@ -759,6 +956,16 @@ async function main() {
         (held.length ? ` -> held: ${held.join(", ")}` : "") +
         (!fmtQueued.length && !held.length ? " (board-only; no @mentions)" : ""),
     );
+    const ss = d.swarm_status as Record<string, unknown> | undefined;
+    if (ss) {
+      const peersCap =
+        ss.session_cap != null && Number(ss.session_cap) > 0
+          ? `${ss.active_peers}/${ss.session_cap}`
+          : String(ss.active_peers ?? 0);
+      console.log(
+        `[swarm: peers=${peersCap} (${ss.working_peers ?? 0} working, ${ss.idle_peers ?? 0} idle) · unread=${ss.unread_watched ?? 0} · frontier=${ss.frontier_count ?? 0}]`,
+      );
+    }
     for (const w of warnings) console.error(`warning: ${w}`);
     return;
   }
@@ -766,37 +973,255 @@ async function main() {
   if (cmd === "topics") {
     const { opts } = parseOpts(args, "group all limit");
     const d = await api(flags, "GET", `/api/topics?${boardQuery(opts, flags.as)}`);
+    maybePrintInboxHint(d);
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
     const topics = (d.topics as Record<string, unknown>[]) || [];
     if (topics.length === 0) return console.log("No topics yet.");
     for (const t of topics) {
-      console.log(`#${t.id} [group=${t.group_id}] (${t.post_count} posts) ${t.title} — by ${t.author}`);
+      const excerpt = t.latest_excerpt
+        ? ` · latest: ${String(t.latest_excerpt).replace(/\s+/g, " ").trim()}`
+        : "";
+      console.log(`#${t.id} [group=${t.group_id}] (${t.post_count} posts) ${t.title} — by ${t.author}${excerpt}`);
+    }
+    return;
+  }
+
+  if (cmd === "frontier") {
+    const { opts } = parseOpts(args, "group all tag limit");
+    const qs = boardQuery(opts, flags.as);
+    qs.set("frontier", "1");
+    if (opts.tag) {
+      const [tag] = parseTagsOption(opts.tag, "--tag");
+      qs.set("tag", tag);
+    }
+    const d = await api(flags, "GET", `/api/posts?${qs.toString()}`);
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    const posts = (d.posts as Record<string, unknown>[]) || [];
+    if (posts.length === 0) return console.log("No frontier posts.");
+    for (const p of posts) {
+      const item = preview(String(p.body));
+      const suffix = item.preview_clipped ? `… [nest read --post ${p.id}]` : "";
+      const tagsArr = Array.isArray(p.tags) && p.tags.length ? ` tags=${(p.tags as string[]).map((t) => `#${t}`).join(",")}` : "";
+      const titlePart = p.topic_title ? ` ${p.topic_title}` : "";
+      console.log(
+        `#${p.id} [${p.kind || "finding"}] [group=${p.group_id} topic=#${p.topic_id}${titlePart}]${tagsArr} by ${p.author}: ${item.preview}${suffix}`,
+      );
     }
     return;
   }
 
   if (cmd === "read") {
-    const { opts } = parseOpts(args, "group all topic post since before limit max-bytes");
+    const { opts } = parseOpts(args, "group all topic post since before unread watched limit max-bytes");
+    if (opts.post && Object.keys(opts).length > 1) throw new Error("Use --post alone");
+    if (opts.before && opts.since) throw new Error("Choose --before or --since");
+    if (opts.watched && !opts.unread) throw new Error("--watched requires --unread");
+    if (opts.unread && (opts.since || opts.before)) throw new Error("Cannot combine --unread with --since or --before");
     const qs = boardQuery(opts, flags.as);
     if (opts.topic) qs.set("topic_id", String(opts.topic));
     if (opts.since) qs.set("since_id", String(opts.since));
-    if (opts.post && Object.keys(opts).length > 1) throw new Error("Use --post alone");
-    if (opts.before && opts.since) throw new Error("Choose --before or --since");
     if (opts.before) qs.set("before_id", String(opts.before));
     if (opts.post) qs.set("post_id", String(opts.post));
+    if (opts.unread) qs.set("unread", "1");
+    if (opts.watched) qs.set("watched", "1");
     if (opts["max-bytes"]) qs.set("max_bytes", String(opts["max-bytes"]));
-    const d = await api(flags, "GET", `/api/posts?${qs.toString()}`);
+    const qsStr = qs.toString();
+    const d = await api(flags, "GET", `/api/posts${qsStr ? `?${qsStr}` : ""}`);
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
     const posts = (d.posts as Record<string, unknown>[]) || [];
     if (posts.length === 0) return console.log("(no matching posts)");
     for (const p of posts) {
-      console.log(`[#${p.id} group=${p.group_id} topic=#${p.topic_id} by=${p.author} at=${p.created_at}]`);
+      const titlePart = p.topic_title ? ` title=${JSON.stringify(String(p.topic_title))}` : "";
+      const kindPart = p.kind && p.kind !== "note" ? ` kind=${p.kind}` : "";
+      const tagsPart =
+        Array.isArray(p.tags) && p.tags.length > 0
+          ? ` tags=${(p.tags as string[]).map((t) => `#${t}`).join(",")}`
+          : "";
+      console.log(
+        `[#${p.id} group=${p.group_id} topic=#${p.topic_id}${titlePart}${kindPart}${tagsPart} by=${p.author} at=${p.created_at}]`,
+      );
       console.log(String(p.body));
       console.log("---");
     }
     if (d.has_more) {
       const capNote = d.truncated_by_bytes ? "16 KiB byte cap reached — pass --max-bytes N or " : "";
-      console.log(`(more posts available; ${capNote}repeat this read with ${opts.since ? "--since" : "--before"} ${d.cursor})`);
+      const repeatHint = opts.unread
+        ? "--unread"
+        : `${opts.since ? "--since" : "--before"} ${d.cursor}`;
+      console.log(`(more posts available; ${capNote}repeat this read with ${repeatHint})`);
+    }
+    return;
+  }
+
+  if (cmd === "artifact") {
+    const sub = args[0];
+    if (!sub || !["put", "get", "ls", "list"].includes(sub)) {
+      throw new Error("Usage: nest artifact put|get|ls ...");
+    }
+    if (sub === "put") {
+      const { pos, opts } = parseOpts(args.slice(1), "group topic summary", 2);
+      const localFile = pos[0];
+      if (!localFile) throw new Error("Usage: nest artifact put <local_file> [logical_path] [--group <id>] [--topic <id>] [--summary <text>]");
+      if (!existsSync(localFile)) throw new Error(`Local file not found: ${localFile}`);
+      let logicalPath = pos[1]?.trim() || "";
+      if (!logicalPath) {
+        const rel = relative(process.cwd(), resolve(localFile)).split("\\").join("/");
+        if (
+          rel &&
+          !rel.startsWith("..") &&
+          !rel.startsWith("/") &&
+          /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,180}$/.test(rel) &&
+          rel !== "prior" &&
+          !rel.startsWith("prior/") &&
+          !rel.split("/").some((seg) => !seg || seg.startsWith(".")) &&
+          !/\.(token|pem)$/i.test(rel)
+        ) {
+          logicalPath = rel;
+        } else {
+          logicalPath = basename(localFile);
+        }
+      }
+      const st = statSync(localFile);
+      const qs = new URLSearchParams({ path: logicalPath });
+      if (flags.as) qs.set("session_id", flags.as);
+      if (opts.group) qs.set("group", String(opts.group));
+      if (opts.topic) qs.set("topic_id", String(opts.topic));
+      if (opts.summary) qs.set("summary", String(opts.summary));
+
+      const headers: Record<string, string> = {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(st.size),
+      };
+      if (flags.token) headers["Authorization"] = `Bearer ${flags.token}`;
+      const putInit: RequestInit & { duplex?: "half" } =
+        st.size > 16 * 1024 * 1024
+          ? {
+              method: "PUT",
+              headers,
+              body: Readable.toWeb(createReadStream(localFile)) as unknown as BodyInit,
+              duplex: "half",
+            }
+          : {
+              method: "PUT",
+              headers,
+              body: readFileSync(localFile),
+            };
+      const res = await fetchNest(`${flags.url}/api/artifacts?${qs.toString()}`, flags.url, putInit);
+      const text = await res.text();
+      const d = (text ? JSON.parse(text) : {}) as Record<string, unknown>;
+      if (!res.ok) throw new Error(d.error ? String(d.error) : `HTTP ${res.status}`);
+      maybePrintInboxHint(d);
+      if (flags.json) return console.log(JSON.stringify(d, null, 2));
+      const a = d.artifact as Record<string, unknown>;
+      const postNote = d.post ? ` -> posted #${(d.post as Record<string, unknown>).id} in topic #${a.topic_id}` : "";
+      console.log(
+        `uploaded ${a.logical_path} (group=${a.group_id}, rev=${a.rev}, size=${a.size_bytes}B, sha256=${String(a.sha256).slice(0, 12)})${postNote}`,
+      );
+      return;
+    }
+
+    if (sub === "get") {
+      const { pos, opts } = parseOpts(args.slice(1), "group rev", 2);
+      const logicalPath = pos[0]?.trim();
+      if (!logicalPath) throw new Error("Usage: nest artifact get <logical_path> [dest_file] [--group <id>] [--rev <n>]");
+      const destFile = pos[1]?.trim();
+      const qs = new URLSearchParams({ path: logicalPath });
+      if (flags.as) qs.set("session_id", flags.as);
+      if (opts.group) qs.set("group", String(opts.group));
+      if (opts.rev) qs.set("rev", String(opts.rev));
+
+      const headers: Record<string, string> = {};
+      if (flags.token) headers["Authorization"] = `Bearer ${flags.token}`;
+      const res = await fetchNest(`${flags.url}/api/artifacts/content?${qs.toString()}`, flags.url, {
+        method: "GET",
+        headers,
+      });
+      if (!res.ok) {
+        const errText = await res.text();
+        let msg = `HTTP ${res.status}`;
+        try {
+          const parsed = JSON.parse(errText) as Record<string, unknown>;
+          if (parsed.error) msg = String(parsed.error);
+        } catch {}
+        throw new Error(msg);
+      }
+      const inboxHdr = Number(res.headers.get("x-nest-inbox-pending") || 0);
+      maybePrintInboxHint(inboxHdr);
+      const rev = Number(res.headers.get("x-nest-artifact-rev") || opts.rev || 1);
+      const sha256 = res.headers.get("x-nest-artifact-sha256") || "";
+
+      if (destFile === "-") {
+        if (res.body) {
+          for await (const chunk of res.body) {
+            process.stdout.write(Buffer.from(chunk));
+          }
+        }
+        return;
+      }
+      const outPath = destFile || logicalPath;
+      if (!destFile) {
+        const safeOut = resolve(process.cwd(), outPath);
+        if (!safeOut.startsWith(resolve(process.cwd()) + "/")) {
+          throw new Error(`Refusing unsafe relative output path: ${outPath}`);
+        }
+      }
+      mkdirSync(dirname(resolve(outPath)), { recursive: true });
+      const tmpOut = `${outPath}.part.${process.pid}`;
+      const outFd = openSync(tmpOut, "w");
+      let totalBytes = 0;
+      try {
+        if (res.body) {
+          for await (const chunk of res.body) {
+            const b = Buffer.from(chunk);
+            writeSync(outFd, b);
+            totalBytes += b.byteLength;
+          }
+        }
+      } catch (err) {
+        try { closeSync(outFd); } catch {}
+        try { unlinkSync(tmpOut); } catch {}
+        throw err;
+      }
+      closeSync(outFd);
+      renameSync(tmpOut, outPath);
+      if (flags.json) {
+        return console.log(
+          JSON.stringify(
+            {
+              logical_path: logicalPath,
+              dest_file: outPath,
+              rev,
+              sha256,
+              size_bytes: totalBytes,
+            },
+            null,
+            2,
+          ),
+        );
+      }
+      console.log(`saved ${logicalPath} (rev=${rev}, size=${totalBytes}B) -> ${outPath}`);
+      return;
+    }
+
+    // sub === "ls" | "list"
+    const { opts } = parseOpts(args.slice(1), "group topic prefix all-revs");
+    const qs = new URLSearchParams();
+    if (flags.as) qs.set("session_id", flags.as);
+    if (opts.group) qs.set("group", String(opts.group));
+    if (opts.topic) qs.set("topic_id", String(opts.topic));
+    if (opts.prefix) qs.set("prefix", String(opts.prefix));
+    if (opts["all-revs"]) qs.set("all_revs", "1");
+    const qStr = qs.toString();
+    const d = await api(flags, "GET", `/api/artifacts${qStr ? `?${qStr}` : ""}`);
+    maybePrintInboxHint(d);
+    if (flags.json) return console.log(JSON.stringify(d, null, 2));
+    const artifacts = (d.artifacts as Record<string, unknown>[]) || [];
+    if (artifacts.length === 0) return console.log("No artifacts.");
+    for (const a of artifacts) {
+      const topicPart = a.topic_id != null ? ` topic=#${a.topic_id}` : "";
+      const summaryPart = a.summary ? ` — ${a.summary}` : "";
+      console.log(
+        `${a.logical_path}  rev=${a.rev}  size=${a.size_bytes}B  by=${a.author}${topicPart}  sha256=${String(a.sha256).slice(0, 12)}  at=${a.created_at}${summaryPart}`,
+      );
     }
     return;
   }
@@ -871,7 +1296,12 @@ async function main() {
 
   if (cmd === "group") {
     const sub = args[0] || "ls";
-    const allowed = sub === "set" ? "monitor-on monitor-off max-sessions max-post-bytes brief" : sub === "stop" ? "reason detach" : "";
+    const allowed =
+      sub === "set"
+        ? "monitor-on monitor-off max-sessions max-post-bytes brief default-env"
+        : sub === "stop"
+          ? "reason detach"
+          : "";
     const { pos, opts } = parseOpts(args.slice(1), allowed, sub === "ls" || sub === "list" ? 0 : 1);
     if (sub === "ls" || sub === "list") {
       const d = await api(flags, "GET", "/api/groups");
@@ -880,8 +1310,9 @@ async function main() {
         const cap = g.session_cap != null ? ` cap=${g.session_cap}` : "";
         const mpb = g.max_post_bytes != null ? ` max_post=${g.max_post_bytes}B` : "";
         const brf = g.brief ? " brief=set" : "";
+        const denv = g.default_env ? ` default_env=${g.default_env}` : "";
         console.log(
-          `${String(g.id).padEnd(16)} stopped=${g.stopped} mon=${g.monitor_enabled ? "on" : "off"}${cap}${mpb}${brf}`,
+          `${String(g.id).padEnd(16)} stopped=${g.stopped} mon=${g.monitor_enabled ? "on" : "off"}${cap}${mpb}${brf}${denv}`,
         );
       }
       return;
@@ -912,7 +1343,15 @@ async function main() {
         const b = String(opts.brief).trim();
         patch.brief = b ? b : null;
       }
-      if (Object.keys(patch).length === 0) throw new Error("Specify --monitor-on, --monitor-off, --max-sessions, --max-post-bytes, or --brief");
+      if (opts["default-env"] !== undefined) {
+        const e = String(opts["default-env"]).trim();
+        patch.default_env = !e || e.toLowerCase() === "none" ? null : e;
+      }
+      if (Object.keys(patch).length === 0) {
+        throw new Error(
+          "Specify --monitor-on, --monitor-off, --max-sessions, --max-post-bytes, --brief, or --default-env",
+        );
+      }
       const d = await api(flags, "PATCH", `/api/groups/${encodeURIComponent(gid)}`, patch);
       console.log(JSON.stringify(d, null, 2));
       return;

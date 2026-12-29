@@ -4,6 +4,15 @@ import type { EnvironmentConfig, HarnessConfig, HarnessEnvMode, PublicHarnessVie
 
 export const CODEX_THREAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+export function isCodexHarness(cfg?: HarnessConfig | null): boolean {
+  if (!cfg) return false;
+  return (
+    cfg.name === "codex" ||
+    basename(cfg.start_cmd[0] ?? "").toLowerCase() === "codex" ||
+    (cfg.app_names ?? []).some((n) => n.toLowerCase() === "codex")
+  );
+}
+
 export function toPublicHarness(cfg: HarnessConfig): PublicHarnessView {
   const envKeys = cfg.env ? Object.keys(cfg.env).sort() : undefined;
   let publicEnvModes: Record<string, HarnessEnvMode> | undefined;
@@ -216,6 +225,15 @@ export class HarnessRegistry {
     return this.configs.get(name.trim().toLowerCase()) ?? null;
   }
 
+  isCodex(nameOrCfg?: string | HarnessConfig | null): boolean {
+    if (!nameOrCfg) return false;
+    if (typeof nameOrCfg === "string") {
+      const cfg = this.get(nameOrCfg);
+      return cfg ? isCodexHarness(cfg) : nameOrCfg.trim().toLowerCase() === "codex";
+    }
+    return isCodexHarness(nameOrCfg);
+  }
+
   listPublic(): PublicHarnessView[] {
     return [...this.configs.values()].map(toPublicHarness);
   }
@@ -262,7 +280,7 @@ export class HarnessRegistry {
     let nativeId = session.native_id;
 
     if (mode === "resume") {
-      if (cfg.name === "codex") {
+      if (this.isCodex(cfg)) {
         const cmd = session.resume_command;
         const recorded = cmd && this.isSafeResumeCommand(cfg, cmd) && cmd[1] === "resume"
           ? cmd[2] === "--cloud" ? cmd[3] : cmd[2]

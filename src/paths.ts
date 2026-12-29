@@ -13,6 +13,7 @@ export interface NestPaths {
   mcpTokenPath: string;
   mcpDbPath: string;
   tokensDir: string;
+  artifactsDir: string;
   pidPath: string;
   logPath: string;
   mcpPidPath: string;
@@ -26,6 +27,7 @@ export function resolveNestHome(): string {
 export function computeNestPaths(customHome?: string): NestPaths {
   const home = customHome || resolveNestHome();
   const tokensDir = join(home, "tokens");
+  const artifactsDir = join(home, "artifacts");
   return {
     home,
     dbPath: process.env.NEST_DB || join(home, "nest.sqlite"),
@@ -36,6 +38,7 @@ export function computeNestPaths(customHome?: string): NestPaths {
     mcpTokenPath: join(home, "mcp.token"),
     mcpDbPath: process.env.NEST_MCP_DB || join(home, "mcp-state.sqlite"),
     tokensDir,
+    artifactsDir,
     pidPath: join(home, "nestd.pid"),
     logPath: join(home, "nestd.log"),
     mcpPidPath: join(home, "nest-mcp.pid"),
@@ -47,6 +50,7 @@ export function getNestPaths(customHome?: string): NestPaths {
   const paths = computeNestPaths(customHome);
   mkdirSync(paths.home, { recursive: true, mode: 0o700 });
   mkdirSync(paths.tokensDir, { recursive: true, mode: 0o700 });
+  mkdirSync(paths.artifactsDir, { recursive: true, mode: 0o700 });
   return paths;
 }
 

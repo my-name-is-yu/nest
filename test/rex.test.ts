@@ -1036,7 +1036,7 @@ describe("quota and runtime lifecycle", () => {
       expect(store.listDeliveries()).toHaveLength(0);
       status(block, "done");
       await d.drainOnce();
-      expect(store.listDeliveries().map(d => d.target_session)).toEqual(["latest"]);
+      expect(store.listDeliveries().map(d => d.target_session)).toEqual(["first"]);
     } finally { close(); }
   });
 
@@ -1070,20 +1070,20 @@ describe("quota and runtime lifecycle", () => {
     try {
       const a = (await spawn("older")).session;
       const b = (await spawn("latest")).session;
-      const older = mock.blocks.get(a.rex_block_id!)!;
-      status(older, "done");
-      status(mock.blocks.get(b.rex_block_id!)!, "done");
+      const latest = mock.blocks.get(b.rex_block_id!)!;
+      status(mock.blocks.get(a.rex_block_id!)!, "done");
+      status(latest, "done");
       store.onEvent(ev => {
-        if (ev.type === "group.all_idle") mock.blocks.delete(b.rex_block_id!);
+        if (ev.type === "group.all_idle") mock.blocks.delete(a.rex_block_id!);
       });
       store.updateGroup("q", { monitor_enabled: true });
       await Promise.all([d.drainOnce(), d.drainOnce()]);
-      expect(older.sentTexts.at(-1)).toBe(MONITOR_REVALUATION_PROMPT);
+      expect(latest.sentTexts.at(-1)).toBe(MONITOR_REVALUATION_PROMPT);
       expect(mock.getSpawnCount()).toBe(2);
-      status(older, "done");
+      status(latest, "done");
       await d.drainOnce();
       const rows = store.listDeliveries();
-      expect(rows.map(x => [x.target_session, x.status])).toEqual([["latest", "cancelled"], ["older", "delivered"]]);
+      expect(rows.map(x => [x.target_session, x.status])).toEqual([["older", "cancelled"], ["latest", "delivered"]]);
       expect(new Set(rows.map(x => x.event_seq)).size).toBe(1);
     } finally { close(); }
   });
@@ -1099,13 +1099,13 @@ describe("quota and runtime lifecycle", () => {
       status(latest, "done");
       const exec = mock.runner.execSync;
       mock.runner.execSync = (args, opts) =>
-        args.includes("modes") && args.includes(latest.blockId)
+        args.includes("modes") && args.includes(older.blockId)
           ? { status: 0, stdout: '{"modes":[{"number":2004,"set":"false"}]}', stderr: "" }
           : exec(args, opts);
       store.updateGroup("q", { monitor_enabled: true });
       await d.drainOnce();
-      expect(latest.sentTexts).not.toContain(MONITOR_REVALUATION_PROMPT);
-      expect(older.sentTexts.at(-1)).toBe(MONITOR_REVALUATION_PROMPT);
+      expect(older.sentTexts).not.toContain(MONITOR_REVALUATION_PROMPT);
+      expect(latest.sentTexts.at(-1)).toBe(MONITOR_REVALUATION_PROMPT);
       expect(store.listDeliveries().map(x => x.status)).toEqual(["cancelled", "delivered"]);
     } finally { close(); }
   });

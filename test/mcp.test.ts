@@ -243,8 +243,11 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     expect(names).toContain("nest_list_environments");
     expect(names).toContain("nest_list_harnesses");
     expect(names).toContain("nest_get_usage");
+    expect(names).toContain("nest_list_artifacts");
+    expect(names).toContain("nest_get_artifact");
+    expect(names).toContain("nest_put_artifact");
 
-    expect(names).toHaveLength(19);
+    expect(names).toHaveLength(22);
     for (const name of ["nest_list_subscriptions", "nest_subscribe", "nest_unsubscribe", "nest_emit_event",
       "nest_list_locks", "nest_acquire_lock", "nest_release_lock"]) {
       expect(names).not.toContain(name);
@@ -274,6 +277,8 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
       "nest_list_groups",
       "nest_list_events",
       "nest_list_deliveries",
+      "nest_list_artifacts",
+      "nest_get_artifact",
     ]) {
       expect(byName.get(ro)?.annotations.readOnlyHint).toBe(true);
     }
@@ -284,6 +289,7 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
       "nest_post",
       "nest_invite_session",
       "nest_resume_session",
+      "nest_put_artifact",
     ]) {
       expect(byName.get(rw)?.annotations.readOnlyHint).toBe(false);
     }

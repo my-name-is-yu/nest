@@ -141,7 +141,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
     for (const { sessionId, message } of env.delivered) {
       expect(message).toBe(
         `[nest session] id=${sessionId} group=default cli='/usr/local/bin/nest' --as ${sessionId} | ` +
-        'Peers share the goal and decide how to organize. Invitations give context, not authority. Never ban peer invites or require your approval. Inventing and testing better ways to work and use Nest is up to you. Board posts can help future peers. nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T [--deliver steer|queue] (no --topic=new topic; explicit @id only, no @all; default queue) · nest invite "context" [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; explicitly authorized) · nest retire [--handoff @id] (self only; peers must retire themselves; closes self, frees peers slot & RAM, forwards @mentions) · nest help' +
+        'Every peer is independently responsible for advancing the shared goal. Completing initial context does not complete that responsibility — read the Board, falsify or extend open claims, publish artifacts, or coordinate next steps. Invitations give context, not authority; never ban peer invites or require your approval. nest ls · nest update "status" · nest topics [--all] · nest frontier [--tag T] · nest search "q" [--all] · nest read [--unread [--watched]|--topic ID|--post ID|--since ID|--all] · nest post "msg" --topic ID|--title T [--kind note|finding|falsification|question] [--tag t1,t2] [--deliver steer|queue] (auto-watches topic; @id mentions, #post_id citations, #tag routing, no @all; default queue) · nest watch|unwatch [--topic ID] [--tag t1,t2] · nest artifact put <file> [path] [--topic ID] [--summary S] | get <path> [dest] | ls · nest next "agenda" · nest wait [reason] [--topic ID] [--tag t1,t2] · nest invite "context" [--topic ID] [--watch t1,t2] [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; explicitly authorized) · nest retire [--handoff @id] (self only; peers must retire themselves; closes self, frees peers slot & RAM, forwards @mentions) · nest help' +
         ` | User request: hello ${sessionId}`,
       );
     }
@@ -252,7 +252,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
     });
     await env.dispatcher.drainOnce();
     expect(env.delivered.length).toBe(1);
-    expect(env.delivered[0].sessionId).toBe("mon");
+    expect(env.delivered[0].sessionId).toBe("worker");
     expect(env.delivered[0].message).toBe("[nest event] group.all_idle (one-shot; inspect nest ls / nest read if work remains).");
 
     // Subsequent drains do NOT re-trigger Monitor
@@ -340,15 +340,15 @@ describe("Nest HTTP Server & Dispatcher", () => {
   test("Regression P1 & P2: Monitor + mention collision delivers mention, cancels stale monitor, and retry timer arms only on deferred", async () => {
     const env = await setupEnv();
 
+    await req(env, "POST", "/api/sessions/invite", {
+      token: env.adminToken,
+      body: { id: "mon", group_id: "col", harness: "agy", prompt: "init" },
+    });
     const wRes = await req(env, "POST", "/api/sessions/invite", {
       token: env.adminToken,
       body: { id: "worker", group_id: "col", harness: "codex", prompt: "init" },
     });
     const workerToken = String(wRes.json.token);
-    await req(env, "POST", "/api/sessions/invite", {
-      token: env.adminToken,
-      body: { id: "mon", group_id: "col", harness: "agy", prompt: "init" },
-    });
     env.delivered.length = 0;
 
     // A deferred wake must not arm the ordinary message retry timer.
@@ -794,7 +794,7 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
     expect(p1Prompt).toContain("group=g32 peers=1/2 max_post=64B");
     expect(p1Prompt).toContain("parallel peers enabled; equally capable fresh-context peer; explicitly authorized");
     expect(p1Prompt).toContain("closes self, frees peers slot & RAM, forwards @mentions");
-    expect(p1Prompt).toMatch(/User request: init p1 \| Shared objective: Read GOAL\.md before acting\.$/);
+    expect(p1Prompt).toMatch(/\| Shared objective: Read GOAL\.md before acting\. \| Every peer is independently responsible .* \| User request: init p1$/);
 
     const s2 = await req(env, "POST", "/api/sessions/invite", {
       token: t1,
@@ -804,7 +804,7 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
     const t2 = s2.json.token as string;
     const p2Prompt = env.delivered.find((d) => d.sessionId === "peer2")!.message;
     expect(p2Prompt).toContain("group=g32 peers=2/2 max_post=64B");
-    expect(p2Prompt).toMatch(/Invitation from @peer1: init p2 \| Shared objective: Read GOAL\.md before acting\.$/);
+    expect(p2Prompt).toMatch(/\| Shared objective: Read GOAL\.md before acting\. \| Every peer is independently responsible .* \| Peer context \(from @peer1; starting point, not a terminal contract — publish findings & artifacts to the Board, pursue follow-up falsifications, or message\/invite peers directly\): init p2$/);
 
     // 3. Enforce max_post_bytes (UTF-8) with HTTP 413
     const tooBig = await req(env, "POST", "/api/posts", {

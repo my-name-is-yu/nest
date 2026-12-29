@@ -8,10 +8,17 @@ function help(command: string) {
 }
 
 test("command help returns just the selected syntax, including continuations and subcommands", () => {
-  expect(help("invite")).toMatch(/^nest invite .*--rex-session <label>\]$/);
-  expect(help("post")).toMatch(/^nest post .*--deliver steer\|queue\]$/);
+  expect(help("invite")).toMatch(/^nest invite .*--topic <id>.*--watch <tags>.*--rex-session <label>\]$/);
+  expect(help("post")).toMatch(/^nest post .*--kind note\|finding\|falsification\|question.*--deliver steer\|queue\]$/);
+  expect(help("next")).toBe('nest next "<agenda>"');
+  expect(help("wait")).toMatch(/^nest wait \[reason\]/);
+  expect(help("watch")).toMatch(/^nest watch /);
+  expect(help("unwatch")).toMatch(/^nest unwatch /);
+  expect(help("frontier")).toMatch(/^nest frontier /);
+  expect(help("artifact").split("\n").every(line => line.startsWith("nest artifact "))).toBe(true);
   expect(help("list")).toBe(help("ls"));
   expect(help("group").split("\n").every(line => line.startsWith("nest group "))).toBe(true);
+  expect(help("group")).toContain("--default-env <env|none>");
 });
 
 test("group help exposes only the on/off wake switches", () => {
@@ -58,15 +65,20 @@ test("command help is inert with piped input and -- separates literal text", asy
     return { code, out: out.trim(), err };
   }
   try {
-    for (const command of ["post", "group", "stop-all", "invite", "daemon", "mcp"]) {
+    for (const command of ["post", "group", "stop-all", "invite", "daemon", "mcp", "next", "wait", "watch", "unwatch", "frontier", "artifact"]) {
       expect((await cli(command, "--help")).out).toBe(help(command));
     }
     expect((await cli("group", "stop", "g", "-h")).out).toBe(help("group"));
-    expect((await cli("help")).out).not.toMatch(/--unread|\b(?:subscribe|unsubscribe|lock|emit)\b/);
+    const rootHelp = (await cli("help")).out;
+    expect(rootHelp).not.toMatch(/\b(?:subscribe|unsubscribe|lock|emit)\b/);
+    expect(rootHelp).toContain("--unread");
+    expect(rootHelp).toContain("--default-env");
     for (const args of [
       ["read", "--topic-id", "1"], ["read", "--topic", "bad"], ["read", "--limit", "201"],
       ["read", "--since", "0", "--before", "3"], ["read", "--post", "12", "--group", "g"],
-      ["read", "--unread"], ["post", "--topic"], ["post", "--reply-to", "0"], ["post", "--deliver", "invalid"], ["post", "--group", "--all"],
+      ["read", "--watched"], ["read", "--unread", "--since", "0"], ["read", "--unread", "--before", "3"],
+      ["unwatch"], ["artifact", "unknown"],
+      ["post", "--topic"], ["post", "--reply-to", "0"], ["post", "--deliver", "invalid"], ["post", "--group", "--all"],
       ["post", "--group", "a", "--group", "b"], ["invite", "--harnes", "wrong"], ["hosts", "--verbose"],
       ["group", "set", "g", "--monitor-on", "--monitor-off"], ["deliveries", "--status", "typo"],
       ["events", "--since", "-1"], ["delivery", "approve", "bad"], ["stop-all", "extra"],

@@ -293,7 +293,7 @@ export class RexRuntime {
     if (!s.rex_session_id || !s.rex_block_id || s.state === "stopped") return;
     const proc = this.getBlockProcess(s.rex_session_id, s.rex_block_id);
     if (proc.status === "not_found" || proc.status === "exited") return this.recordExit(s);
-    if (!proc.alive || s.harness !== "codex") return;
+    if (!proc.alive || !this.harnesses.isCodex(s.harness)) return;
     const st = this.getBlockProgramStatus(s.rex_session_id, s.rex_block_id);
     if (!st.state) return;
     if (s.state === "blocked" && st.state === "idle" &&
@@ -619,7 +619,7 @@ export class RexRuntime {
           ? (eventData.records[0] as Record<string, unknown> | undefined)
           : undefined);
       // A reopened worker gets a new block mapping before accepting status events.
-      if (session?.state === "stopped" && session.stop_outcome === "stopped") return;
+      if (session?.state === "stopped" && (session.stop_outcome === "stopped" || session.stop_outcome === "hibernated")) return;
       if (session && session.state !== "retired" && rec) {
         const rawSt = String(rec.state ?? "");
         const recMsg = rec.msg ? String(rec.msg) : null;
@@ -1425,8 +1425,7 @@ export class RexRuntime {
         verifyOscSubmit: true,
         preStatusEpoch: preEpoch,
         preStatusUpdatedAt: readyUpdatedAt,
-        initialCodex: mode === "start" && hostName === "local" &&
-          (cfg.name === "codex" || (envConfig?.kind === "local" && basename(argv[0] ?? "") === "codex")),
+        initialCodex: mode === "start" && hostName === "local" && this.harnesses.isCodex(cfg),
         onBeforeSubmit: () => this.cb.onStateChange(session.id, "working", "rex_spawn"),
         onSubmitFailed: () =>
           this.cb.onStateChange(session.id, "idle", "rex_spawn_failed", {
@@ -1441,7 +1440,7 @@ export class RexRuntime {
       this.lastSentAt.set(session.id, Date.now());
 
       let capturedNativeId: string | undefined;
-      if (mode === "start" && cfg.name === "codex" && envConfig?.kind === "cloud") {
+      if (mode === "start" && this.harnesses.isCodex(cfg) && envConfig?.kind === "cloud") {
         this.scheduleCodexCloudIdCapture(session.id, hostName, initialPrompt, submitStartedSec);
         const immediate = await this.tryCaptureCodexCloudNativeId(session.id);
         if (immediate) capturedNativeId = immediate;
@@ -1521,7 +1520,7 @@ export class RexRuntime {
     if (!this.getBlockProcess(s.rex_session_id, s.rex_block_id, s.host).alive) return null;
     const st = this.getBlockProgramStatus(s.rex_session_id, s.rex_block_id, s.host);
     const cfg = this.harnesses.get(s.harness);
-    if (st.status !== "ok" || (s.harness === "codex" && !st.state)) return null;
+    if (st.status !== "ok" || (this.harnesses.isCodex(s.harness) && !st.state)) return null;
     // A late OSC event must not let us wake a different worker during work or human approval.
     if (st.state === "working" || st.state === "blocked") {
       this.cb.onStateChange(s.id, st.state, "rex_osc7501", st.state === "blocked" ? {
@@ -1544,7 +1543,12 @@ export class RexRuntime {
     return st;
   }
 
-  tryWake(s: SessionRecord, prompt: string, epoch: number): DeliverResult | { status: "unsent" } {
+  tryWake(
+    s: SessionRecord,
+    prompt: string,
+    epoch: number,
+    isStillValid?: (s: SessionRecord) => boolean,
+  ): DeliverResult | { status: "unsent" } {
     const status = this.inspectWakeTarget(s);
     if (!status) return { status: "unsent" };
     const sid = s.rex_session_id!, bid = s.rex_block_id!;
@@ -1554,7 +1558,8 @@ export class RexRuntime {
     const bracketed = this.bracketedPasteMode(s.host, sid, bid);
     if (bracketed === null) return { status: "unsent" };
     this.watchSession(sid, s.host);
-    if (!this.store.wakeIsCurrent(s, epoch)) return { status: "unsent" };
+    const valid = isStillValid ? isStillValid(s) : this.store.wakeIsCurrent(s, epoch);
+    if (!valid) return { status: "unsent" };
     // Paste and submit in a single terminal write. Never clear or edit the user's input.
     const input = (bracketed ? "\x1b[200~" + prompt + "\x1b[201~" : prompt) + submit;
     const sent = this.execHost(s.host, ["send", "-s", sid, "-b", bid], { input, timeout: 5000 });
@@ -1610,7 +1615,7 @@ export class RexRuntime {
     }
 
     if (proc.status === "exited" || proc.status === "not_found") {
-      if (!explicitResume && (session.harness === "codex" || session.stop_outcome)) {
+      if (!explicitResume && (this.harnesses.isCodex(session.harness) || session.stop_outcome)) {
         if (hasIds) this.recordExit(session);
         return { status: "failed", permanent: true, reason: "Block unavailable; explicit resume required" };
       }
@@ -1638,6 +1643,7 @@ export class RexRuntime {
               rex_session_id: reopened.rex_session_id,
               rex_block_id: reopened.rex_block_id,
               state: reopened.state,
+              stop_outcome: null,
               blocked_kind: reopened.blocked_kind ?? null,
               state_reason: reopened.blocked_reason ?? null,
             },
@@ -1691,7 +1697,7 @@ export class RexRuntime {
       };
     }
 
-    if (session.harness === "codex" && !st.state) {
+    if (this.harnesses.isCodex(session.harness) && !st.state) {
       return { status: "deferred", reason: "Waiting for Codex activity status" };
     }
     const workingPolicy = workingDeliveryOverride ?? cfg?.working_delivery ?? "defer";
@@ -1844,7 +1850,7 @@ export class RexRuntime {
       };
     }
     if (isNonLocalEnv) {
-      if (session.state === "stopped" && session.stop_outcome === "stopped") {
+      if (session.state === "stopped" && (session.stop_outcome === "stopped" || session.stop_outcome === "hibernated")) {
         return { ok: true, outcome: "stopped", alreadyGone: true };
       }
       return {

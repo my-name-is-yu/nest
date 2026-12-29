@@ -149,11 +149,13 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "nest_retire_session",
     title: "Retire current Nest session",
-    description: "Mark this session as retired, closing its block if managed and freeing its group session_cap slot.",
+    description: "Mark this session as retired, closing its block if managed, freeing its group session_cap slot, and optionally handing off mentions & watches.",
     inputSchema: {
       type: "object",
       properties: {
         session_id: OPTIONAL_SESSION_ID_PROP,
+        handoff_to: { type: "string", description: "Optional target session handle (@target or target) to inherit mentions and watches." },
+        reason: { type: "string", description: "Optional factual retirement reason." },
       },
       additionalProperties: false,
     },
@@ -276,6 +278,8 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
         model: { type: "string", description: "Optional model identifier." },
         description: { type: "string", description: "Optional session description." },
         rex_session: { type: "string", description: "Optional Rex session label." },
+        topics: { type: "array", items: { type: "integer", minimum: 1 }, description: "Optional topic IDs to auto-watch." },
+        watch_tags: { type: "array", items: { type: "string" }, description: "Optional semantic tags to auto-watch (max 8)." },
         session_id: OPTIONAL_SESSION_ID_PROP,
       },
       required: ["prompt"],
@@ -387,6 +391,61 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
       additionalProperties: false,
     },
     annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "nest_list_artifacts",
+    title: "List group artifacts",
+    description: "List symmetric group artifacts (latest revision per path by default, or all revisions when all_revs=true).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        group_id: { type: "string", description: "Group ID (defaults to session group or default)." },
+        topic_id: { type: "integer", minimum: 1, description: "Optional topic ID filter." },
+        prefix: { type: "string", description: "Optional logical_path prefix filter." },
+        all_revs: { type: "boolean", description: "Return all revisions instead of latest per logical_path." },
+        session_id: OPTIONAL_SESSION_ID_PROP,
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "nest_get_artifact",
+    title: "Get group artifact",
+    description: "Download a symmetric group artifact by logical_path (and optional revision), returning UTF-8 text or base64 bytes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", minLength: 1, description: "Relative POSIX logical_path." },
+        group_id: { type: "string", description: "Group ID (defaults to session group or default)." },
+        rev: { type: "integer", minimum: 1, description: "Optional revision number (defaults to latest)." },
+        encoding: { type: "string", enum: ["utf8", "base64"], description: "Return encoding (default: utf8)." },
+        session_id: OPTIONAL_SESSION_ID_PROP,
+      },
+      required: ["path"],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "nest_put_artifact",
+    title: "Publish group artifact",
+    description: "Upload a symmetric group artifact (UTF-8 text or base64) and optionally link it to a board topic.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", minLength: 1, description: "Relative POSIX logical_path." },
+        content: { type: "string", description: "Artifact payload (UTF-8 text or base64 when encoding='base64')." },
+        encoding: { type: "string", enum: ["utf8", "base64"], description: "Input encoding (default: utf8)." },
+        group_id: { type: "string", description: "Optional target group ID." },
+        topic_id: { type: "integer", minimum: 1, description: "Optional topic ID to post an [artifact] announcement." },
+        summary: { type: "string", description: "Optional concise summary." },
+        session_id: OPTIONAL_SESSION_ID_PROP,
+      },
+      required: ["path", "content"],
+      additionalProperties: false,
+    },
+    annotations: WRITE_ANNOTATIONS,
   },
 ];
 
@@ -1486,12 +1545,17 @@ export class NestMcpBridge {
 
       case "nest_retire_session": {
         const reqSid = this.optionalString(args, "session_id");
+        const handoffTo = this.optionalString(args, "handoff_to")?.trim() || undefined;
+        const reason = this.optionalString(args, "reason");
         const identity = await this.ensureActiveParticipant(ctx, meta, reqSid);
         const res = await this.nestFetch(
-          "PATCH",
-          `/api/sessions/${encodeURIComponent(identity.sessionId)}`,
+          "POST",
+          `/api/sessions/${encodeURIComponent(identity.sessionId)}/retire`,
           identity.sessionToken,
-          { state: "retired" },
+          {
+            ...(handoffTo !== undefined ? { handoff_to: handoffTo } : {}),
+            ...(reason !== undefined ? { reason } : {}),
+          },
         );
         return { acting_session_id: identity.sessionId, ...res };
       }
@@ -1589,6 +1653,26 @@ export class NestMcpBridge {
         const description = this.optionalString(args, "description");
         const rexSession = this.optionalString(args, "rex_session")?.trim() || undefined;
         const reqSid = this.optionalString(args, "session_id");
+        let topics: number[] | undefined;
+        if (args.topics !== undefined) {
+          if (!Array.isArray(args.topics)) throw new ToolInputError('"topics" must be an array of positive integers');
+          topics = args.topics.map((t) => {
+            if (typeof t !== "number" || !Number.isSafeInteger(t) || t < 1) {
+              throw new ToolInputError('"topics" entries must be positive integers');
+            }
+            return t;
+          });
+        }
+        let watchTags: string[] | undefined;
+        if (args.watch_tags !== undefined) {
+          if (!Array.isArray(args.watch_tags)) throw new ToolInputError('"watch_tags" must be an array of strings');
+          watchTags = args.watch_tags.map((t) => {
+            if (typeof t !== "string" || !t.trim()) {
+              throw new ToolInputError('"watch_tags" entries must be non-empty strings');
+            }
+            return t.trim();
+          });
+        }
 
         const identity = await this.ensureActiveParticipant(ctx, meta, reqSid);
         const res = await this.nestFetch("POST", "/api/sessions/invite", identity.sessionToken, {
@@ -1602,6 +1686,8 @@ export class NestMcpBridge {
           ...(model ? { model } : {}),
           ...(description !== undefined ? { description } : {}),
           ...(rexSession ? { rex_session: rexSession } : {}),
+          ...(topics ? { topics } : {}),
+          ...(watchTags ? { watch_tags: watchTags } : {}),
         });
         return { acting_session_id: identity.sessionId, ...res };
       }
@@ -1675,6 +1761,120 @@ export class NestMcpBridge {
         if (target !== undefined) qs.set("target", target);
         const q = qs.toString();
         return await this.nestFetch("GET", `/api/deliveries${q ? `?${q}` : ""}`, token);
+      }
+
+      case "nest_list_artifacts": {
+        const reqSid = this.optionalString(args, "session_id");
+        const { token, sessionId } = await this.resolveReadOnlyToken(ctx, meta, reqSid);
+        const qs = new URLSearchParams();
+        const groupId = this.optionalString(args, "group_id")?.trim();
+        const topicId = this.optionalInt(args, "topic_id", 1);
+        const prefix = this.optionalString(args, "prefix");
+        const allRevs = this.optionalBool(args, "all_revs");
+        if (groupId) qs.set("group", groupId);
+        if (topicId !== undefined) qs.set("topic_id", String(topicId));
+        if (prefix !== undefined) qs.set("prefix", prefix);
+        if (allRevs) qs.set("all_revs", "1");
+        if (sessionId) qs.set("session_id", sessionId);
+        const q = qs.toString();
+        return await this.nestFetch("GET", `/api/artifacts${q ? `?${q}` : ""}`, token);
+      }
+
+      case "nest_get_artifact": {
+        const reqSid = this.optionalString(args, "session_id");
+        const { token, sessionId } = await this.resolveReadOnlyToken(ctx, meta, reqSid);
+        const logicalPath = this.requiredString(args, "path").trim();
+        const groupId = this.optionalString(args, "group_id")?.trim();
+        const rev = this.optionalInt(args, "rev", 1);
+        const encoding = this.optionalString(args, "encoding") ?? "utf8";
+        const qs = new URLSearchParams({ path: logicalPath });
+        if (groupId) qs.set("group", groupId);
+        if (rev !== undefined) qs.set("rev", String(rev));
+        if (sessionId) qs.set("session_id", sessionId);
+        let res: Response;
+        try {
+          res = await fetch(`${this.nestUrl}/api/artifacts/content?${qs.toString()}`, {
+            method: "GET",
+            headers: { Authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(this.requestTimeoutMs),
+          });
+        } catch (err) {
+          throw new NestApiError(
+            502,
+            `Nest daemon is unreachable at ${this.nestUrl}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        if (!res.ok) {
+          const text = await res.text();
+          let msg = `Nest API returned HTTP ${res.status}`;
+          try {
+            const parsed = JSON.parse(text) as Record<string, unknown>;
+            if (typeof parsed.error === "string") msg = parsed.error;
+          } catch {}
+          throw new NestApiError(res.status, msg);
+        }
+        const buf = Buffer.from(await res.arrayBuffer());
+        return {
+          logical_path: logicalPath,
+          rev: Number(res.headers.get("x-nest-artifact-rev") || rev || 1),
+          sha256: res.headers.get("x-nest-artifact-sha256") || "",
+          size_bytes: buf.length,
+          encoding,
+          content: encoding === "base64" ? buf.toString("base64") : buf.toString("utf8"),
+        };
+      }
+
+      case "nest_put_artifact": {
+        const logicalPath = this.requiredString(args, "path").trim();
+        if (typeof args.content !== "string") {
+          throw new ToolInputError('"content" must be a string');
+        }
+        const encoding = this.optionalString(args, "encoding") ?? "utf8";
+        const groupId = this.optionalString(args, "group_id")?.trim();
+        const topicId = this.optionalInt(args, "topic_id", 1);
+        const summary = this.optionalString(args, "summary");
+        const reqSid = this.optionalString(args, "session_id");
+        const identity = await this.ensureActiveParticipant(ctx, meta, reqSid);
+        const bytes =
+          encoding === "base64"
+            ? Buffer.from(args.content, "base64")
+            : Buffer.from(args.content, "utf8");
+        const qs = new URLSearchParams({ path: logicalPath });
+        if (groupId) qs.set("group", groupId);
+        if (topicId !== undefined) qs.set("topic_id", String(topicId));
+        if (summary !== undefined) qs.set("summary", summary);
+        let res: Response;
+        try {
+          res = await fetch(`${this.nestUrl}/api/artifacts?${qs.toString()}`, {
+            method: "PUT",
+            headers: {
+              Authorization: `Bearer ${identity.sessionToken}`,
+              "Content-Type": "application/octet-stream",
+            },
+            body: bytes,
+            signal: AbortSignal.timeout(this.requestTimeoutMs),
+          });
+        } catch (err) {
+          throw new NestApiError(
+            502,
+            `Nest daemon is unreachable at ${this.nestUrl}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        const text = await res.text();
+        let parsed: Record<string, unknown> = {};
+        if (text.trim()) {
+          try {
+            const json = JSON.parse(text);
+            parsed = isObjectRecord(json) ? json : { value: json };
+          } catch {
+            parsed = { raw: text };
+          }
+        }
+        if (!res.ok) {
+          const msg = typeof parsed.error === "string" ? parsed.error : `Nest API returned HTTP ${res.status}`;
+          throw new NestApiError(res.status, msg);
+        }
+        return { acting_session_id: identity.sessionId, ...parsed };
       }
 
       default:

@@ -214,26 +214,42 @@ describe("NestStore", () => {
     store.close();
   });
 
-  test("latest eligible idle worker only, once per activity even when targets change", () => {
+  test("longest-sleeping and unseen-post idle workers prioritized, once per activity even when targets change", () => {
     const { store, add, claim } = lab();
     add("a"); add("b"); add("c");
     store.updateSession("a", { state: "working" });
+    const aActiveAt = store.getSession("a")!.last_activity_at;
     store.updateSession("a", { state: "idle" });
+    // working -> idle does NOT bump last_activity_at
+    expect(store.getSession("a")!.last_activity_at).toBe(aActiveAt);
+    // Give 'a' a far-future last_activity_at so longest-sleeping ASC ordering prefers 'b' instead of 'a'
     store.db.exec("UPDATE sessions SET last_activity_at = '2099-01-01' WHERE id = 'a'");
     const first = claim()!;
-    expect(first.session.id).toBe("a");
+    expect(first.session.id).toBe("b");
     expect(claim()).toBeUndefined();
     store.completeDeliveries([first.id]);
+    store.updateSession("b", { state: "working" });
+    const p = store.createPost({ author: "b", group_id: "lab", author_trust_tier: "standard", body: "Done." });
+    store.updateSession("b", { state: "idle" });
+    expect(claim()).toBeUndefined();
+
+    // Mark 'b' and 'c' as having read p.post.id while 'a' still has unseen posts (last_read_post_id = 0 < maxPostId)
+    store.db.exec(`UPDATE sessions SET last_read_post_id = ${p.post.id} WHERE id IN ('b', 'c')`);
+    store.updateSession("c", { state: "working" });
+    store.updateSession("c", { state: "idle" });
+    const unseenFirst = claim()!;
+    expect(unseenFirst.session.id).toBe("a");
+    store.completeDeliveries([unseenFirst.id]);
     store.updateSession("a", { state: "working" });
-    store.createPost({ author: "a", author_trust_tier: "standard", body: "Done." });
     store.updateSession("a", { state: "idle" });
     expect(claim()).toBeUndefined();
+
     for (const id of ["b", "c", "a", "b", "b"]) {
       store.updateSession(id, { state: "working" });
       expect(claim()).toBeUndefined();
       store.updateSession(id, { state: "idle" });
       const next = claim()!;
-      expect(next.epoch).toBeGreaterThan(first.epoch);
+      expect(next.epoch).toBeGreaterThan(unseenFirst.epoch);
       store.completeDeliveries([next.id]);
       store.updateSession(next.session.id, { state: "working" });
       store.updateSession(next.session.id, { state: "idle" });
