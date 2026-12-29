@@ -754,7 +754,7 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     store.close();
   });
 
-  test("long local Codex startup frames one paste and never retries Enter on unchanged idle", async () => {
+  test.each(["codex", "codex-low"])("long local Codex startup frames one paste and never retries Enter on unchanged idle (%s)", async (harness) => {
     const dir = mkdtempSync(join(tmpdir(), "nest-rex-paste-"));
     tempDirs.push(dir);
     const paths = getNestPaths(dir);
@@ -762,11 +762,12 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     const mock = createMockRex();
     const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:7431", "/usr/local/bin/nest", {
       rexRunner: mock.runner,
+      extraHarnesses: { "codex-low": { start_cmd: ["codex", "-p", "cl32-low"], osc7501: true } },
     });
     Object.assign(dispatcher.rex, { submitDelayMs: 0, verifySubmitDelayMs: 5 });
     await dispatcher.start();
     const spawn = (id: string, prompt: string) => dispatcher.spawnSession(
-      { id, harness: "codex", prompt, group_id: "g-paste" },
+      { id, harness, prompt, group_id: "g-paste" },
       { kind: "admin", trustTier: "human" },
     );
     try {

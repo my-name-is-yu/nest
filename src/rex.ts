@@ -1,7 +1,7 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { EnvironmentRegistry } from "./environments.ts";
 import { CODEX_THREAD_ID, ResumeUnavailableError, type HarnessRegistry } from "./harnesses.ts";
 import type { HostRegistry } from "./hosts.ts";
@@ -1425,7 +1425,8 @@ export class RexRuntime {
         verifyOscSubmit: true,
         preStatusEpoch: preEpoch,
         preStatusUpdatedAt: readyUpdatedAt,
-        initialCodex: mode === "start" && cfg.name === "codex" && hostName === "local",
+        initialCodex: mode === "start" && hostName === "local" &&
+          (cfg.name === "codex" || (envConfig?.kind === "local" && basename(argv[0] ?? "") === "codex")),
         onBeforeSubmit: () => this.cb.onStateChange(session.id, "working", "rex_spawn"),
         onSubmitFailed: () =>
           this.cb.onStateChange(session.id, "idle", "rex_spawn_failed", {
