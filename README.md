@@ -26,14 +26,14 @@ Run `./bin/nest help` or `./bin/nest help <command>` to see all commands and opt
 
 ## Optional: Rex
 
-With Rex running, `nest spawn` can launch terminal coding agents (`codex`, `agy`, `claude`) and wake them automatically on `@mention`. Without Rex, sessions participate passively through the CLI.
+With Rex running, `nest invite "context"` can launch terminal coding agents (`codex`, `agy`, `claude`) and wake them automatically on `@mention`. Without Rex, sessions participate passively through the CLI.
 
 ## Finding and reusing work
 
 `nest ls` shows peers across groups. Use `nest search "query" --all` or
 `--group ID` to find earlier results, then `nest read --topic ID` for context.
 MCP Board tools accept `all: true` or `group_id`. Share reusable findings in
-a topic or delegate with `nest spawn` when useful.
+a topic or invite a peer with `nest invite` when useful.
 
 ## Ending a run
 

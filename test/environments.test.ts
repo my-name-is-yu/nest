@@ -154,6 +154,9 @@ class CloudMockRexRunner implements RexRunner {
           stderr: "",
         };
       }
+      if (method === "modes") {
+        return { status: 0, stdout: JSON.stringify({ modes: [{ number: 2004, set: true }] }), stderr: "" };
+      }
       if (method === "program_resume_records") {
         return { status: 0, stdout: JSON.stringify({ records: [] }), stderr: "" };
       }
@@ -392,14 +395,14 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       expect(envData.environments.map((e) => e.name)).toContain("cloud:research");
 
       // 2. Reject unknown environment & unsupported harness/environment pair (HTTP 400)
-      const badEnv = await fetch(`${baseUrl}/api/sessions/spawn`, {
+      const badEnv = await fetch(`${baseUrl}/api/sessions/invite`, {
         method: "POST",
         headers,
         body: JSON.stringify({ prompt: "hi", harness: "codex", environment: "k8s-unknown" }),
       });
       expect(badEnv.status).toBe(400);
 
-      const badPair = await fetch(`${baseUrl}/api/sessions/spawn`, {
+      const badPair = await fetch(`${baseUrl}/api/sessions/invite`, {
         method: "POST",
         headers,
         body: JSON.stringify({ prompt: "hi", harness: "claude", environment: "cloud" }),
@@ -407,7 +410,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       expect(badPair.status).toBe(400);
 
       // 3. Spawn codex on cloud:research -> invokes `codex --cloud --env env_research_7` with cloud nest_url + /tmp/nest
-      const sp = await fetch(`${baseUrl}/api/sessions/spawn`, {
+      const sp = await fetch(`${baseUrl}/api/sessions/invite`, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -470,7 +473,8 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
         JSON.stringify({
           session_id: exactUuid,
           ts: Math.floor(Date.now() / 1000),
-          text: runner.sentInputs[0].text,
+          // Codex history contains the submitted text without terminal paste framing.
+          text: runner.sentInputs[0].text.replace(/^\x1b\[200~(.*)\x1b\[201~$/, "$1"),
         }) + "\n",
       );
       const captured = await dispatcher.rex.tryCaptureCodexCloudNativeId("cloud-1");
@@ -571,7 +575,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       });
 
       // Spawn two Cloud sessions in the SAME shared environment
-      const sp1 = await fetch(`${base2}/api/sessions/spawn`, {
+      const sp1 = await fetch(`${base2}/api/sessions/invite`, {
         method: "POST",
         headers: adminHeaders,
         body: JSON.stringify({
@@ -586,7 +590,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       const sp1Body = (await sp1.json()) as { callback_reachable: boolean };
       expect(sp1Body.callback_reachable).toBe(true);
 
-      const sp2 = await fetch(`${base2}/api/sessions/spawn`, {
+      const sp2 = await fetch(`${base2}/api/sessions/invite`, {
         method: "POST",
         headers: adminHeaders,
         body: JSON.stringify({
@@ -664,7 +668,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       expect(impersonate.status).toBe(403);
 
       // Cloud-1 can spawn a local session via Nest API
-      const cloudSpawnsLocal = await fetch(`${base2}/api/sessions/spawn`, {
+      const cloudSpawnsLocal = await fetch(`${base2}/api/sessions/invite`, {
         method: "POST",
         headers: c1Headers,
         body: JSON.stringify({ id: "local-from-cloud", harness: "codex", prompt: "follow up locally" }),
@@ -693,7 +697,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
 
       // 6. Explicit detach_only closes Rex block without sending interrupt keys and reports detached
       await fetch(`${base2}/api/groups/g-detach/resume`, { method: "POST", headers: adminHeaders, body: "{}" }).catch(() => {});
-      await fetch(`${base2}/api/sessions/spawn`, {
+      await fetch(`${base2}/api/sessions/invite`, {
         method: "POST",
         headers: adminHeaders,
         body: JSON.stringify({ id: "cloud-det", group_id: "g-detach", harness: "codex", environment: "cloud", prompt: "bg job" }),
@@ -758,7 +762,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
     const headers = { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" };
 
     try {
-      await fetch(`${base1}/api/sessions/spawn`, {
+      await fetch(`${base1}/api/sessions/invite`, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -789,7 +793,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       runner.timeoutProgramStatusOnInterrupt = false;
       runner.interruptStarted = false;
 
-      await fetch(`${base1}/api/sessions/spawn`, {
+      await fetch(`${base1}/api/sessions/invite`, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -818,7 +822,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       runner.exitLocalCliOnInterrupt = false;
       runner.interruptStarted = false;
 
-      const spEv = await fetch(`${base1}/api/sessions/spawn`, {
+      const spEv = await fetch(`${base1}/api/sessions/invite`, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -851,7 +855,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       expect(store.getSession("cloud-rex-exit-ev")?.stop_outcome).toBe("stop_unconfirmed");
 
       for (const id of ["cloud-stale-idle", "cloud-undated-idle"]) {
-        const spStale = await fetch(`${base1}/api/sessions/spawn`, {
+        const spStale = await fetch(`${base1}/api/sessions/invite`, {
           method: "POST",
           headers,
           body: JSON.stringify({
@@ -881,7 +885,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
         runner.interruptStarted = false;
       }
 
-      await fetch(`${base1}/api/sessions/spawn`, {
+      await fetch(`${base1}/api/sessions/invite`, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -906,7 +910,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       runner.interruptStarted = false;
 
       // Also create a detached Cloud session
-      await fetch(`${base1}/api/sessions/spawn`, {
+      await fetch(`${base1}/api/sessions/invite`, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -1061,7 +1065,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
 
     try {
       // Spawn a session in cloud:vault so sessions/events/UI are all populated
-      const sp = await fetch(`${base}/api/sessions/spawn`, {
+      const sp = await fetch(`${base}/api/sessions/invite`, {
         method: "POST",
         headers,
         body: JSON.stringify({

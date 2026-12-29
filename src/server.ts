@@ -333,7 +333,7 @@ export function createNestServer(cfg: ServerConfig) {
           return jsonResp({ ...reg, session: publicSession(reg.session) }, reg.created ? 201 : 200);
         }
 
-        if (method === "POST" && path === "/api/sessions/spawn") {
+        if (method === "POST" && path === "/api/sessions/invite") {
           const body = await readJsonBody(req);
           const prompt = String(body.prompt || "").trim();
           if (!prompt) throw new HttpError(400, "prompt is required");

@@ -46,7 +46,7 @@ Sessions, Hosts, Harnesses & Provider Usage:
            [--rex-session <sid>] [--rex-block <bid>] [--cwd <dir>] [--desc <text>]
            [--state <state>] [--blocked-kind <k>] [--reason <text>] [--trust-tier <tier>]
   update [description] [--id <name>] [--state working|idle|blocked|unknown] [--blocked-kind <k>] [--reason <text>]
-  spawn "<prompt>" [--id <name>] [--host <name>] [--harness <name>] [--env <name>]
+  invite "<context>" [--id <name>] [--host <name>] [--harness <name>] [--env <name>]
         [--group <g>] [--cwd <dir>] [--model <m>] [--desc <text>] [--rex-session <label>]
   resume <id> [prompt]
   retire [id] [--handoff <target_id>] [--reason <text>]
@@ -664,12 +664,12 @@ async function main() {
     return;
   }
 
-  if (cmd === "spawn") {
+  if (cmd === "invite") {
     const { pos, opts } = parseOpts(args, "id harness host env group cwd model desc rex-session", Infinity);
     let prompt = pos.join(" ").trim();
     if (!prompt) prompt = (await readStdinIfPiped()).trim();
-    if (!prompt) throw new Error("Prompt is required for nest spawn");
-    const d = await api(flags, "POST", "/api/sessions/spawn", {
+    if (!prompt) throw new Error("Context is required for nest invite");
+    const d = await api(flags, "POST", "/api/sessions/invite", {
       id: opts.id ? String(opts.id) : undefined,
       prompt,
       harness: opts.harness ? String(opts.harness) : undefined,
@@ -685,7 +685,7 @@ async function main() {
     const s = d.session as Record<string, unknown>;
     for (const warning of (d.warnings as string[] | undefined) ?? []) console.error(`warning: ${warning}`);
     console.log(
-      `spawned ${s.id} (host=${s.host}, env=${s.environment}, group=${s.group_id}, ${s.harness}/${s.transport}, state=${s.state}, rex=${s.rex_session_id || "-"}/${s.rex_block_id || "-"})` +
+      `invited ${s.id} (host=${s.host}, env=${s.environment}, group=${s.group_id}, ${s.harness}/${s.transport}, state=${s.state}, rex=${s.rex_session_id || "-"}/${s.rex_block_id || "-"})` +
         (d.blocked_reason ? `\n  blocked:${s.blocked_kind ?? "other"}: ${d.blocked_reason}` : ""),
     );
     return;

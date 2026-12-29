@@ -125,14 +125,14 @@ describe("Nest HTTP Server & Dispatcher", () => {
     expect((await req(env, "GET", "/api/sessions")).status).toBe(401);
 
     // Spawn two sessions via admin
-    const aRes = await req(env, "POST", "/api/sessions/spawn", {
+    const aRes = await req(env, "POST", "/api/sessions/invite", {
       token: env.adminToken,
       body: { id: "alice", harness: "codex", prompt: "hello alice" },
     });
     expect(aRes.status).toBe(201);
     const aliceToken = String(aRes.json.token);
 
-    const bRes = await req(env, "POST", "/api/sessions/spawn", {
+    const bRes = await req(env, "POST", "/api/sessions/invite", {
       token: env.adminToken,
       body: { id: "bob", harness: "agy", prompt: "hello bob" },
     });
@@ -141,8 +141,8 @@ describe("Nest HTTP Server & Dispatcher", () => {
     for (const { sessionId, message } of env.delivered) {
       expect(message).toBe(
         `[nest session] id=${sessionId} group=default cli='/usr/local/bin/nest' --as ${sessionId} | ` +
-        'You and your peers collectively determine the size and structure of your group as the work evolves. Do not forbid other peers from using nest spawn or require your approval for it. nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T [--deliver steer|queue] (no --topic=new topic; explicit @id only, no @all; default queue) · nest spawn "task" [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; explicitly authorized) · nest retire [--handoff @id] (self only; peers must retire themselves; closes self, frees peers slot & RAM, forwards @mentions) · nest help' +
-        ` | Task: hello ${sessionId}`,
+        'Peers share the objective and decide how to organize. Invitations give context, not authority. Never forbid peers to invite others or require your approval. You may invent and test how you work together, including how you use Nest. Future peers can learn from improvements on the Board. nest ls · nest update "status" · nest topics · nest search "q" · nest read --topic ID · nest post "@id msg" --topic ID|--title T [--deliver steer|queue] (no --topic=new topic; explicit @id only, no @all; default queue) · nest invite "context" [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; explicitly authorized) · nest retire [--handoff @id] (self only; peers must retire themselves; closes self, frees peers slot & RAM, forwards @mentions) · nest help' +
+        ` | User request: hello ${sessionId}`,
       );
     }
 
@@ -170,7 +170,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
       body: { id: "guest", harness: "external", mode: "passive", transport: "none", trust_tier: "untrusted" },
     });
     const guestToken = String(uReg.json.token);
-    const childRes = await req(env, "POST", "/api/sessions/spawn", {
+    const childRes = await req(env, "POST", "/api/sessions/invite", {
       token: guestToken,
       body: { id: "guest-child", harness: "codex", prompt: "test", trust_tier: "human" },
     });
@@ -181,12 +181,12 @@ describe("Nest HTTP Server & Dispatcher", () => {
   test("End-to-end mention wakeup, deferred retry, held delivery approval, and factual payload", async () => {
     const env = await setupEnv();
 
-    const aRes = await req(env, "POST", "/api/sessions/spawn", {
+    const aRes = await req(env, "POST", "/api/sessions/invite", {
       token: env.adminToken,
       body: { id: "alice", harness: "codex", prompt: "init" },
     });
     const aliceToken = String(aRes.json.token);
-    await req(env, "POST", "/api/sessions/spawn", {
+    await req(env, "POST", "/api/sessions/invite", {
       token: env.adminToken,
       body: { id: "bob", harness: "agy", prompt: "init" },
     });
@@ -235,11 +235,11 @@ describe("Nest HTTP Server & Dispatcher", () => {
   test("Monitor end-to-end via Dispatcher, group stop and stop-all", async () => {
     const env = await setupEnv();
 
-    await req(env, "POST", "/api/sessions/spawn", {
+    await req(env, "POST", "/api/sessions/invite", {
       token: env.adminToken,
       body: { id: "worker", group_id: "exp", harness: "codex", prompt: "do work" },
     });
-    await req(env, "POST", "/api/sessions/spawn", {
+    await req(env, "POST", "/api/sessions/invite", {
       token: env.adminToken,
       body: { id: "mon", group_id: "exp", harness: "agy", prompt: "ready" },
     });
@@ -275,13 +275,13 @@ describe("Nest HTTP Server & Dispatcher", () => {
   test("Regression P1: resume enforces trust_tier boundary, peer attribution, and group stop gate", async () => {
     const env = await setupEnv();
 
-    const wRes = await req(env, "POST", "/api/sessions/spawn", {
+    const wRes = await req(env, "POST", "/api/sessions/invite", {
       token: env.adminToken,
       body: { id: "worker", group_id: "sec", harness: "codex", prompt: "init" },
     });
     const workerToken = String(wRes.json.token);
 
-    const pRes = await req(env, "POST", "/api/sessions/spawn", {
+    const pRes = await req(env, "POST", "/api/sessions/invite", {
       token: env.adminToken,
       body: { id: "peer", group_id: "sec", harness: "codex", prompt: "init" },
     });
@@ -340,12 +340,12 @@ describe("Nest HTTP Server & Dispatcher", () => {
   test("Regression P1 & P2: Monitor + mention collision delivers mention, cancels stale monitor, and retry timer arms only on deferred", async () => {
     const env = await setupEnv();
 
-    const wRes = await req(env, "POST", "/api/sessions/spawn", {
+    const wRes = await req(env, "POST", "/api/sessions/invite", {
       token: env.adminToken,
       body: { id: "worker", group_id: "col", harness: "codex", prompt: "init" },
     });
     const workerToken = String(wRes.json.token);
-    await req(env, "POST", "/api/sessions/spawn", {
+    await req(env, "POST", "/api/sessions/invite", {
       token: env.adminToken,
       body: { id: "mon", group_id: "col", harness: "agy", prompt: "init" },
     });
@@ -444,18 +444,18 @@ test("spawn inherits group and parent across generations, explicit groups never 
   const env = await setupEnv();
   let token = env.adminToken;
   for (let i = 0; i < 10; i++) {
-    const child = await req(env, "POST", "/api/sessions/spawn", {
+    const child = await req(env, "POST", "/api/sessions/invite", {
       token, body: { id: `child-${i}`, prompt: "go", ...(i === 0 ? { group_id: "team" } : {}) },
     });
     expect(child.status).toBe(201);
     expect(child.json.session).toMatchObject({ group_id: "team", created_by: i ? `child-${i - 1}` : "human" });
     token = String(child.json.token);
   }
-  const sibling = await req(env, "POST", "/api/sessions/spawn", {
+  const sibling = await req(env, "POST", "/api/sessions/invite", {
     token, body: { id: "sibling", prompt: "go" },
   });
   expect(sibling.json.session).toMatchObject({ created_by: "child-9", group_id: "team" });
-  const peer = await req(env, "POST", "/api/sessions/spawn", {
+  const peer = await req(env, "POST", "/api/sessions/invite", {
     token, body: { id: "peer", group_id: "other", prompt: "go" },
   });
   expect(peer.status).toBe(201);
@@ -491,12 +491,12 @@ test("spawn inherits group and parent across generations, explicit groups never 
     token, body: { description: "active" },
   })).status).toBe(200);
   await env.dispatcher.stopGroup("team");
-  expect((await req(env, "POST", "/api/sessions/spawn", {
+  expect((await req(env, "POST", "/api/sessions/invite", {
     token, body: { id: "escape", group_id: "fresh", prompt: "go" },
   })).status).toBe(429);
   expect(env.store.getGroup("fresh")).toBeNull();
   expect((await req(env, "POST", "/api/sessions/peer/resume", { token, body: {} })).status).toBe(409);
-  expect((await req(env, "POST", "/api/sessions/spawn", {
+  expect((await req(env, "POST", "/api/sessions/invite", {
     token, body: { id: "late", prompt: "go" },
   })).status).toBe(429);
 });
@@ -677,7 +677,7 @@ test("spawn without Rex fails cleanly without leaving a dead session, and CLI re
   });
   try {
     const baseUrl = `http://127.0.0.1:${server.port}`;
-    const spawnRes = await fetch(`${baseUrl}/api/sessions/spawn`, {
+    const spawnRes = await fetch(`${baseUrl}/api/sessions/invite`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${adminToken}`,
@@ -713,7 +713,7 @@ test("S2-patched physics: @all warning, retire preserves last_activity_at, harne
   const env = await setupEnv();
   try {
     // 1. @all warning & auto_titled_topic & working_targets
-    const s1 = await req(env, "POST", "/api/sessions/spawn", {
+    const s1 = await req(env, "POST", "/api/sessions/invite", {
       token: env.adminToken,
       body: { id: "lead", group_id: "capg", harness: "agy", prompt: "start" },
     });
@@ -722,7 +722,7 @@ test("S2-patched physics: @all warning, retire preserves last_activity_at, harne
     const beforeActivity = env.store.getSession("lead")!.last_activity_at;
 
     // 2. Harness inheritance: child spawned without --harness inherits parent 'agy'
-    const c1 = await req(env, "POST", "/api/sessions/spawn", {
+    const c1 = await req(env, "POST", "/api/sessions/invite", {
       token: leadToken,
       body: { id: "child1", prompt: "subtask" },
     });
@@ -736,7 +736,7 @@ test("S2-patched physics: @all warning, retire preserves last_activity_at, harne
     });
     expect(capRes.status).toBe(200);
     expect((capRes.json.group as { session_cap: number }).session_cap).toBe(2);
-    const c2 = await req(env, "POST", "/api/sessions/spawn", {
+    const c2 = await req(env, "POST", "/api/sessions/invite", {
       token: leadToken,
       body: { id: "child2", prompt: "overflow" },
     });
@@ -773,7 +773,7 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
       body: {
         session_cap: 2,
         max_post_bytes: 64,
-        brief: "Read GOAL.md before acting.",
+        brief: "Read GOAL.md\nbefore acting.",
         monitor_enabled: true,
       },
     });
@@ -781,10 +781,10 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
     const g = gRes.json.group as Record<string, unknown>;
     expect(g.session_cap).toBe(2);
     expect(g.max_post_bytes).toBe(64);
-    expect(g.brief).toBe("Read GOAL.md before acting.");
+    expect(g.brief).toBe("Read GOAL.md\nbefore acting.");
 
     // 2. Spawn peer1 & peer2; verify group brief + max_post injected into EVERY spawned session
-    const s1 = await req(env, "POST", "/api/sessions/spawn", {
+    const s1 = await req(env, "POST", "/api/sessions/invite", {
       token: env.adminToken,
       body: { id: "peer1", group_id: "g32", harness: "codex", prompt: "init p1" },
     });
@@ -794,17 +794,17 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
     expect(p1Prompt).toContain("group=g32 peers=1/2 max_post=64B");
     expect(p1Prompt).toContain("parallel peers enabled; equally capable fresh-context peer; explicitly authorized");
     expect(p1Prompt).toContain("closes self, frees peers slot & RAM, forwards @mentions");
-    expect(p1Prompt).toContain("Brief: Read GOAL.md before acting.");
+    expect(p1Prompt).toMatch(/User request: init p1 \| Shared objective: Read GOAL\.md before acting\.$/);
 
-    const s2 = await req(env, "POST", "/api/sessions/spawn", {
+    const s2 = await req(env, "POST", "/api/sessions/invite", {
       token: t1,
-      body: { id: "peer2", prompt: "init p2" },
+      body: { id: "peer2", prompt: "init\r\np2", author: "forged" },
     });
     expect(s2.status).toBe(201);
     const t2 = s2.json.token as string;
     const p2Prompt = env.delivered.find((d) => d.sessionId === "peer2")!.message;
     expect(p2Prompt).toContain("group=g32 peers=2/2 max_post=64B");
-    expect(p2Prompt).toContain("Brief: Read GOAL.md before acting.");
+    expect(p2Prompt).toMatch(/Invitation from @peer1: init p2 \| Shared objective: Read GOAL\.md before acting\.$/);
 
     // 3. Enforce max_post_bytes (UTF-8) with HTTP 413
     const tooBig = await req(env, "POST", "/api/posts", {
@@ -839,7 +839,7 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
     expect(env.store.getSession("peer1")!.handoff_to).toBe("peer2");
 
     // Slot freed: spawning peer3 now succeeds under cap=2
-    const s3 = await req(env, "POST", "/api/sessions/spawn", {
+    const s3 = await req(env, "POST", "/api/sessions/invite", {
       token: t2,
       body: { id: "peer3", prompt: "fresh worker" },
     });
@@ -916,14 +916,14 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
     expect(lsActive.json.environments as string[]).toContain("cloud");
 
     // 10. Omitting --harness with --env auto-resolves a compatible harness; explicit mismatch still 400s
-    const agyParent = await req(env, "POST", "/api/sessions/spawn", {
+    const agyParent = await req(env, "POST", "/api/sessions/invite", {
       token: env.adminToken,
       body: { id: "agy-parent", group_id: "g-auto", harness: "agy", prompt: "root" },
     });
     expect(agyParent.status).toBe(201);
     const agyTok = agyParent.json.token as string;
 
-    const autoCloud = await req(env, "POST", "/api/sessions/spawn", {
+    const autoCloud = await req(env, "POST", "/api/sessions/invite", {
       token: agyTok,
       body: { id: "auto-cloud", environment: "cloud", prompt: "cloud worker" },
     });
@@ -932,14 +932,14 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
     expect((autoCloud.json.session as { harness: string; environment: string }).environment).toBe("cloud");
 
     const codexTok = autoCloud.json.token as string;
-    const autoRemote = await req(env, "POST", "/api/sessions/spawn", {
+    const autoRemote = await req(env, "POST", "/api/sessions/invite", {
       token: codexTok,
       body: { id: "auto-remote", environment: "remote", prompt: "remote worker" },
     });
     expect(autoRemote.status).toBe(201);
     expect((autoRemote.json.session as { harness: string; environment: string }).harness).toBe("agy");
 
-    const explicitMismatch = await req(env, "POST", "/api/sessions/spawn", {
+    const explicitMismatch = await req(env, "POST", "/api/sessions/invite", {
       token: agyTok,
       body: { id: "bad-explicit", harness: "claude", environment: "cloud", prompt: "should fail" },
     });

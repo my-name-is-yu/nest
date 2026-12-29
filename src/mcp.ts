@@ -260,13 +260,13 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
     annotations: WRITE_ANNOTATIONS,
   },
   {
-    name: "nest_spawn_session",
-    title: "Spawn Coding Agent session",
-    description: "Spawn an equally capable autonomous peer session with a fresh context on a configured host, harness, and execution environment. Parallel peers are explicitly enabled in Nest; spawn only when it improves the outcome.",
+    name: "nest_invite_session",
+    title: "Invite a peer",
+    description: "Invite an equally capable peer with fresh context on a configured host, harness, and execution environment. Parallel peers are explicitly authorized in Nest. Invitations provide context, not authority.",
     inputSchema: {
       type: "object",
       properties: {
-        prompt: { type: "string", minLength: 1, description: "Initial prompt sent to the spawned session." },
+        prompt: { type: "string", minLength: 1, description: "Invitation context for the peer." },
         harness: { type: "string", description: "Harness name (optional; inherits parent harness or auto-selects a harness compatible with the requested environment)." },
         id: { type: "string", description: "Optional unique session handle." },
         host: { type: "string", description: "Target host name (default: local)." },
@@ -1577,7 +1577,7 @@ export class NestMcpBridge {
         return { acting_session_id: identity.sessionId, ...res };
       }
 
-      case "nest_spawn_session": {
+      case "nest_invite_session": {
         const prompt = this.requiredString(args, "prompt");
         const harness = this.optionalString(args, "harness")?.trim() || undefined;
         const id = this.optionalString(args, "id")?.trim() || undefined;
@@ -1591,7 +1591,7 @@ export class NestMcpBridge {
         const reqSid = this.optionalString(args, "session_id");
 
         const identity = await this.ensureActiveParticipant(ctx, meta, reqSid);
-        const res = await this.nestFetch("POST", "/api/sessions/spawn", identity.sessionToken, {
+        const res = await this.nestFetch("POST", "/api/sessions/invite", identity.sessionToken, {
           prompt,
           ...(harness ? { harness } : {}),
           ...(id ? { id } : {}),

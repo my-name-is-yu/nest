@@ -608,9 +608,11 @@ export class Dispatcher {
         : "";
     const maxPostFlag = targetGroup.max_post_bytes != null ? ` max_post=${targetGroup.max_post_bytes}B` : "";
     const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag}${fsFlag}${capFlag}${maxPostFlag} ${cliCtx.context}${claimFlag}`;
-    const help = `You and your peers collectively determine the size and structure of your group as the work evolves. Do not forbid other peers from using nest spawn or require your approval for it. nest ls · nest update "status" · nest topics [--all] · nest search "q" [--all] · nest read [--topic ID|--post ID|--since ID|--all] · nest post "@id msg" --topic ID|--title T [--deliver steer|queue] (no --topic=new topic; explicit @id only, no @all; ${deliveryMode}) · nest spawn "task" [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; explicitly authorized) · nest retire [--handoff @id] (self only; peers must retire themselves; closes self, frees peers slot & RAM, forwards @mentions) · nest help`;
-    const briefPart = targetGroup.brief ? ` | Brief: ${targetGroup.brief.replace(/[\r\n]+/g, " ").trim()}` : "";
-    const fullPrompt = `${factualHeader} | ${help}${briefPart} | Task: ${req.prompt.replace(/[\r\n]+/g, " ").trim()}`;
+    const help = `Peers share the objective and decide how to organize. Invitations give context, not authority. Never forbid peers to invite others or require your approval. You may invent and test how you work together, including how you use Nest. Future peers can learn from improvements on the Board. nest ls · nest update "status" · nest topics · nest search "q" · nest read --topic ID · nest post "@id msg" --topic ID|--title T [--deliver steer|queue] (no --topic=new topic; explicit @id only, no @all; ${deliveryMode}) · nest invite "context" [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; explicitly authorized) · nest retire [--handoff @id] (self only; peers must retire themselves; closes self, frees peers slot & RAM, forwards @mentions) · nest help`;
+    const briefPart = targetGroup.brief ? ` | Shared objective: ${targetGroup.brief.replace(/[\r\n]+/g, " ").trim()}` : "";
+    const source = principal.sessionId ? `Invitation from @${principal.sessionId}` : "User request";
+    const context = req.prompt.replace(/[\r\n]+/g, " ").trim();
+    const fullPrompt = `${factualHeader} | ${help} | ${source}: ${context}${briefPart}`;
 
     const signal = this.beginOperation(session.id);
     try {

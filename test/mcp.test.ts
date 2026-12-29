@@ -237,7 +237,8 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     expect(names).toContain("nest_post");
     expect(names).toContain("nest_read_posts");
     expect(names).toContain("nest_search_posts");
-    expect(names).toContain("nest_spawn_session");
+    expect(names).not.toContain("nest_spawn_session");
+    expect(names).toContain("nest_invite_session");
     expect(names).toContain("nest_list_hosts");
     expect(names).toContain("nest_list_environments");
     expect(names).toContain("nest_list_harnesses");
@@ -281,7 +282,7 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
       "nest_update_session",
       "nest_retire_session",
       "nest_post",
-      "nest_spawn_session",
+      "nest_invite_session",
       "nest_resume_session",
     ]) {
       expect(byName.get(rw)?.annotations.readOnlyHint).toBe(false);
@@ -345,7 +346,7 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
 
     const spawn = await callTool(
       env,
-      "nest_spawn_session",
+      "nest_invite_session",
       { id: "worker-sec", harness: "codex", prompt: "Inspect benchmark" },
       meta,
     );
@@ -478,7 +479,7 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
 
     const spawned = await callTool(
       env,
-      "nest_spawn_session",
+      "nest_invite_session",
       { id: "worker-ablation", harness: "codex", prompt: "Run seed 43 ablation" },
       metaA,
     );
@@ -509,7 +510,7 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     await env.dispatcher.stopGroup("default", "manual pause");
     const blockedSpawn = await callTool(
       env,
-      "nest_spawn_session",
+      "nest_invite_session",
       { id: "worker-blocked", harness: "codex", prompt: "Should fail" },
       metaA,
     );
