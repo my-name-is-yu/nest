@@ -1012,7 +1012,6 @@ export function createNestServer(cfg: ServerConfig) {
                 "body",
                 "delivery_mode",
                 "tags",
-                "no_watch",
               ].includes(key)
             ) {
               throw new HttpError(400, `Unknown post field: ${key}`);
@@ -1037,9 +1036,6 @@ export function createNestServer(cfg: ServerConfig) {
             deliveryMode = body.delivery_mode as DeliveryMode;
           }
           const tags = parseStringListField(body.tags, "tags");
-          if (body.no_watch !== undefined && typeof body.no_watch !== "boolean") {
-            throw new HttpError(400, "no_watch must be boolean");
-          }
           const requestedAuthor = body.author ? String(body.author) : principal.sessionId || "human";
           if (principal.kind === "session" && requestedAuthor !== principal.sessionId) {
             throw new HttpError(403, `Session "${principal.sessionId}" cannot post as "${requestedAuthor}"`);
@@ -1083,7 +1079,6 @@ export function createNestServer(cfg: ServerConfig) {
             reply_to: body.reply_to != null ? Number(body.reply_to) : null,
             ...(deliveryMode ? { delivery_mode: deliveryMode } : {}),
             ...(tags ? { tags } : {}),
-            ...(body.no_watch !== undefined ? { no_watch: Boolean(body.no_watch) } : {}),
           });
           return jsonResp(res, 201);
         }

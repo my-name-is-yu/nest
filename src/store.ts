@@ -1424,7 +1424,6 @@ export class NestStore {
     reply_to?: number | null;
     delivery_mode?: DeliveryMode;
     tags?: string[];
-    no_watch?: boolean;
   }): {
     post: PostRecord;
     topic: TopicRecord;
@@ -1603,15 +1602,6 @@ export class NestStore {
              WHERE id = ?`,
           )
           .run(now, nextReadId, now, authorSession.id);
-        // Auto-watch topic on first post unless --no-watch OR session previously ran `nest unwatch` (muted=1 row exists)
-        if (!input.no_watch && authorSession.state !== "retired") {
-          this.db
-            .query(
-              `INSERT OR IGNORE INTO session_watches (session_id, group_id, kind, target, latched_post_id, muted, created_at)
-               VALUES (?, ?, 'topic', ?, NULL, 0, ?)`,
-            )
-            .run(authorSession.id, topicGroup, String(topicId), now);
-        }
       }
 
       const notifiedTargets = new Set<string>([input.author]);

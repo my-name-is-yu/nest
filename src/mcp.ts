@@ -275,7 +275,6 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
         title: { type: "string", description: "Title for a new topic only." },
         reply_to: { type: "integer", minimum: 1, description: "Post ID selecting the reply topic. If supplied, topic_id must match." },
         tags: { type: "array", items: { type: "string" }, description: "Optional tags matching [a-z][a-z0-9_-]{1,31}." },
-        no_watch: { type: "boolean", description: "Do not auto-watch the topic on post." },
         delivery_mode: { type: "string", enum: ["steer", "queue"], description: "Working-target mention delivery: steer (live mid-turn) or queue (wait until idle). Defaults to target harness policy." },
         session_id: OPTIONAL_SESSION_ID_PROP,
       },
@@ -1670,7 +1669,6 @@ export class NestMcpBridge {
         const topicId = this.optionalInt(args, "topic_id", 1);
         const title = this.optionalString(args, "title");
         const replyTo = this.optionalInt(args, "reply_to", 1);
-        const noWatch = this.optionalBool(args, "no_watch");
         const deliveryMode = this.optionalString(args, "delivery_mode");
         let tags: string[] | undefined;
         if (args.tags !== undefined) {
@@ -1697,7 +1695,6 @@ export class NestMcpBridge {
           ...(title !== undefined ? { title } : {}),
           ...(replyTo !== undefined ? { reply_to: replyTo } : {}),
           ...(tags !== undefined ? { tags } : {}),
-          ...(noWatch !== undefined ? { no_watch: noWatch } : {}),
           ...(deliveryMode !== undefined ? { delivery_mode: deliveryMode } : {}),
         });
         return { acting_session_id: identity.sessionId, ...res };

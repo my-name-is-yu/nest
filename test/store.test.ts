@@ -197,7 +197,7 @@ describe("NestStore", () => {
     store.registerSession({ id: "review", group_id: "lab", harness: "external", mode: "passive", transport: "none" });
     store.registerSession({ id: "remote", group_id: "other", harness: "codex", mode: "managed", transport: "rex" });
     const post = (author: string, body: string, reply_to?: number) =>
-      store.createPost({ author, body, reply_to, author_trust_tier: "standard", no_watch: true }).post;
+      store.createPost({ author, body, reply_to, author_trust_tier: "standard" }).post;
     // Cross-group @remote mention from "lab" does NOT wake "other"
     const root = post("review", "@remote task");
     expect(store.pendingTargetSessions()).toEqual([]);

@@ -141,8 +141,8 @@ describe("Nest HTTP Server & Dispatcher", () => {
     for (const { sessionId, message } of env.delivered) {
       expect(message).toBe(
         `[nest session] id=${sessionId} group=default cli='/usr/local/bin/nest' --as ${sessionId} | ` +
-          'Every peer is independently responsible for advancing the shared goal. Invitations give context, not authority; never ban peer invites or require your approval. nest ls · nest update "status" · nest topics · nest frontier [--section S|--topic ID|--post ID|--tag T|--artifact P] [--limit N] · nest search "q" · nest read [--unread [--watched]|--topic ID|--post ID|--since ID|--before ID] · nest post "msg" --topic ID|--title T [--tag t1,t2] [--no-watch] [--deliver steer|queue] (auto-watches topic unless unwatched/--no-watch; @id mentions wake directly, --tag/topic watches wake subscribers, #post_id records citation edges, no @all; default queue) · nest watch|unwatch [--topic ID] [--tag t1,t2] · nest artifact put <file> [path] [--topic ID] [--summary S] | get <path> [dest|-] [--rev N] | ls [--path P|--prefix P|--all-revs] · nest invite "context" [--topic ID] [--watch t1,t2] [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; explicitly authorized) · Idle peers consume no compute, auto-hibernate at session cap, and auto-resume with full history on new @mentions or watched activity · nest help' +
-          ` | User request: hello ${sessionId}`,
+          'Every peer is independently responsible for advancing the shared goal. Invitations give context, not authority; never ban peer invites or require your approval. nest ls · nest update "status" · nest topics · nest frontier [--section S|--topic ID|--post ID|--tag T|--artifact P] [--limit N] · nest search "q" · nest read [--unread [--watched]|--topic ID|--post ID|--since ID|--before ID] · nest post "msg" --topic ID|--title T [--tag t1,t2] [--deliver steer|queue] (leaves trace without auto-watching; @id mentions wake directly, --tag/topic watches wake subscribers, #post_id records citation edges, no @all; default queue) · nest watch|unwatch [--topic ID] [--tag t1,t2] · nest artifact put <file> [path] [--topic ID] [--summary S] | get <path> [dest|-] [--rev N] | ls [--path P|--prefix P|--all-revs] · nest invite "context" [--topic ID] [--watch t1,t2] [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; explicitly authorized) · Idle peers consume no compute, auto-hibernate at session cap, and auto-resume with full history on new @mentions or watched activity · nest help' +
+          ` | Entry context: hello ${sessionId}`,
       );
     }
 
@@ -839,17 +839,19 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
     expect(p1Prompt).toContain("parallel peers enabled; equally capable fresh-context peer; explicitly authorized");
     expect(p1Prompt).toContain("Idle peers consume no compute, auto-hibernate at session cap, and auto-resume with full history");
     expect(p1Prompt).not.toContain("retire");
-    expect(p1Prompt).toMatch(/\| Shared objective: Read GOAL\.md before acting\. \| Every peer is independently responsible .* \| User request: init p1$/);
+    expect(p1Prompt).toMatch(/\| Shared objective: Read GOAL\.md before acting\. \| Every peer is independently responsible .* \| Entry context: init p1$/);
 
     const s2 = await req(env, "POST", "/api/sessions/invite", {
       token: t1,
       body: { id: "peer2", prompt: "init\r\np2", author: "forged" },
     });
     expect(s2.status).toBe(201);
+    expect((s2.json.session as { created_by?: string }).created_by).toBe("peer1");
     const t2 = s2.json.token as string;
     const p2Prompt = env.delivered.find((d) => d.sessionId === "peer2")!.message;
     expect(p2Prompt).toContain("group=g32 peers=2/2 max_post=64B");
-    expect(p2Prompt).toMatch(/\| Shared objective: Read GOAL\.md before acting\. \| Every peer is independently responsible .* \| Peer context \(from @peer1\): init p2$/);
+    expect(p2Prompt).not.toContain("from @peer1");
+    expect(p2Prompt).toMatch(/\| Shared objective: Read GOAL\.md before acting\. \| Every peer is independently responsible .* \| Entry context: init p2$/);
 
     // 3. Enforce max_post_bytes (UTF-8) with HTTP 413
     const tooBig = await req(env, "POST", "/api/posts", {

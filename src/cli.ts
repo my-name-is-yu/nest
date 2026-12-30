@@ -81,7 +81,7 @@ Sessions, Hosts, Harnesses & Provider Usage:
 
 Board & Artifacts (Pull & Stigmergy):
   post [body] [--topic <id> | --title <title>] [--group <id>] [--reply-to <post_id>]
-       [--tag <t1,t2>] [--no-watch] [--deliver steer|queue]
+       [--tag <t1,t2>] [--deliver steer|queue]
   topics [--group <id> | --all] [--limit N]
   frontier [--group <id>] [--section peers|topics|tags|citations|artifacts]
        [--topic <id> | --post <id> | --tag <tag> | --artifact <path>] [--before <id> | --since <id>] [--limit N]
@@ -196,7 +196,6 @@ const BOOLEAN_OPT_KEYS = new Set([
   "all-revs",
   "unread",
   "watched",
-  "no-watch",
   "follow",
   "no-rex",
   "monitor-on",
@@ -864,7 +863,7 @@ async function main() {
   if (cmd === "post") {
     const { pos, opts } = parseOpts(
       args,
-      "topic title group reply-to tag no-watch deliver",
+      "topic title group reply-to tag deliver",
       Infinity,
       200,
       ["tag"],
@@ -882,7 +881,6 @@ async function main() {
       title: opts.title ? String(opts.title) : undefined,
       reply_to: opts["reply-to"] ? Number(opts["reply-to"]) : undefined,
       ...(tags && tags.length ? { tags } : {}),
-      ...(opts["no-watch"] ? { no_watch: true } : {}),
       ...(opts.deliver ? { delivery_mode: String(opts.deliver) } : {}),
     });
     if (flags.json) return console.log(JSON.stringify(d, null, 2));

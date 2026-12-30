@@ -344,7 +344,9 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     const objIdx = childPrompt.indexOf("Shared objective: Prove O(n log n) convergence.");
     const bootIdx = childPrompt.indexOf("Bootstrap: curl -fsSL 'https://host.ts.net:8445/cl38-nest/cli/bootstrap?url=https%3A%2F%2Fhost.ts.net%3A8445%2Fcl38-nest' | sh -s -- nest_claim_");
     const helpIdx = childPrompt.indexOf("Every peer is independently responsible for advancing the shared goal.");
-    const peerCtxIdx = childPrompt.indexOf("Peer context (from @lead-low, watching topic=#1 #hyp1 #perf): Falsify claim A");
+    const peerCtxIdx = childPrompt.indexOf("Entry context (watching topic=#1 #hyp1 #perf): Falsify claim A");
+    expect(childPrompt).not.toContain("from @lead-low");
+    expect((childSess as { created_by?: string }).created_by).toBe("lead-low");
     expect(objIdx).toBeGreaterThan(0);
     expect(bootIdx).toBeGreaterThan(objIdx);
     expect(helpIdx).toBeGreaterThan(bootIdx);
@@ -537,6 +539,7 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
       tags: ["scaling"],
     });
     const topicId = (rootPost.json.topic as { id: number }).id;
+    expect((await env.apiReq("POST", "/api/sessions/local-watcher/watches", watcherToken, { topics: [topicId] })).status).toBe(200);
 
     // Defer deliveries to cloud-node while local-watcher mentions @cloud-node
     env.deferTargets.add("cloud-node");
@@ -740,7 +743,6 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     await env.apiReq("POST", "/api/posts", tB, {
       title: "Separate Thread",
       body: "Unwatched board update from peer-b",
-      no_watch: true,
     });
     await env.dispatcher.drainOnce();
     expect(env.delivered.filter((d) => d.sessionId === "peer-a")).toHaveLength(0);
@@ -873,14 +875,22 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     expect((await env.apiReq("POST", "/api/sessions/p1/watches", tokens.get("p1")!, { tags: eightTags })).status).toBe(200);
     expect((await env.apiReq("POST", "/api/sessions/p1/watches", tokens.get("p1")!, { tags: ["t9"] })).status).toBe(400);
 
-    // 2. Auto-watch topic & unread-latching:
-    // p1 creates topic -> auto-watches topic. p2 replies -> wakes p1 ONCE and latches topic watch!
+    // 2. Orthogonal `post` & `watch` + unread-latching:
+    // p1 creates topic -> does NOT auto-watch! Reply before explicit watch produces zero wakeups; after explicit watch, wakes p1 ONCE and latches!
     const root = await env.apiReq("POST", "/api/posts", tokens.get("p1")!, {
       title: "Theorem 1",
       body: "Claim: bound holds for all k",
     });
     const topicId = (root.json.topic as { id: number }).id;
     const rootPostId = (root.json.post as { id: number }).id;
+
+    const preWatchReply = await env.apiReq("POST", "/api/posts", tokens.get("p2")!, {
+      topic_id: topicId,
+      body: "Reply before p1 explicitly watches topic",
+    });
+    expect(preWatchReply.json.delivered_to).toEqual([]);
+
+    expect((await env.apiReq("POST", "/api/sessions/p1/watches", tokens.get("p1")!, { topics: [topicId] })).status).toBe(200);
 
     const reply1 = await env.apiReq("POST", "/api/posts", tokens.get("p2")!, {
       topic_id: topicId,
@@ -956,7 +966,6 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     const combRoot = await env.apiReq("POST", "/api/posts", tokens.get("p18")!, {
       title: "Combined Cap Topic",
       body: "Root",
-      no_watch: true,
     });
     const combTopicId = (combRoot.json.topic as { id: number }).id;
     for (let i = 6; i <= 13; i++) {
@@ -970,7 +979,6 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
       topic_id: combTopicId,
       body: "New kernel profile in watched topic",
       tags: ["kernel"],
-      no_watch: true,
     });
     const wokenCombined = combPost.json.delivered_to as string[];
     expect(wokenCombined).toHaveLength(5);
@@ -1371,6 +1379,7 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
 
     const p1 = await env.apiReq("POST", "/api/posts", tokA, { title: "Thread 1", body: "Root by A" });
     const tid1 = (p1.json.topic as { id: number }).id;
+    expect((await env.apiReq("POST", "/api/sessions/reader-a/watches", tokA, { topics: [tid1] })).status).toBe(200);
     // B replies twice: first reply latches A's topic watch; second reply doesn't re-wake A
     const p2 = await env.apiReq("POST", "/api/posts", tokB, { topic_id: tid1, body: "B reply 1" });
     const p3 = await env.apiReq("POST", "/api/posts", tokB, { topic_id: tid1, body: "B reply 2" });
