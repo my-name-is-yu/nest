@@ -146,7 +146,7 @@ test("renamed 95% clones form one component, cluster sampling is uniform, distin
     ...pool[i],
     minhash: Array.from({ length: 64 }, (_, j) => +(j < n)),
   }));
-  expect(clusters([chain[0], chain[2], chain[1]])).toHaveLength(1);
+  expect(clusters([chain[0], chain[2], chain[1]])).toEqual([[chain[0], chain[1]], [chain[2]]]);
 });
 test("cooldown waived only once the latest trace is seen", () => {
   const { s, add, emit } = fixture(1);
@@ -158,8 +158,8 @@ test("cooldown waived only once the latest trace is seen", () => {
   const initial = s.syncWorkspace("x").slots[0];
   emit("x", "changed");
   expect(s.syncWorkspace("x").slots[0].trace_id).toBe(initial.trace_id);
-  s.updateGroup("g", { aperture_k: 2 });
-  s.syncWorkspace("y");
+  s.updateGroup("g", { aperture_k: 3 });
+  expect(s.syncWorkspace("y").slots.map((p) => p.trace_id)).toContain(s.session("x").latest_trace_id);
   expect(s.syncWorkspace("x").slots[0].trace_id).not.toBe(initial.trace_id);
 });
 for (const state of ["idle", "stopped"] as const)
@@ -312,4 +312,68 @@ test("group stops run concurrently and report in session order", async () => {
   expect(releases).toHaveLength(6);
   for (const release of releases.reverse()) release();
   expect((await stopping).stop_results.map((result) => result.session_id)).toEqual(order);
+});
+
+test("retired authors leave multiple branches available to a late peer", () => {
+  const { s, add, emit } = fixture(2);
+  add("a");
+  const old = emit("a", "original algorithm"), next = emit("a", "unrelated experiment");
+  s.updateSession("a", { state: "retired" });
+  add("b");
+  emit("b");
+  expect(s.syncWorkspace("b").slots.map((p) => p.trace_id).sort()).toEqual([old.id, next.id]);
+  expect(s.dag("g").clusters.map((c) => c.trace_ids)).toEqual([[old.id], [next.id], [next.id + 1]]);
+});
+
+test("harmonic first visit, then quiescence surfaces older unseen edits against their successor", () => {
+  const { s, add, emit } = fixture(1);
+  add("a");
+  const lines = Array.from({ length: 200 }, (_, i) => "value_" + i).join("\n");
+  const old = emit("a", lines), next = emit("a", lines.replace("value_100", "replacement"));
+  const pool = [next, old];
+  expect(clusters(pool)).toHaveLength(1);
+  let older = 0;
+  for (let i = 0; i < 1500; i++) if (choose(pool, [], [])!.trace.id === old.id) older++;
+  expect(older).toBeGreaterThan(400);
+  expect(older).toBeLessThan(600);
+  expect(choose(pool, [next], [])).toMatchObject({ rank: 1, trace: { id: old.id } });
+  expect(choose(pool, pool, [], true)).toBeUndefined();
+  add("b");
+  emit("b");
+  const random = Math.random;
+  try {
+    Math.random = () => 0;
+    expect(s.syncWorkspace("b").slots[0].trace_id).toBe(next.id);
+  } finally {
+    Math.random = random;
+  }
+  s.updateSession("a", { state: "retired" });
+  s.updateSession("b", { state: "idle" });
+  s.rematch("g");
+  expect(s.slots("b")[0].staged_trace_id).toBe(old.id);
+  const slot = s.syncWorkspace("b").slots[0];
+  expect(slot.meta).toMatchObject({ trace_id: old.id, diff_base: "trace:" + next.id, added: 1, removed: 1 });
+  expect(slot.diff).toContain("-replacement\n+value_100\n");
+});
+
+test("tree limits skip largest files first, breaking ties by descending path", () => {
+  const { root } = fixture();
+  const dir = join(root, "files");
+  mkdirSync(dir);
+  for (const [name, size] of [["a", 1], ["b", 4], ["c", 4]] as const)
+    writeFileSync(join(dir, name), Buffer.alloc(size));
+  const limits = { NEST_MAX_TREE_FILES: "2", NEST_MAX_TREE_BYTES: "3" };
+  for (const [key, value] of Object.entries(limits)) {
+    const before = process.env[key];
+    clean.push(() => { if (before === undefined) delete process.env[key]; else process.env[key] = before; });
+    process.env[key] = value;
+  }
+  expect(() => snapshot(dir)).toThrow();
+  const snap = snapshot(dir, { autoSkip: true });
+  expect(snap.entries.map((e) => e.path)).toEqual(["a"]);
+  expect(snap.blobs.size).toBe(1);
+  expect(snap.skipped).toEqual([
+    { path: "b", size: 4, reason: "exceeds_max_tree_bytes" },
+    { path: "c", size: 4, reason: "exceeds_max_tree_files" },
+  ]);
 });

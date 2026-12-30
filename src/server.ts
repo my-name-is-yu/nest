@@ -152,7 +152,7 @@ export function createNestServer(cfg: ServerConfig) {
             case "emit":
               if (actor && body.entries.some((e: CasTreeEntry) => !store.allowed(actor.id, digest(e.sha256))))
                 throw new HttpError(403, "Upload blobs before emitting");
-              return json(store.emitWorkspace(id, body.entries));
+              return json(store.emitWorkspace(id, body.entries, body.skipped));
             case "fork":
               if (
                 Object.keys(body).some((k) => k !== "source" && k !== "session_id") ||

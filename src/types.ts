@@ -310,7 +310,14 @@ export interface DeliverResult {
   pendingInit?: boolean;
 }
 
+export interface SkippedFile {
+  path: string;
+  size: number;
+  reason: "exceeds_max_file_bytes" | "exceeds_max_tree_bytes" | "exceeds_max_tree_files";
+}
+
 export interface Trace {
+  skipped: SkippedFile[];
   id: number;
   group_id: string;
   author: string;

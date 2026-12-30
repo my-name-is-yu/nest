@@ -265,8 +265,7 @@ async function main() {
     return data;
   }
   const session_id = flags.as;
-  async function upload(root: string) {
-    const { entries, blobs } = snapshot(root);
+  async function upload({ entries, blobs }: ReturnType<typeof snapshot>) {
     const { missing } = await api("cas/missing", { session_id, sha256s: [...blobs.keys()] });
     if (missing.length)
       await api("cas/put-blobs", {
@@ -315,9 +314,15 @@ async function main() {
     const input = resolve(process.env.NEST_INPUT_DIR || join(dirname(work), "input"));
     const managed = join(work, ".nest"),
       peers = join(managed, "peers");
+    const state = join(managed, "state.json");
+    const snap = cmd === "emit" ? snapshot(work, { autoSkip: true }) : undefined;
+    if (snap) {
+      directory(managed);
+      write(join(managed, "skipped"), JSON.stringify(snap.skipped, null, 2));
+    }
     const result = await api("workspace/" + cmd, {
       session_id,
-      ...(cmd === "emit" ? { entries: await upload(work) } : {}),
+      ...(snap ? { entries: await upload(snap), skipped: snap.skipped } : {}),
     });
     if (cmd === "init") {
       if (
@@ -339,7 +344,6 @@ async function main() {
     }
     directory(managed);
     directory(peers);
-    const state = join(managed, "state.json");
     function write(file: string, value: string) {
       removeTree(file);
       writeFileSync(file, value, { flag: "wx", mode: file === state ? 0o600 : 0o444 });
@@ -406,8 +410,8 @@ async function main() {
     if (sub === "seed")
       return show(
         await api(path + "/seed", {
-          input_tree: o.input ? await upload(String(o.input)) : undefined,
-          work_tree: o.work ? await upload(String(o.work)) : undefined,
+          input_tree: o.input ? await upload(snapshot(String(o.input))) : undefined,
+          work_tree: o.work ? await upload(snapshot(String(o.work))) : undefined,
         }),
       );
     if (sub !== "set") throw Error("Invalid group command");

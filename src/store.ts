@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { Cas, EMPTY_TREE_HASH, minhash, similarity, diffSummary, type CasTreeEntry } from "./cas.ts";
-import type { Trace, PeerSlot } from "./types.ts";
+import { Cas, safePath, EMPTY_TREE_HASH, minhash, similarity, diffSummary, type CasTreeEntry } from "./cas.ts";
+import type { Trace, SkippedFile, PeerSlot } from "./types.ts";
 import { resolveNestHome } from "./paths.ts";
 import { Database } from "bun:sqlite";
 import { chmodSync, mkdtempSync, rmSync } from "node:fs";
@@ -227,6 +227,7 @@ export class NestStore {
         tree_hash TEXT NOT NULL,
         parent_id INTEGER,
         seen_trace_ids_json TEXT NOT NULL,   -- JSON number[] of peer trace IDs mounted in author's slots at emit time
+        skipped_json TEXT NOT NULL DEFAULT '[]',
         minhash_json TEXT NOT NULL,          -- JSON number[64] Diff-MinHash signature vs group.seed_work_tree_hash
         files_count INTEGER NOT NULL,
         total_bytes INTEGER NOT NULL,
@@ -266,6 +267,8 @@ export class NestStore {
       CREATE INDEX IF NOT EXISTS seen_author ON session_seen_traces(session_id,author,trace_id);
       CREATE INDEX IF NOT EXISTS trace_group ON traces(group_id,id);
     `);
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('traces') WHERE name='skipped_json'").get())
+      this.db.exec("ALTER TABLE traces ADD COLUMN skipped_json TEXT NOT NULL DEFAULT '[]'");
   }
   setHostState(
     name: string,
@@ -1288,12 +1291,16 @@ export class NestStore {
     return tree;
   }
   private traces(where: string, ...args: (number | string)[]) {
-    const rows = this.db.query("SELECT t.* FROM traces t WHERE " + where + " ORDER BY t.id").all(...args) as (Omit<
+    return this.traceQuery("WHERE " + where + " ORDER BY t.id", ...args);
+  }
+  private traceQuery(clause: string, ...args: (number | string)[]) {
+    const rows = this.db.query("SELECT t.* FROM traces t " + clause).all(...args) as (Omit<
       Trace,
-      "minhash" | "seen_trace_ids"
-    > & { minhash_json: string; seen_trace_ids_json: string })[];
-    return rows.map(({ minhash_json, seen_trace_ids_json, ...t }): Trace => ({
+      "minhash" | "seen_trace_ids" | "skipped"
+    > & { skipped_json: string; minhash_json: string; seen_trace_ids_json: string })[];
+    return rows.map(({ skipped_json, minhash_json, seen_trace_ids_json, ...t }): Trace => ({
       ...t,
+      skipped: JSON.parse(skipped_json),
       minhash: JSON.parse(minhash_json),
       seen_trace_ids: JSON.parse(seen_trace_ids_json),
     }));
@@ -1311,7 +1318,10 @@ export class NestStore {
     );
   }
   private seen(id: string) {
-    return this.traces("id IN (SELECT trace_id FROM session_seen_traces WHERE session_id=?)", id);
+    return this.traceQuery(
+      "JOIN session_seen_traces s ON s.trace_id=t.id WHERE s.session_id=? ORDER BY s.first_seen_at DESC, s.trace_id DESC",
+      id,
+    );
   }
   slots(id: string) {
     return this.db.query("SELECT * FROM peer_slots WHERE session_id=? ORDER BY slot_index").all(id) as PeerSlot[];
@@ -1369,18 +1379,21 @@ export class NestStore {
   }
   private view(s: SessionRecord, g: GroupRecord) {
     const horizon: string[] = [];
+    const seen = this.seen(s.id);
     const slots = this.slots(s.id)
       .filter((p) => s.emit_seq && p.trace_id)
       .map((p) => {
         const t = this.trace(p.trace_id!),
           slot = "slot-" + p.slot_index;
         const tree = this.grantTree(s.id, t.tree_hash);
-        const base = this.grantTree(
-          s.id,
-          p.prev_trace_id ? this.trace(p.prev_trace_id).tree_hash : g.seed_work_tree_hash,
-        );
+        const previous = p.kind === "pin"
+          ? p.prev_trace_id ? this.trace(p.prev_trace_id) : undefined
+          : seen.find((x) => x.id !== t.id && similar(x, t));
+        const base = this.grantTree(s.id, previous?.tree_hash ?? g.seed_work_tree_hash);
         const { diff, stat, files, added, removed } = diffSummary(base, tree, this.cas, slot);
         horizon.push(slot + "\n" + stat);
+        if (t.skipped.length)
+          horizon.push("[skipped: " + t.skipped.map((f) => f.path + " (" + f.size + "B)").join(", ") + "]");
         return {
           ...p,
           slot,
@@ -1390,6 +1403,8 @@ export class NestStore {
             slot,
             kind: p.kind,
             lineage: t.author,
+            diff_base: previous ? "trace:" + previous.id : "seed",
+            skipped_files: t.skipped,
             trace_id: t.id,
             seq: t.seq,
             tree_hash: t.tree_hash,
@@ -1425,7 +1440,8 @@ export class NestStore {
       const s = this.session(id),
         g = this.getGroup(s.group_id)!;
       if (!s.emit_seq) return this.view(s, g);
-      const latest = this.latest(g.id).filter((t) => t.author !== id);
+      const history = this.traces("group_id=? AND author<>?", g.id, id);
+      const heads = new Map(history.map((t) => [t.author, t]));
       const ready =
         Date.now() - s.last_encounter_rotated_at >= g.encounter_cooldown_ms ||
         this.db
@@ -1433,7 +1449,7 @@ export class NestStore {
           .get(s.latest_trace_id, id);
       for (const p of this.ensureSlots(s, g)) {
         if (p.kind === "pin") {
-          const t = latest.find((t) => t.author === p.target_author);
+          const t = p.target_author && heads.get(p.target_author);
           if (t && t.id !== p.trace_id) this.mount(s, p, t);
           continue;
         }
@@ -1443,21 +1459,11 @@ export class NestStore {
           continue;
         }
         if (p.trace_id && (!ready || s.emit_seq <= p.mounted_at_emit_seq)) continue;
-        const others = this.slots(id)
-          .filter((q) => q.slot_index !== p.slot_index)
-          .flatMap((q) => {
-            const trace = q.staged_trace_id ?? q.trace_id;
-            return trace ? [this.trace(trace)] : [];
-          });
-        const current = p.trace_id ? this.trace(p.trace_id) : null;
-        const pool = latest.filter((t) => !others.some((o) => o.author === t.author) && t.id !== p.trace_id);
-        // Retain an existing distinct lineage when the only replacements duplicate another slot.
-        if (
-          current &&
-          !others.some((o) => similar(o, current)) &&
-          pool.every((t) => others.some((o) => similar(o, t)))
-        )
-          continue;
+        const { pool, others } = candidates(history, this.slots(id), p);
+        // Keep a distinct slot if every replacement would duplicate another slot.
+        const current = history.find((t) => t.id === p.trace_id);
+        if (current && !others.some((o) => similar(o, current)) &&
+          pool.every((t) => others.some((o) => similar(o, t)))) continue;
         const pick = choose(pool, this.seen(id), others);
         if (pick) this.mount(s, p, pick.trace);
       }
@@ -1469,7 +1475,12 @@ export class NestStore {
       return this.view(s, g);
     })();
   }
-  emitWorkspace(id: string, entries: CasTreeEntry[]) {
+  emitWorkspace(id: string, entries: CasTreeEntry[], skipped: SkippedFile[] = []) {
+    if (!Array.isArray(skipped) || skipped.length > 256 || skipped.some((f) =>
+      !f || !safePath(f.path) || !Number.isSafeInteger(f.size) || f.size < 0 ||
+      !["exceeds_max_file_bytes", "exceeds_max_tree_bytes", "exceeds_max_tree_files"].includes(f.reason)
+    )) throw new HttpError(400, "Invalid skipped files (maximum 256)");
+    skipped = skipped.map(({ path, size, reason }) => ({ path, size, reason }));
     return this.db.transaction(() => {
       const s = this.session(id),
         g = this.getGroup(s.group_id)!;
@@ -1477,13 +1488,13 @@ export class NestStore {
       const hash = this.cas.putTree(entries);
       const parent = s.latest_trace_id ?? s.seed_trace_id;
       if (hash === (s.latest_trace_id ? this.trace(s.latest_trace_id).tree_hash : s.seed_tree_hash))
-        throw new HttpError(409, "Empty diff");
+        throw new HttpError(409, skipped.length ? `Empty diff (skipped ${skipped.length} oversized files)` : "Empty diff");
       const seen = this.slots(id).flatMap((p) => (p.trace_id ? [p.trace_id] : []));
       if (seen.some((n) => this.trace(n).tree_hash === hash)) throw new HttpError(409, "Exact peer clone");
       const sig = minhash(entries, this.cas.tree(g.seed_work_tree_hash), this.cas);
       const result = this.db
         .query(
-          "INSERT INTO traces(group_id,author,seq,tree_hash,parent_id,seen_trace_ids_json,minhash_json,files_count,total_bytes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+          "INSERT INTO traces(group_id,author,seq,tree_hash,parent_id,seen_trace_ids_json,minhash_json,skipped_json,files_count,total_bytes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         )
         .run(
           g.id,
@@ -1493,6 +1504,7 @@ export class NestStore {
           parent,
           JSON.stringify(seen),
           JSON.stringify(sig),
+          JSON.stringify(skipped),
           entries.length,
           entries.reduce((n, e) => n + e.size, 0),
           nowIso(),
@@ -1508,7 +1520,7 @@ export class NestStore {
       this.ensureSlots(this.session(id), g);
       this.stageWakes(g, trace);
       this.emitRawEvent("workspace.emit", id, g.id, { trace_id: trace.id });
-      return { trace, genesis_unlocked: s.emit_seq === 0 };
+      return { trace, skipped, genesis_unlocked: s.emit_seq === 0 };
     })();
   }
   private wakeable(s: SessionRecord) {
@@ -1534,10 +1546,7 @@ export class NestStore {
   }
   // Pin subscriptions are level-triggered. Only speculative encounters share the two-wake budget.
   private stageWakes(g: GroupRecord, emitted?: Trace) {
-    const latest = this.latest(g.id);
-    const groups = clusters(latest);
-    const byTrace = new Map(groups.flatMap((c) => c.map((t) => [t.id, c] as const)));
-    if (!emitted && groups.length < 2) return;
+    const history = this.traces("group_id=?", g.id);
     const peers = this.listSessions({ group_id: g.id })
       .filter((s) => s.emit_seq && s.id !== emitted?.author)
       .sort((a, b) => a.last_wake_at - b.last_wake_at);
@@ -1565,16 +1574,17 @@ export class NestStore {
         encounters.sort((a, b) => a.updated_at.localeCompare(b.updated_at))[0];
       if (!p) continue;
       const seen = this.seen(s.id);
+      const { pool, others } = candidates(history.filter((x) => x.author !== s.id), slots, p);
       let t = emitted;
-      if (t) {
-        if (slots.some((q) => q.slot_index !== p.slot_index && q.target_author === emitted!.author)) continue;
-        const cluster = byTrace.get(t.id)!;
-        if (p.trace_id && cluster.some((x) => seen.some((y) => similar(x, y)))) continue;
+      if (emitted) {
+        if (p.trace_id) {
+          const cluster = clusters(pool).find((c) => c.some((x) => x.id === emitted.id));
+          if (!cluster || seen.some((x) => similar(x, cluster[0]))) continue;
+        }
       } else {
-        const unseen = groups.filter((c) => !c.some((x) => x.author === s.id || seen.some((y) => similar(x, y))));
-        if (!unseen.length) continue;
-        t = unseen[Math.floor(Math.random() * unseen.length)].at(-1)!;
+        t = choose(pool, seen, others, true)?.trace;
       }
+      if (!t) continue;
       this.stage(p, t);
       this.wake(s, p, emitted ? "encounter_rotated" : "quiescence_rematch");
       remaining--;
@@ -1602,14 +1612,10 @@ export class NestStore {
     const g = this.getGroup(group);
     if (!g) throw new HttpError(404, "Unknown group");
     const sessions = this.listSessions({ group_id: group, include_retired: true });
-    const cs = clusters(this.latest(group));
-    const traces = this.traces("group_id=?", group).map((t) => ({
-      ...t,
-      cluster_id:
-        cs.find((c) => c.some((x) => x.id === t.id))?.[0].id ??
-        cs.find((c) => c.some((x) => similar(x, t)))?.[0].id ??
-        t.id,
-    }));
+    const history = this.traces("group_id=?", group);
+    const cs = clusters(history);
+    const ids = new Map(cs.flatMap((c) => c.map((t) => [t.id, c[0].id] as const)));
+    const traces = history.map((t) => ({ ...t, cluster_id: ids.get(t.id)! }));
     return {
       group: g,
       sessions,
@@ -1623,32 +1629,53 @@ export class NestStore {
 function similar(a: Trace, b: Trace) {
   return similarity(a.minhash, b.minhash) > 0.8;
 }
-export function clusters(traces: Trace[]) {
-  // Merge every component touched by a new trace, including bridging links.
-  let parts: Trace[][] = [];
-  for (const t of traces) {
-    const merged = [t];
-    parts = parts.filter((c) => {
-      if (!c.some((x) => similar(t, x))) return true;
-      merged.push(...c);
-      return false;
-    });
-    parts.push(merged.sort((a, b) => a.id - b.id));
-  }
-  return parts.sort((a, b) => a[0].id - b[0].id);
+function candidates(history: Trace[], slots: PeerSlot[], slot: PeerSlot) {
+  const occupied = new Set(slots.flatMap((p) => [p.trace_id, p.staged_trace_id]));
+  const pool = history.filter((t) => !occupied.has(t.id));
+  const others = history.filter((t) => occupied.has(t.id) && t.id !== slot.trace_id);
+  return { pool, others };
 }
-export function choose(pool: Trace[], seen: Trace[], mounted: Trace[]) {
-  const choices = clusters(pool).map((c) => {
-    const previous = seen.filter((t) => c.some((x) => similar(x, t)));
-    const fresh = c.filter((t) => !previous.some((x) => x.id === t.id));
-    const tier = !previous.length ? 0 : c.at(-1)!.id > Math.max(...previous.map((t) => t.id)) ? 1 : 2;
-    return {
-      trace: fresh.at(-1) ?? c.at(-1)!,
-      cluster: c[0].id,
-      rank: tier + (c.some((x) => mounted.some((t) => similar(x, t))) ? 3 : 0),
-    };
-  });
-  const rank = Math.min(...choices.map((x) => x.rank));
-  const best = choices.filter((x) => x.rank === rank);
-  return best[Math.floor(Math.random() * best.length)];
+
+export function clusters(traces: Trace[]) {
+  const parts: Trace[][] = [];
+  for (const t of [...traces].sort((a, b) => a.id - b.id)) {
+    let best: Trace[] | undefined;
+    let score = 0.8;
+    for (const c of parts) {
+      const value = similarity(t.minhash, c[0].minhash);
+      if (value > score) {
+        best = c;
+        score = value;
+      }
+    }
+    if (best) best.push(t);
+    else parts.push([t]);
+  }
+  return parts;
+}
+
+export function choose(pool: Trace[], seen: Trace[], mounted: Trace[], unseenOnly = false) {
+  const seenIds = new Set(seen.map((t) => t.id));
+  let rank = Infinity;
+  const best: { cluster: number; eligible: Trace[] }[] = [];
+  for (const c of clusters(pool)) {
+    const fresh = c.filter((t) => !seenIds.has(t.id));
+    if (unseenOnly && !fresh.length) continue;
+    const known = fresh.length < c.length || seen.some((s) => similar(s, c[0]));
+    const tier = !known ? 0 : fresh.length ? 1 : 2;
+    const value = tier + (mounted.some((m) => similar(m, c[0])) ? 3 : 0);
+    if (value > rank) continue;
+    if (value < rank) best.length = 0;
+    rank = value;
+    best.push({ cluster: c[0].id, eligible: fresh.length ? fresh : c });
+  }
+  if (!best.length) return;
+  const { cluster, eligible } = best[Math.floor(Math.random() * best.length)];
+  const newest = eligible.reverse();
+  let draw = Math.random() * newest.reduce((sum, _, i) => sum + 1 / (i + 1), 0);
+  for (let i = 0; i < newest.length - 1; i++) {
+    draw -= 1 / (i + 1);
+    if (draw < 0) return { trace: newest[i], cluster, rank };
+  }
+  return { trace: newest[newest.length - 1], cluster, rank };
 }

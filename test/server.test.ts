@@ -228,3 +228,85 @@ test("POSIX bootstrap with Node bundle through a reverse proxy, frozen mounts, r
   expect(readFileSync(join(root, "out/traces/t3_node-agent_s1/mine"), "utf8")).toBe("one");
   expect(JSON.parse(readFileSync(join(root, "out/dag.json"), "utf8"))).toEqual(dag);
 }, 30000);
+
+async function portablePeers() {
+  const { root, base, store, register, request, adminToken } = fixture();
+  store.updateGroup("g", { aperture_k: 1, encounter_cooldown_ms: 0 });
+  const bundle = join(root, "nest.mjs");
+  writeFileSync(bundle, await (await request("/cli/nest.mjs", adminToken)).text());
+  function peer(id: string) {
+    const token = register(id);
+    const work = join(root, id, "work");
+    mkdirSync(work, { recursive: true });
+    async function run(command: string) {
+      const child = Bun.spawn(["node", bundle, command], {
+        cwd: work,
+        env: { PATH: process.env.PATH!, NEST_URL: base, NEST_SESSION_ID: id, NEST_TOKEN: token, NEST_WORK_DIR: work, NEST_HOME: join(root, id) },
+        stdout: "pipe", stderr: "pipe",
+      });
+      const [code, out, err] = await Promise.all([
+        child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+      ]);
+      if (code) throw Error(err + out);
+      return JSON.parse(out);
+    }
+    return { work, token, run };
+  }
+  return { store, request, peer };
+}
+
+test("portable Node emit records oversized omissions locally and in a peer's sync", async () => {
+  const { peer, store, request } = await portablePeers();
+  const a = peer("a");
+  const skipped = [{ path: "dummy.npz", size: 3 << 20, reason: "exceeds_max_file_bytes" }];
+  for (const invalid of [[{ ...skipped[0], path: "../bad" }], [{ ...skipped[0], size: -1 }],
+    [{ ...skipped[0], reason: "other" }], Array(257).fill(skipped[0])]) {
+    expect((await request("/api/workspace/emit", a.token, { session_id: "a", entries: [], skipped: invalid })).status).toBe(400);
+  }
+  for (const path of ["learner.py", "test_falsify.py"]) writeFileSync(join(a.work, path), path);
+  writeFileSync(join(a.work, "dummy.npz"), Buffer.alloc(3 << 20));
+  const result = await a.run("emit");
+  expect(result.skipped).toEqual(skipped);
+  expect(store.cas.tree(result.trace.tree_hash).map((e) => e.path)).toEqual(["learner.py", "test_falsify.py"]);
+  expect(JSON.parse(readFileSync(join(a.work, ".nest/skipped"), "utf8"))).toEqual(skipped);
+  await expect(a.run("emit")).rejects.toThrow("Empty diff (skipped 1 oversized files)");
+  const b = peer("b");
+  writeFileSync(join(b.work, "own"), "own");
+  await b.run("emit");
+  await b.run("sync");
+  const slot = join(b.work, ".nest/peers/slot-0");
+  expect(JSON.parse(readFileSync(slot + ".meta", "utf8")).skipped_files).toEqual(skipped);
+  expect(readFileSync(join(b.work, ".nest/horizon"), "utf8")).toContain("[skipped: dummy.npz (3145728B)]");
+  expect(JSON.parse(readFileSync(join(b.work, ".nest/skipped"), "utf8"))).toEqual([]);
+});
+
+test("Node sync mounts a retired author's earlier edit with a one-line reverse diff", async () => {
+  const { peer, store } = await portablePeers();
+  const a = peer("a");
+  const path = join(a.work, "learner.py");
+  const lines = Array.from({ length: 200 }, (_, i) => "value_" + i).join("\n");
+  writeFileSync(path, lines);
+  const old = (await a.run("emit")).trace;
+  writeFileSync(path, lines.replace("value_100", "replacement"));
+  const next = (await a.run("emit")).trace;
+  store.updateSession("a", { state: "retired" });
+  const b = peer("b");
+  writeFileSync(join(b.work, "own"), "one");
+  await b.run("emit");
+  const random = Math.random;
+  try {
+    Math.random = () => 0;
+    expect((await b.run("sync")).slots[0].trace_id).toBe(next.id);
+  } finally {
+    Math.random = random;
+  }
+  writeFileSync(join(b.work, "own"), "two");
+  await b.run("emit");
+  await b.run("sync");
+  const slot = join(b.work, ".nest/peers/slot-0");
+  expect(JSON.parse(readFileSync(slot + ".meta", "utf8"))).toMatchObject({
+    trace_id: old.id, diff_base: "trace:" + next.id, added: 1, removed: 1,
+  });
+  expect(readFileSync(slot + ".diff", "utf8")).toContain("-replacement\n+value_100\n");
+  expect(readFileSync(join(slot, "learner.py"), "utf8")).toBe(lines);
+});

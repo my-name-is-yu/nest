@@ -1,3 +1,4 @@
+import type { SkippedFile } from "./types.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, renameSync, chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, dirname, resolve } from "node:path";
@@ -31,13 +32,21 @@ export function digest(h: string) {
   if (typeof h !== "string" || !/^[0-9a-f]{64}$/.test(h)) throw Error("Invalid sha256");
   return h;
 }
+function hardFileLimit() {
+  return Number(process.env.NEST_HARD_MAX_FILE_BYTES || Math.max(8 << 20, Number(process.env.NEST_MAX_FILE_BYTES || 0)));
+}
+export function safePath(path: string) {
+  if (typeof path !== "string" || /^[a-z]:/i.test(path) || /[\\\x00-\x1f]/.test(path)) return false;
+  const parts = path.toLowerCase().split("/");
+  return parts[0] !== ".nest" && !parts.some((s) => !s || s === "." || s === ".." || ignored(s));
+}
 function cap(path: string, size: number, total: number, count: number) {
   for (const [key, n, limit] of [
-    ["FILE_BYTES", size, 8 << 20],
+    ["FILE_BYTES", size, hardFileLimit()],
     ["TREE_BYTES", total, 32 << 20],
     ["TREE_FILES", count, 512],
   ] as const)
-    if (n > Number(process.env["NEST_MAX_" + key] || limit)) throw Error(path + " exceeds NEST_MAX_" + key);
+    if (n > (key === "FILE_BYTES" ? limit : Number(process.env["NEST_MAX_" + key] || limit))) throw Error(path + " exceeds NEST_MAX_" + key);
 }
 export function canonical(entries: CasTreeEntry[]) {
   let total = 0;
@@ -45,11 +54,8 @@ export function canonical(entries: CasTreeEntry[]) {
   const sorted = entries
     .map(({ path, sha256, size, mode }, i) => {
       const folded = path.toLowerCase();
-      const parts = folded.split("/");
       if (
-        parts[0] === ".nest" ||
-        /[\\\x00-\x1f]/.test(path) ||
-        parts.some((s) => !s || s === "." || s === ".." || ignored(s)) ||
+        !safePath(path) ||
         paths.has(folded) ||
         !Number.isSafeInteger(size) ||
         size < 0 ||
@@ -66,7 +72,12 @@ export function canonical(entries: CasTreeEntry[]) {
       if (paths.has(path.slice(0, i))) throw Error("Path collision " + path);
   return sorted;
 }
-export function snapshot(root: string) {
+export function snapshot(root: string, opts?: { autoSkip?: boolean }) {
+  const skipped: SkippedFile[] = [];
+  const files: Pick<CasTreeEntry, "path" | "size" | "mode">[] = [];
+  const maxFile = Number(process.env.NEST_MAX_FILE_BYTES || (opts?.autoSkip ? 2 << 20 : 8 << 20));
+  const maxBytes = Number(process.env.NEST_MAX_TREE_BYTES || 32 << 20);
+  const maxFiles = Number(process.env.NEST_MAX_TREE_FILES || 512);
   const blobs = new Map<string, Buffer>(),
     entries: CasTreeEntry[] = [];
   let total = 0;
@@ -78,16 +89,37 @@ export function snapshot(root: string) {
         st = lstatSync(file);
       if (st.isDirectory()) walk(path);
       if (!st.isFile()) continue;
-      cap(path, st.size, (total += st.size), entries.length + 1);
-      const buf = readFileSync(file),
-        hash = sha256(buf);
-      blobs.set(hash, buf);
-      entries.push({ path, sha256: hash, size: buf.length, mode: st.mode & 0o111 ? 493 : 420 });
+      if (!safePath(path)) throw Error("Invalid entry " + path);
+      if (st.size > maxFile) {
+        if (!opts?.autoSkip) throw Error(path + " exceeds NEST_MAX_FILE_BYTES");
+        skipped.push({ path, size: st.size, reason: "exceeds_max_file_bytes" });
+        continue;
+      }
+      total += st.size;
+      files.push({ path, size: st.size, mode: st.mode & 0o111 ? 493 : 420 });
+      if (!opts?.autoSkip) cap(path, st.size, total, files.length);
     }
   }
   if (!lstatSync(root).isDirectory()) throw Error("Expected directory " + root);
   walk("");
-  return { entries: canonical(entries), blobs };
+  if (opts?.autoSkip) {
+    files.sort((a, b) => a.size - b.size || (a.path < b.path ? -1 : 1));
+    while (files.length && (files.length > maxFiles || total > maxBytes)) {
+      const reason = files.length > maxFiles ? "exceeds_max_tree_files" : "exceeds_max_tree_bytes";
+      const { path, size } = files.pop()!;
+      skipped.push({ path, size, reason });
+      total -= size;
+    }
+    skipped.sort((a, b) => a.path < b.path ? -1 : 1);
+  }
+  for (const file of files) {
+    const buf = readFileSync(join(root, file.path));
+    if (buf.length !== file.size) throw Error("File changed during snapshot: " + file.path);
+    const hash = sha256(buf);
+    blobs.set(hash, buf);
+    entries.push({ ...file, sha256: hash });
+  }
+  return { entries: canonical(entries), blobs, skipped };
 }
 export class Cas {
   constructor(public root: string) {
