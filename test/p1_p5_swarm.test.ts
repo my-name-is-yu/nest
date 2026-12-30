@@ -1583,4 +1583,98 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     expect(peakConcurrentDeliveries).toBe(6);
     expect(elapsedMs).toBeLessThan(220); // 6 x 50ms serially would be >= 300ms; parallel finishes in ~55ms!
   });
+
+  test("Selective read (--topic, --watched, --tag) preserves unread posts and watch latches on other topics without infinite loops or latch deadlock", async () => {
+    const env = await setupFullEnv();
+
+    const rA = await env.apiReq("POST", "/api/sessions/invite", env.adminToken, {
+      id: "sel-reader",
+      group_id: "g-sel",
+      harness: "codex",
+      prompt: "start",
+    });
+    const tokA = String(rA.json.token);
+    const rB = await env.apiReq("POST", "/api/sessions/invite", env.adminToken, {
+      id: "sel-writer",
+      group_id: "g-sel",
+      harness: "codex",
+      prompt: "start",
+    });
+    const tokB = String(rB.json.token);
+
+    // Create Topic 1, Topic 2 (both watched by sel-reader), and Topic 3 (unwatched)
+    const t1Res = await env.apiReq("POST", "/api/posts", tokA, { title: "Topic One", body: "Root 1" });
+    const tid1 = (t1Res.json.topic as { id: number }).id;
+    const t2Res = await env.apiReq("POST", "/api/posts", tokA, { title: "Topic Two", body: "Root 2" });
+    const tid2 = (t2Res.json.topic as { id: number }).id;
+    const t3Res = await env.apiReq("POST", "/api/posts", tokA, { title: "Topic Three", body: "Root 3" });
+    const tid3 = (t3Res.json.topic as { id: number }).id;
+
+    expect((await env.apiReq("POST", "/api/sessions/sel-reader/watches", tokA, { topics: [tid1, tid2] })).status).toBe(200);
+
+    // sel-writer posts #p1 in Topic 1 (latches Topic 1) and #p2 in Topic 2 (latches Topic 2)
+    const p1Res = await env.apiReq("POST", "/api/posts", tokB, { topic_id: tid1, body: "Unread in Topic 1" });
+    const pid1 = (p1Res.json.post as { id: number }).id;
+    const p2Res = await env.apiReq("POST", "/api/posts", tokB, { topic_id: tid2, body: "Unread in Topic 2" });
+    const pid2 = (p2Res.json.post as { id: number }).id;
+
+    const watchesBefore = env.store.listSessionWatches("sel-reader");
+    expect(watchesBefore.find((w) => w.target === String(tid1))?.latched_post_id).toBe(pid1);
+    expect(watchesBefore.find((w) => w.target === String(tid2))?.latched_post_id).toBe(pid2);
+
+    // 1. Selective read of Topic 2 MUST clear Topic 2's latch, NOT lose Topic 1's unread #p1, and NOT deadlock Topic 1!
+    const readT2 = await env.apiReq("GET", `/api/posts?topic_id=${tid2}`, tokA);
+    expect(readT2.status).toBe(200);
+    expect(readT2.json.remaining_unread).toBe(1);
+
+    const watchesMid = env.store.listSessionWatches("sel-reader");
+    expect(watchesMid.find((w) => w.target === String(tid2))?.latched_post_id).toBeNull();
+    expect(watchesMid.find((w) => w.target === String(tid1))?.latched_post_id).toBe(pid1);
+
+    const ssMid = env.store.computeSwarmStatus("g-sel", "sel-reader");
+    expect(ssMid.unread_total).toBe(1);
+    expect(ssMid.unread_watched).toBe(1);
+
+    // Re-running unread on Topic 2 returns 0 posts (no infinite loop on out-of-order read!)
+    const readT2Again = await env.apiReq("GET", `/api/posts?topic_id=${tid2}&unread=1`, tokA);
+    expect((readT2Again.json.posts as unknown[]).length).toBe(0);
+
+    // 2. sel-writer posts #p3 in unwatched Topic 3, then #p4 in watched Topic 2 (verifying Topic 2 unlatched cleanly!)
+    const p3Res = await env.apiReq("POST", "/api/posts", tokB, { topic_id: tid3, body: "Unwatched Topic 3 note" });
+    const pid3 = (p3Res.json.post as { id: number }).id;
+    const p4Res = await env.apiReq("POST", "/api/posts", tokB, { topic_id: tid2, body: "Second wave in Topic 2" });
+    const pid4 = (p4Res.json.post as { id: number }).id;
+    expect(env.store.listSessionWatches("sel-reader").find((w) => w.target === String(tid2))?.latched_post_id).toBe(pid4);
+
+    // 3. `nest read --unread --watched` returns ONLY [#p1, #p4] (skipping already-read #p2 and unwatched #p3),
+    //    clears BOTH watched latches, and leaves unwatched #p3 intact in unread_total!
+    const readWatched = await env.apiReq("GET", "/api/posts?unread=1&watched=1", tokA);
+    expect(readWatched.status).toBe(200);
+    expect((readWatched.json.posts as { id: number }[]).map((p) => p.id)).toEqual([pid1, pid4]);
+
+    for (const w of env.store.listSessionWatches("sel-reader")) {
+      expect(w.latched_post_id).toBeNull();
+    }
+    const ssAfterWatched = env.store.computeSwarmStatus("g-sel", "sel-reader");
+    expect(ssAfterWatched.unread_watched).toBe(0);
+    expect(ssAfterWatched.unread_total).toBe(1);
+
+    // Calling `unread=1&watched=1` again returns 0 posts (no pagination loop!)
+    const readWatchedAgain = await env.apiReq("GET", "/api/posts?unread=1&watched=1", tokA);
+    expect((readWatchedAgain.json.posts as unknown[]).length).toBe(0);
+
+    // 4. Subsequent `nest read --unread` drains unwatched #p3, advances contiguous watermark to pid4,
+    //    prunes session_read_posts back to 0 rows, and confirms Topic 1 wakes cleanly on a new post #p5!
+    const readGlobalUnread = await env.apiReq("GET", "/api/posts?unread=1", tokA);
+    expect((readGlobalUnread.json.posts as { id: number }[]).map((p) => p.id)).toEqual([pid3]);
+    expect(env.store.getSession("sel-reader")?.last_read_post_id).toBe(pid4);
+    const outOfOrderRows = env.store.db
+      .query(`SELECT COUNT(*) AS c FROM session_read_posts WHERE session_id = 'sel-reader'`)
+      .get() as { c: number };
+    expect(outOfOrderRows.c).toBe(0);
+
+    const p5Res = await env.apiReq("POST", "/api/posts", tokB, { topic_id: tid1, body: "Fresh wake on Topic 1" });
+    const pid5 = (p5Res.json.post as { id: number }).id;
+    expect(env.store.listSessionWatches("sel-reader").find((w) => w.target === String(tid1))?.latched_post_id).toBe(pid5);
+  });
 });

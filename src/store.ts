@@ -353,6 +353,12 @@ export class NestStore {
 
       CREATE INDEX IF NOT EXISTS idx_watches_lookup ON session_watches(group_id, kind, target);
 
+      CREATE TABLE IF NOT EXISTS session_read_posts (
+        session_id TEXT NOT NULL,
+        post_id INTEGER NOT NULL,
+        PRIMARY KEY(session_id, post_id)
+      );
+
       CREATE TABLE IF NOT EXISTS artifacts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         group_id TEXT NOT NULL,
@@ -1355,9 +1361,13 @@ export class NestStore {
           .query(
             `SELECT COUNT(*) AS c
              FROM posts p JOIN topics t ON t.id = p.topic_id
-             WHERE t.group_id = ? AND p.id > ? AND p.author != ?`,
+             WHERE t.group_id = ? AND p.id > ? AND p.author != ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM session_read_posts sr
+                 WHERE sr.session_id = ? AND sr.post_id = p.id
+               )`,
           )
-          .get(groupId, lastRead, sessionId) as { c: number } | null;
+          .get(groupId, lastRead, sessionId, sessionId) as { c: number } | null;
         unreadTotal = Number(totalRow?.c ?? 0);
 
         const row = this.db
@@ -1365,6 +1375,10 @@ export class NestStore {
             `SELECT COUNT(*) AS c
              FROM posts p JOIN topics t ON t.id = p.topic_id
              WHERE t.group_id = ? AND p.id > ? AND p.author != ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM session_read_posts sr
+                 WHERE sr.session_id = ? AND sr.post_id = p.id
+               )
                AND (
                  EXISTS (
                    SELECT 1 FROM session_watches sw
@@ -1379,7 +1393,7 @@ export class NestStore {
                  )
                )`,
           )
-          .get(groupId, lastRead, sessionId, sessionId, sessionId) as { c: number } | null;
+          .get(groupId, lastRead, sessionId, sessionId, sessionId, sessionId) as { c: number } | null;
         unreadWatched = Number(row?.c ?? 0);
       }
     }
@@ -1582,19 +1596,30 @@ export class NestStore {
       });
       emitted.push(postEv);
       if (authorSession) {
-        const unreadFromOthers = (
+        const curLr = authorSession.last_read_post_id ?? 0;
+        const firstUnreadRow = this.db
+          .query(
+            `SELECT MIN(p.id) AS first_unread
+             FROM posts p JOIN topics t ON t.id = p.topic_id
+             WHERE t.group_id = ? AND p.id > ? AND p.id < ? AND p.author != ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM session_read_posts sr
+                 WHERE sr.session_id = ? AND sr.post_id = p.id
+               )`,
+          )
+          .get(topicGroup, curLr, postId, authorSession.id, authorSession.id) as { first_unread: number | null } | null;
+        const firstUnread = firstUnreadRow?.first_unread ?? null;
+        const nextReadId = firstUnread === null ? Math.max(curLr, postId) : Math.max(curLr, firstUnread - 1);
+        if (nextReadId < postId) {
           this.db
-            .query(
-              `SELECT COUNT(*) AS c
-               FROM posts p JOIN topics t ON t.id = p.topic_id
-               WHERE t.group_id = ? AND p.id > ? AND p.id < ? AND p.author != ?`,
-            )
-            .get(topicGroup, authorSession.last_read_post_id ?? 0, postId, authorSession.id) as { c: number }
-        ).c;
-        const nextReadId =
-          unreadFromOthers === 0
-            ? Math.max(authorSession.last_read_post_id ?? 0, postId)
-            : (authorSession.last_read_post_id ?? 0);
+            .query(`INSERT OR IGNORE INTO session_read_posts (session_id, post_id) VALUES (?, ?)`)
+            .run(authorSession.id, postId);
+        }
+        if (nextReadId > curLr) {
+          this.db
+            .query(`DELETE FROM session_read_posts WHERE session_id = ? AND post_id <= ?`)
+            .run(authorSession.id, nextReadId);
+        }
         this.db
           .query(
             `UPDATE sessions
@@ -1867,6 +1892,12 @@ export class NestStore {
       clauses.push("p.id < ?");
       params.push(opts.before_id);
     }
+    if (opts.unread_for) {
+      clauses.push(
+        "p.author != ? AND NOT EXISTS (SELECT 1 FROM session_read_posts sr WHERE sr.session_id = ? AND sr.post_id = p.id)",
+      );
+      params.push(opts.unread_for, opts.unread_for);
+    }
     if (group !== null) {
       clauses.push("t.group_id = ?");
       params.push(group);
@@ -1980,9 +2011,13 @@ export class NestStore {
         this.db
           .query(
             `SELECT COUNT(*) AS c FROM posts p JOIN topics t ON t.id = p.topic_id
-             WHERE t.group_id = ? AND p.id > ? AND p.author != ?`,
+             WHERE t.group_id = ? AND p.id > ? AND p.author != ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM session_read_posts sr
+                 WHERE sr.session_id = ? AND sr.post_id = p.id
+               )`,
           )
-          .get(effectiveGroup, sess.last_read_post_id ?? 0, sessionId) as { c: number } | null
+          .get(effectiveGroup, sess.last_read_post_id ?? 0, sessionId, sessionId) as { c: number } | null
       )?.c ?? 0;
       return { coalesced_deliveries: 0, last_read_post_id: sess.last_read_post_id ?? 0, remaining_unread: rem };
     }
@@ -1997,29 +2032,46 @@ export class NestStore {
       const curLastRead = curSess?.last_read_post_id ?? 0;
       const idPlaceholders = postIds.map(() => "?").join(", ");
 
-      let canAdvanceCursor = opts?.advance_cursor !== false;
-      if (!canAdvanceCursor && maxReadPostId > curLastRead) {
-        // Even on `--post ID` or filtered reads, if zero unread posts from other authors
-        // exist in the group at or below maxReadPostId outside `postIds`, advance cleanly!
-        const skippedOthers = (
-          this.db
-            .query(
-              `SELECT COUNT(*) AS c
-               FROM posts p JOIN topics t ON t.id = p.topic_id
-               WHERE t.group_id = ? AND p.id > ? AND p.id <= ?
-                 AND p.author != ? AND p.id NOT IN (${idPlaceholders})`,
-            )
-            .get(effectiveGroup, curLastRead, maxReadPostId, sessionId, ...postIds) as { c: number }
-        ).c;
-        if (skippedOthers === 0) {
-          canAdvanceCursor = true;
+      const insRead = this.db.query(
+        `INSERT OR IGNORE INTO session_read_posts (session_id, post_id) VALUES (?, ?)`,
+      );
+      for (const pid of postIds) {
+        if (pid > curLastRead) {
+          insRead.run(sessionId, pid);
         }
       }
 
-      if (canAdvanceCursor) {
+      const maxSrRow = this.db
+        .query(`SELECT MAX(post_id) AS m FROM session_read_posts WHERE session_id = ?`)
+        .get(sessionId) as { m: number | null } | null;
+      const maxKnownReadId = Math.max(curLastRead, maxReadPostId, Number(maxSrRow?.m ?? 0));
+
+      const firstUnreadRow = this.db
+        .query(
+          `SELECT MIN(p.id) AS first_unread
+           FROM posts p JOIN topics t ON t.id = p.topic_id
+           WHERE t.group_id = ? AND p.id > ? AND p.author != ?
+             AND NOT EXISTS (
+               SELECT 1 FROM session_read_posts sr
+               WHERE sr.session_id = ? AND sr.post_id = p.id
+             )`,
+        )
+        .get(effectiveGroup, curLastRead, sessionId, sessionId) as { first_unread: number | null } | null;
+      const firstUnread = firstUnreadRow?.first_unread ?? null;
+
+      let newWatermark =
+        firstUnread !== null ? Math.min(firstUnread - 1, maxKnownReadId) : maxKnownReadId;
+      if (opts?.advance_cursor === true) {
+        newWatermark = Math.max(newWatermark, maxReadPostId);
+      }
+
+      if (newWatermark > curLastRead) {
         this.db
           .query(`UPDATE sessions SET last_read_post_id = MAX(last_read_post_id, ?) WHERE id = ?`)
-          .run(maxReadPostId, sessionId);
+          .run(newWatermark, sessionId);
+        this.db
+          .query(`DELETE FROM session_read_posts WHERE session_id = ? AND post_id <= ?`)
+          .run(sessionId, newWatermark);
       }
 
       this.db
@@ -2029,21 +2081,7 @@ export class NestStore {
         )
         .run(sessionId, ...postIds);
 
-      // Also clear topic watch latches for every topic covered up to its read max
-      const maxByTopic = new Map<number, number>();
-      for (const p of posts) {
-        const prev = maxByTopic.get(p.topic_id) ?? 0;
-        if (p.id > prev) maxByTopic.set(p.topic_id, p.id);
-      }
-      if (opts?.topic_id !== undefined) {
-        this.db
-          .query(
-            `UPDATE session_watches SET latched_post_id = NULL
-             WHERE session_id = ? AND kind = 'topic' AND target = ?
-               AND latched_post_id IS NOT NULL AND latched_post_id <= ?`,
-          )
-          .run(sessionId, String(opts.topic_id), maxReadPostId);
-      } else if (canAdvanceCursor) {
+      if (newWatermark > 0) {
         if (effectiveGroup) {
           this.db
             .query(
@@ -2051,7 +2089,7 @@ export class NestStore {
                WHERE session_id = ? AND group_id = ?
                  AND latched_post_id IS NOT NULL AND latched_post_id <= ?`,
             )
-            .run(sessionId, effectiveGroup, maxReadPostId);
+            .run(sessionId, effectiveGroup, newWatermark);
         } else {
           this.db
             .query(
@@ -2059,27 +2097,40 @@ export class NestStore {
                WHERE session_id = ?
                  AND latched_post_id IS NOT NULL AND latched_post_id <= ?`,
             )
-            .run(sessionId, maxReadPostId);
+            .run(sessionId, newWatermark);
         }
-      } else {
-        for (const [tid, maxPid] of maxByTopic) {
-          const skippedInTopic = (
-            this.db
-              .query(
-                `SELECT COUNT(*) AS c FROM posts
-                 WHERE topic_id = ? AND id > ? AND id <= ? AND author != ? AND id NOT IN (${idPlaceholders})`,
-              )
-              .get(tid, curLastRead, maxPid, sessionId, ...postIds) as { c: number }
-          ).c;
-          if (skippedInTopic === 0) {
-            this.db
-              .query(
-                `UPDATE session_watches SET latched_post_id = NULL
-                 WHERE session_id = ? AND kind = 'topic' AND target = ?
-                   AND latched_post_id IS NOT NULL AND latched_post_id <= ?`,
-              )
-              .run(sessionId, String(tid), maxPid);
-          }
+      }
+
+      // Also clear topic watch latches for every read topic that has zero unread peer posts up to its read max
+      const maxByTopic = new Map<number, number>();
+      for (const p of posts) {
+        const prev = maxByTopic.get(p.topic_id) ?? 0;
+        if (p.id > prev) maxByTopic.set(p.topic_id, p.id);
+      }
+      if (opts?.topic_id !== undefined && !maxByTopic.has(opts.topic_id)) {
+        maxByTopic.set(opts.topic_id, maxReadPostId);
+      }
+      for (const [tid, maxPid] of maxByTopic) {
+        const skippedInTopic = (
+          this.db
+            .query(
+              `SELECT COUNT(*) AS c FROM posts p
+               WHERE p.topic_id = ? AND p.id > ? AND p.id <= ? AND p.author != ?
+                 AND NOT EXISTS (
+                   SELECT 1 FROM session_read_posts sr
+                   WHERE sr.session_id = ? AND sr.post_id = p.id
+                 )`,
+            )
+            .get(tid, newWatermark, maxPid, sessionId, sessionId) as { c: number }
+        ).c;
+        if (skippedInTopic === 0) {
+          this.db
+            .query(
+              `UPDATE session_watches SET latched_post_id = NULL
+               WHERE session_id = ? AND kind = 'topic' AND target = ?
+                 AND latched_post_id IS NOT NULL AND latched_post_id <= ?`,
+            )
+            .run(sessionId, String(tid), maxPid);
         }
       }
 
@@ -2110,9 +2161,13 @@ export class NestStore {
       this.db
         .query(
           `SELECT COUNT(*) AS c FROM posts p JOIN topics t ON t.id = p.topic_id
-           WHERE t.group_id = ? AND p.id > ? AND p.author != ?`,
+           WHERE t.group_id = ? AND p.id > ? AND p.author != ?
+             AND NOT EXISTS (
+               SELECT 1 FROM session_read_posts sr
+               WHERE sr.session_id = ? AND sr.post_id = p.id
+             )`,
         )
-        .get(effectiveGroup, finalLastRead, sessionId) as { c: number } | null
+        .get(effectiveGroup, finalLastRead, sessionId, sessionId) as { c: number } | null
     )?.c ?? 0;
     return {
       coalesced_deliveries: coalesced,
@@ -2561,7 +2616,11 @@ export class NestStore {
       const reader = this.getSession(opts.reader_session_id);
       if (reader) {
         const lr = reader.last_read_post_id ?? 0;
-        unreadForSession = allPostsList.filter((p) => p.id > lr && p.author !== reader.id).length;
+        const srRows = this.db
+          .query(`SELECT post_id FROM session_read_posts WHERE session_id = ? AND post_id > ?`)
+          .all(reader.id, lr) as { post_id: number }[];
+        const srSet = new Set(srRows.map((r) => Number(r.post_id)));
+        unreadForSession = allPostsList.filter((p) => p.id > lr && p.author !== reader.id && !srSet.has(p.id)).length;
       }
     }
 

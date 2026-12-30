@@ -966,6 +966,7 @@ export function createNestServer(cfg: ServerConfig) {
             throw new HttpError(400, "unread=1 requires a session identity (--as <session>)");
           }
 
+          const tagFilter = query.get("tag")?.trim() || undefined;
           const readRes = cfg.store.readPosts({
             group_id: resolvedGroup,
             topic_id: topicId,
@@ -975,14 +976,21 @@ export function createNestServer(cfg: ServerConfig) {
             max_bytes: integer(query, "max_bytes", 512, 262144),
             unread_for: unread ? readerSessionId : undefined,
             watched_only: watched,
-            tag: query.get("tag")?.trim() || undefined,
+            tag: tagFilter,
           });
 
           if (readerSessionId && readRes.posts.length > 0) {
+            const isFilteredOrPartial =
+              query.has("before_id") ||
+              query.has("since_id") ||
+              topicId !== undefined ||
+              watched ||
+              tagFilter !== undefined ||
+              (!unread && readRes.has_more);
             const coal = cfg.store.coalesceReadForSession(readerSessionId, readRes.posts, {
               group_id: resolvedGroup,
               topic_id: topicId,
-              advance_cursor: !query.has("before_id"),
+              advance_cursor: !isFilteredOrPartial,
             });
             if (readRes.remaining_unread === undefined) {
               readRes.remaining_unread = coal.remaining_unread;
