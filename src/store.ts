@@ -26,7 +26,6 @@ import {
   type EventRecord,
   type GroupRecord,
   type HostStatus,
-  type IdleIntent,
   type PostKind,
   type PostRecord,
   type SessionMode,
@@ -74,16 +73,6 @@ export function normalizeTag(raw: string): string {
     );
   }
   return clean;
-}
-
-export function extractInlineTags(body: string): string[] {
-  const found = new Set<string>();
-  const re = /(^|[^a-zA-Z0-9_./:-])#([a-z][a-z0-9_-]{1,31})\b/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(body)) !== null) {
-    found.add(m[2]);
-  }
-  return [...found];
 }
 
 export function extractCitations(body: string): number[] {
@@ -968,99 +957,6 @@ export class NestStore {
       .filter((s) => s.cwd && resolve(s.cwd) === target);
   }
 
-  bumpSessionWorkEpoch(sessionId: string): void {
-    this.db
-      .query(`UPDATE sessions SET work_epoch_seq = work_epoch_seq + 1 WHERE id = ?`)
-      .run(sessionId);
-  }
-
-  armInitialWorkEpoch(sessionId: string): void {
-    this.db
-      .query(`UPDATE sessions SET work_epoch_seq = MAX(1, work_epoch_seq), checkpoint_epoch_seq = 0 WHERE id = ?`)
-      .run(sessionId);
-  }
-
-  enqueueSessionNext(
-    sessionId: string,
-    agenda: string,
-    source = sessionId,
-    sourceTrustTier: TrustTier = "standard",
-  ): { session: SessionRecord; event: EventRecord; replaced: number } {
-    const cleanAgenda = agenda.trim();
-    if (!cleanAgenda) throw new HttpError(400, "Agenda is required for nest next");
-    const cur = this.getSession(sessionId);
-    if (!cur) throw new HttpError(404, `Session "${sessionId}" not found`);
-    if (cur.state === "retired") throw new HttpError(400, `Session "${sessionId}" is retired`);
-    const grp = this.getGroup(cur.group_id);
-    if (grp?.stopped) throw new HttpError(409, `Group "${cur.group_id}" is stopped`);
-
-    let replaced = 0;
-    let event!: EventRecord;
-    const now = nowIso();
-    this.db.transaction(() => {
-      const cancelRes = this.db
-        .query(
-          `UPDATE deliveries SET status = 'cancelled', last_error = 'replaced by newer nest next'
-           WHERE target_session = ? AND status IN ('pending', 'held')
-             AND event_seq IN (SELECT seq FROM events WHERE type = 'session.continue')`,
-        )
-        .run(sessionId);
-      replaced = cancelRes.changes;
-      this.db
-        .query(`UPDATE sessions SET idle_intent = NULL, updated_at = ? WHERE id = ?`)
-        .run(now, sessionId);
-      event = this.insertEventTx("session.continue", source, cur.group_id, {
-        session_id: sessionId,
-        agenda: cleanAgenda,
-        delivery_mode: "queue",
-      });
-      if (cur.transport !== "none") {
-        const status: DeliveryStatus = shouldHoldDelivery(sourceTrustTier, cur.trust_tier) ? "held" : "pending";
-        this.insertDeliveryTx(event.seq, sessionId, status);
-      }
-    })();
-    this.notifyListeners(event);
-    return { session: this.getSession(sessionId)!, event, replaced };
-  }
-
-  parkSessionWait(
-    sessionId: string,
-    opts?: { reason?: string | null; topics?: number[]; tags?: string[]; group_id?: string },
-  ): { session: SessionRecord; watches: SessionWatchRecord[] } {
-    const cur = this.getSession(sessionId);
-    if (!cur) throw new HttpError(404, `Session "${sessionId}" not found`);
-    if (cur.state === "retired") throw new HttpError(400, `Session "${sessionId}" is retired`);
-    const now = nowIso();
-    const reason =
-      opts?.reason !== undefined && opts.reason !== null && String(opts.reason).trim()
-        ? String(opts.reason).trim()
-        : undefined;
-
-    this.db.transaction(() => {
-      if ((opts?.topics && opts.topics.length > 0) || (opts?.tags && opts.tags.length > 0)) {
-        this.addSessionWatches(sessionId, {
-          group_id: opts.group_id || cur.group_id,
-          topics: opts.topics,
-          tags: opts.tags,
-        });
-      }
-      this.db
-        .query(
-          `UPDATE sessions SET
-             idle_intent = 'parked',
-             state_reason = CASE WHEN ? IS NOT NULL THEN ? ELSE state_reason END,
-             checkpoint_epoch_seq = work_epoch_seq,
-             updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(reason ?? null, reason ?? null, now, sessionId);
-    })();
-    return {
-      session: this.getSession(sessionId)!,
-      watches: this.listSessionWatches(sessionId, opts?.group_id || cur.group_id),
-    };
-  }
-
   listSessionWatches(sessionId: string, groupId?: string): SessionWatchRecord[] {
     const rows = (
       groupId
@@ -1176,47 +1072,8 @@ export class NestStore {
     return { removed, watches: this.listSessionWatches(sessionId) };
   }
 
-  transferSessionWatches(fromSessionId: string, toSessionId: string | null): void {
-    const now = nowIso();
-    this.db.transaction(() => {
-      if (toSessionId) {
-        const rows = this.db
-          .query(`SELECT * FROM session_watches WHERE session_id = ? ORDER BY created_at ASC`)
-          .all(fromSessionId) as {
-          group_id: string;
-          kind: WatchKind;
-          target: string;
-          latched_post_id: number | null;
-        }[];
-        for (const r of rows) {
-          if (r.kind === "topic") {
-            this.db
-              .query(
-                `INSERT OR IGNORE INTO session_watches (session_id, group_id, kind, target, latched_post_id, created_at)
-                 VALUES (?, ?, 'topic', ?, ?, ?)`,
-              )
-              .run(toSessionId, r.group_id, r.target, r.latched_post_id, now);
-          } else if (r.kind === "tag") {
-            const cnt = (
-              this.db
-                .query(
-                  `SELECT COUNT(*) AS c FROM session_watches WHERE session_id = ? AND group_id = ? AND kind = 'tag'`,
-                )
-                .get(toSessionId, r.group_id) as { c: number }
-            ).c;
-            if (cnt < MAX_WATCHED_TAGS_PER_SESSION) {
-              this.db
-                .query(
-                  `INSERT OR IGNORE INTO session_watches (session_id, group_id, kind, target, latched_post_id, created_at)
-                   VALUES (?, ?, 'tag', ?, ?, ?)`,
-                )
-                .run(toSessionId, r.group_id, r.target, r.latched_post_id, now);
-            }
-          }
-        }
-      }
-      this.db.query(`DELETE FROM session_watches WHERE session_id = ?`).run(fromSessionId);
-    })();
+  clearSessionWatches(sessionId: string): void {
+    this.db.query(`DELETE FROM session_watches WHERE session_id = ?`).run(sessionId);
   }
 
   updateSession(
@@ -1238,7 +1095,6 @@ export class NestStore {
       transport: SessionTransport;
       mode: SessionMode;
       handoff_to: string | null;
-      idle_intent: IdleIntent | null;
       touch_activity: boolean;
     }>,
     source = id,
@@ -1254,10 +1110,8 @@ export class NestStore {
       const nextResumeCmd =
         patch.resume_command !== undefined ? patch.resume_command : cur.resume_command;
       const nextProvider = patch.provider !== undefined ? patch.provider : cur.provider;
-      let nextIdleIntent: IdleIntent | null =
-        patch.idle_intent !== undefined ? patch.idle_intent : (cur.idle_intent ?? null);
 
-      // Auto-clear blocked_kind / state_reason / stop_outcome / idle_intent when returning to active work/idle
+      // Auto-clear blocked_kind / state_reason / stop_outcome when returning to active work/idle
       let nextBlockedKind: BlockedKind | null =
         patch.blocked_kind !== undefined ? patch.blocked_kind : cur.blocked_kind;
       let nextStateReason: string | null =
@@ -1268,12 +1122,11 @@ export class NestStore {
         nextBlockedKind = null;
       }
       if (patch.state === "working") {
-        if (patch.idle_intent === undefined) nextIdleIntent = null;
         if (patch.state_reason === undefined) nextStateReason = null;
         if (patch.stop_outcome === undefined) nextStopOutcome = null;
       }
       if (patch.state === "idle") {
-        if (cur.state === "working" && patch.state_reason === undefined && nextIdleIntent !== "parked") {
+        if (cur.state === "working" && patch.state_reason === undefined) {
           nextStateReason = null;
         }
         if (patch.stop_outcome === undefined) nextStopOutcome = null;
@@ -1281,30 +1134,6 @@ export class NestStore {
 
       const isWorkingToIdle = cur.state === "working" && patch.state === "idle";
       const wasWakeTurn = this.inWakeTurn(id);
-
-      let nextCheckpointSeq = cur.checkpoint_epoch_seq ?? 0;
-      const curWorkSeq = cur.work_epoch_seq ?? 1;
-      if (isWorkingToIdle) {
-        const grp = this.getGroup(nextGroup);
-        const pendingCnt = (
-          this.db
-            .query(
-              `SELECT COUNT(*) AS c FROM deliveries WHERE target_session = ? AND status IN ('pending', 'delivering')`,
-            )
-            .get(id) as { c: number }
-        ).c;
-        if (
-          !grp?.monitor_enabled ||
-          grp.stopped ||
-          wasWakeTurn ||
-          nextIdleIntent === "parked" ||
-          pendingCnt > 0 ||
-          cur.mode !== "managed" ||
-          cur.transport !== "rex"
-        ) {
-          nextCheckpointSeq = curWorkSeq;
-        }
-      }
 
       const activityMoved =
         patch.touch_activity === true ||
@@ -1321,7 +1150,7 @@ export class NestStore {
             description = ?, state = ?, provider = ?, blocked_kind = ?, state_reason = ?,
             stop_outcome = ?, native_id = ?, resume_command_json = ?, rex_session_id = ?,
             rex_block_id = ?, cwd = ?, model = ?, group_id = ?,
-            transport = ?, mode = ?, handoff_to = ?, idle_intent = ?, checkpoint_epoch_seq = ?,
+            transport = ?, mode = ?, handoff_to = ?,
             last_activity_at = ?, updated_at = ?
            WHERE id = ?`,
         )
@@ -1342,8 +1171,6 @@ export class NestStore {
           patch.transport !== undefined ? patch.transport : cur.transport,
           patch.mode !== undefined ? patch.mode : cur.mode,
           patch.handoff_to !== undefined ? patch.handoff_to : cur.handoff_to,
-          nextIdleIntent,
-          nextCheckpointSeq,
           nextLastActivityAt,
           now,
           id,
@@ -1404,10 +1231,7 @@ export class NestStore {
       trust_tier: r.trust_tier as TrustTier,
       created_by: String(r.created_by ?? "human"),
       handoff_to: r.handoff_to ? String(r.handoff_to) : null,
-      idle_intent: r.idle_intent === "parked" ? "parked" : null,
       last_read_post_id: Number(r.last_read_post_id ?? 0),
-      work_epoch_seq: Number(r.work_epoch_seq ?? 1),
-      checkpoint_epoch_seq: Number(r.checkpoint_epoch_seq ?? 0),
       last_activity_at: String(r.last_activity_at || r.updated_at),
       created_at: String(r.created_at),
       updated_at: String(r.updated_at),
@@ -1556,8 +1380,7 @@ export class NestStore {
       throw new HttpError(400, `Invalid post kind "${String(postKind)}" (expected ${POST_KINDS.join(", ")})`);
     }
     const explicitTags = (input.tags ?? []).map((t) => normalizeTag(t));
-    const inlineTags = extractInlineTags(body);
-    const mergedTags = [...new Set([...explicitTags, ...inlineTags])];
+    const mergedTags = [...new Set(explicitTags)];
     const inlineCitations = extractCitations(body);
 
     const now = nowIso();
@@ -1986,9 +1809,17 @@ export class NestStore {
     frontier?: boolean;
     kinds?: PostKind[];
     tag?: string;
-  }): { posts: PostRecord[]; has_more: boolean; cursor: number; truncated_by_bytes: boolean } {
-    const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
-    const maxBytes = Math.min(Math.max(opts.max_bytes ?? 16384, 512), 256 * 1024);
+  }): {
+    posts: PostRecord[];
+    has_more: boolean;
+    cursor: number;
+    truncated_by_bytes: boolean;
+    remaining_unread?: number;
+  } {
+    const defaultLimit = opts.unread_for ? 8 : 50;
+    const defaultMaxBytes = opts.unread_for ? 4096 : 16384;
+    const limit = Math.min(Math.max(opts.limit ?? defaultLimit, 1), 200);
+    const maxBytes = Math.min(Math.max(opts.max_bytes ?? defaultMaxBytes, 512), 256 * 1024);
 
     const group = opts.group_id === undefined ? (opts.topic_id === undefined ? "default" : null) : opts.group_id;
     let effectiveSinceId = opts.since_id;
@@ -2085,12 +1916,31 @@ export class NestStore {
     }
 
     const lastId = selected.at(-1)?.id ?? effectiveSinceId ?? opts.before_id ?? 0;
+    const hasMore = hasMoreByLimit || truncatedByBytes;
+    let remainingUnread: number | undefined;
+    if (opts.unread_for) {
+      if (!hasMore) {
+        remainingUnread = 0;
+      } else {
+        const remParams = [...params];
+        remParams[0] = lastId;
+        const remRow = this.db
+          .query(
+            `SELECT COUNT(*) AS c
+             FROM posts p JOIN topics t ON t.id = p.topic_id
+             ${clauses.length ? "WHERE " + clauses.join(" AND ") : ""}`,
+          )
+          .get(...remParams) as { c: number } | null;
+        remainingUnread = Number(remRow?.c ?? 0);
+      }
+    }
     if (!forward) selected.reverse();
     return {
       posts: selected,
-      has_more: hasMoreByLimit || truncatedByBytes,
+      has_more: hasMore,
       cursor: lastId,
       truncated_by_bytes: truncatedByBytes,
+      ...(remainingUnread !== undefined ? { remaining_unread: remainingUnread } : {}),
     };
   }
 
@@ -2984,7 +2834,6 @@ export class NestStore {
              WHERE d.target_session = s.id AND d.status IN ('pending', 'delivering')
            )
          ORDER BY
-           (CASE WHEN s.idle_intent = 'parked' THEN 0 ELSE 1 END) ASC,
            s.updated_at ASC,
            s.id ASC`,
       )
@@ -3000,212 +2849,6 @@ export class NestStore {
       }
     }
     return out;
-  }
-
-  sessionWakeIsStillValid(snapshot: SessionRecord): boolean {
-    const g = this.getGroup(snapshot.group_id);
-    const s = this.getSession(snapshot.id);
-    if (
-      !g?.monitor_enabled ||
-      g.stopped ||
-      !s ||
-      s.group_id !== g.id ||
-      s.state !== "idle" ||
-      s.idle_intent === "parked" ||
-      s.transport !== "rex" ||
-      s.mode === "passive" ||
-      s.host_status !== "online" ||
-      s.host !== snapshot.host ||
-      s.rex_session_id !== snapshot.rex_session_id ||
-      s.rex_block_id !== snapshot.rex_block_id
-    ) {
-      return false;
-    }
-    const pendingNonWake = (
-      this.db
-        .query(
-          `SELECT COUNT(*) AS c
-           FROM deliveries d JOIN events e ON e.seq = d.event_seq
-           WHERE d.target_session = ? AND d.status IN ('pending', 'delivering')
-             AND e.type NOT IN ('group.all_idle', 'session.checkpoint', 'group.synthesis_opportunity')`,
-        )
-        .get(s.id) as { c: number }
-    ).c;
-    return pendingNonWake === 0;
-  }
-
-  claimCheckpointWake(
-    groupId: string,
-    canDeliver: (s: SessionRecord) => boolean,
-    excludeIds: Iterable<string> = [],
-  ): { session: SessionRecord; id: number; event: EventRecord; workEpoch: number } | undefined {
-    const g = this.getGroup(groupId);
-    if (!g?.monitor_enabled || g.stopped) return;
-    const excluded = new Set(excludeIds);
-    const rows = this.db
-      .query(
-        `SELECT id FROM sessions
-         WHERE group_id = ?
-           AND state = 'idle'
-           AND mode = 'managed'
-           AND transport = 'rex'
-           AND wake_turn = 0
-           AND (idle_intent IS NULL OR idle_intent != 'parked')
-           AND checkpoint_epoch_seq < work_epoch_seq
-           AND NOT EXISTS (
-             SELECT 1 FROM deliveries d
-             WHERE d.target_session = sessions.id AND d.status IN ('pending', 'delivering')
-           )
-         ORDER BY updated_at ASC, rowid ASC`,
-      )
-      .all(groupId) as { id: string }[];
-
-    let chosen: SessionRecord | null = null;
-    for (const row of rows) {
-      if (excluded.has(row.id)) continue;
-      const cand = this.getSession(row.id);
-      if (cand && cand.host_status === "online" && canDeliver(cand)) {
-        chosen = cand;
-        break;
-      }
-    }
-    if (!chosen) return;
-
-    const claim = this.db.transaction(() => {
-      const fresh = this.getSession(chosen!.id);
-      const freshGroup = this.getGroup(groupId);
-      if (
-        !freshGroup?.monitor_enabled ||
-        freshGroup.stopped ||
-        !fresh ||
-        fresh.state !== "idle" ||
-        fresh.idle_intent === "parked" ||
-        (fresh.checkpoint_epoch_seq ?? 0) >= (fresh.work_epoch_seq ?? 1) ||
-        !this.sessionWakeIsStillValid(chosen!)
-      ) {
-        return;
-      }
-      const workEpoch = fresh.work_epoch_seq ?? 1;
-      const changed = this.db
-        .query(
-          `UPDATE sessions
-           SET checkpoint_epoch_seq = work_epoch_seq, wake_turn = 1, updated_at = ?
-           WHERE id = ? AND state = 'idle' AND checkpoint_epoch_seq < work_epoch_seq`,
-        )
-        .run(nowIso(), fresh.id);
-      if (!changed.changes) return;
-      const event = this.insertEventTx("session.checkpoint", "system", groupId, {
-        session_id: fresh.id,
-        group_id: groupId,
-        work_epoch_seq: workEpoch,
-      });
-      const id = this.insertDeliveryTx(event.seq, fresh.id, "delivering");
-      this.db.query(`UPDATE deliveries SET attempts = 1 WHERE id = ?`).run(id);
-      return { session: fresh, id, event, workEpoch };
-    }).immediate();
-
-    if (claim) this.notifyListeners(claim.event);
-    return claim;
-  }
-
-  claimSynthesisWake(
-    groupId: string,
-    canDeliver: (s: SessionRecord) => boolean,
-    excludeIds: Iterable<string> = [],
-  ):
-    | {
-        session: SessionRecord;
-        id: number;
-        event: EventRecord;
-        workingCount: number;
-        maxPostId: number;
-      }
-    | undefined {
-    const g = this.getGroup(groupId);
-    if (!g?.monitor_enabled || g.stopped) return;
-    const workingCount = this.countOnlineWorkingSessions(groupId);
-    const threshold = Math.max(1, Math.floor((g.session_cap ?? 8) / 4));
-    if (workingCount <= 0 || workingCount > threshold) return;
-
-    const maxPostId = this.maxGroupPostId(groupId);
-    if (maxPostId <= 0) return;
-
-    const excluded = new Set(excludeIds);
-    const rows = this.db
-      .query(
-        `SELECT id FROM sessions
-         WHERE group_id = ?
-           AND state = 'idle'
-           AND transport = 'rex'
-           AND mode != 'passive'
-           AND wake_turn = 0
-           AND (idle_intent IS NULL OR idle_intent != 'parked')
-           AND last_read_post_id < ?
-           AND EXISTS (
-             SELECT 1 FROM posts p JOIN topics t ON t.id = p.topic_id
-             WHERE t.group_id = ? AND p.id > sessions.last_read_post_id AND p.author != sessions.id
-           )
-           AND wake_count < 2
-           AND NOT EXISTS (
-             SELECT 1 FROM deliveries d
-             WHERE d.target_session = sessions.id AND d.status IN ('pending', 'delivering')
-           )
-         ORDER BY wake_count ASC, last_wake_at ASC, last_activity_at ASC, rowid ASC`,
-      )
-      .all(groupId, maxPostId, groupId) as { id: string }[];
-
-    let chosen: SessionRecord | null = null;
-    for (const row of rows) {
-      if (excluded.has(row.id)) continue;
-      const cand = this.getSession(row.id);
-      if (cand && cand.host_status === "online" && canDeliver(cand)) {
-        chosen = cand;
-        break;
-      }
-    }
-    if (!chosen) return;
-
-    const claim = this.db.transaction(() => {
-      const fresh = this.getSession(chosen!.id);
-      const freshGroup = this.getGroup(groupId);
-      const curWorking = this.countOnlineWorkingSessions(groupId);
-      const curMaxPost = this.maxGroupPostId(groupId);
-      if (
-        !freshGroup?.monitor_enabled ||
-        freshGroup.stopped ||
-        curWorking <= 0 ||
-        curWorking > threshold ||
-        !fresh ||
-        fresh.state !== "idle" ||
-        fresh.idle_intent === "parked" ||
-        (fresh.last_read_post_id ?? 0) >= curMaxPost ||
-        !this.sessionWakeIsStillValid(chosen!)
-      ) {
-        return;
-      }
-      const changed = this.db
-        .query(
-          `UPDATE sessions
-           SET wake_turn = 1, wake_count = wake_count + 1, last_wake_at = ?
-           WHERE id = ? AND state = 'idle' AND wake_count < 2 AND last_read_post_id < ?`,
-        )
-        .run(nowIso(), fresh.id, curMaxPost);
-      if (!changed.changes) return;
-      const event = this.insertEventTx("group.synthesis_opportunity", "system", groupId, {
-        group_id: groupId,
-        session_id: fresh.id,
-        working_peers: curWorking,
-        session_cap: freshGroup.session_cap,
-        unread_since: fresh.last_read_post_id ?? 0,
-        latest_post_id: curMaxPost,
-      });
-      const id = this.insertDeliveryTx(event.seq, fresh.id, "delivering");
-      this.db.query(`UPDATE deliveries SET attempts = 1 WHERE id = ?`).run(id);
-      return { session: fresh, id, event, workingCount: curWorking, maxPostId: curMaxPost };
-    }).immediate();
-
-    if (claim) this.notifyListeners(claim.event);
-    return claim;
   }
 
   claimIdleWake(groupId: string, canDeliver: (s: SessionRecord) => boolean) {

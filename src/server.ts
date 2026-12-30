@@ -236,16 +236,6 @@ export function createNestServer(cfg: ServerConfig) {
     }
   }
 
-  function withInboxHint<T extends Record<string, unknown>>(principal: AuthPrincipal, payload: T): T & { inbox_pending?: number } {
-    if (principal.kind === "session" && principal.sessionId) {
-      return {
-        ...payload,
-        inbox_pending: cfg.store.countPendingInboxNotifications(principal.sessionId),
-      };
-    }
-    return payload;
-  }
-
   const maxRequestBodySize = Math.max(134_217_728, resolveMaxArtifactBytes() + 1_048_576);
   const server = Bun.serve({
     hostname: cfg.host,
@@ -380,7 +370,7 @@ export function createNestServer(cfg: ServerConfig) {
           const activePeers = scopeGroupId ? cfg.store.countActiveRexSessions(scopeGroupId) : undefined;
           const harnesses = cfg.dispatcher.harnesses.listPublic().map((h) => h.name);
           const environments = cfg.dispatcher.environments.listPublic().map((e) => e.name);
-          return jsonResp(withInboxHint(principal, {
+          return jsonResp({
             sessions: cfg.store
               .listSessions({
                 group_id: filterGroupId,
@@ -400,7 +390,7 @@ export function createNestServer(cfg: ServerConfig) {
               : {}),
             harnesses,
             environments,
-          }));
+          });
         }
 
         if (method === "POST" && path === "/api/sessions/register") {
@@ -508,7 +498,7 @@ export function createNestServer(cfg: ServerConfig) {
               ) {
                 throw new HttpError(
                   403,
-                  'Managed session state and Rex bindings are runtime-owned; use nest update "status" for description or nest retire to exit',
+                  'Managed session state and Rex bindings are runtime-owned; use nest update "status" for description',
                 );
               }
             }
@@ -540,52 +530,8 @@ export function createNestServer(cfg: ServerConfig) {
               principal.sessionId || "human",
             );
             if (updated.rex_session_id) cfg.dispatcher.rex.watchSession(updated.rex_session_id, updated.host);
-            return jsonResp(withInboxHint(principal, { session: publicSession(updated) }));
+            return jsonResp({ session: publicSession(updated) });
           }
-        }
-
-        const nextMatch = path.match(/^\/api\/sessions\/([^/]+)\/next$/);
-        if (method === "POST" && nextMatch) {
-          const id = decodeURIComponent(nextMatch[1]);
-          if (!canActAs(principal, id)) {
-            throw new HttpError(403, `Cannot queue next turn for session "${id}" as "${principal.sessionId}"`);
-          }
-          const body = await readJsonBody(req);
-          if (typeof body.agenda !== "string" || !body.agenda.trim()) {
-            throw new HttpError(400, "agenda is required");
-          }
-          const res = cfg.store.enqueueSessionNext(
-            id,
-            body.agenda,
-            principal.sessionId || "human",
-            principal.trustTier,
-          );
-          return jsonResp({
-            session: publicSession(res.session),
-            replaced: res.replaced,
-            event_seq: res.event.seq,
-          });
-        }
-
-        const waitMatch = path.match(/^\/api\/sessions\/([^/]+)\/wait$/);
-        if (method === "POST" && waitMatch) {
-          const id = decodeURIComponent(waitMatch[1]);
-          if (!canActAs(principal, id)) {
-            throw new HttpError(403, `Cannot park session "${id}" as "${principal.sessionId}"`);
-          }
-          const body = await readJsonBody(req);
-          const topics = parseIntListField(body.topics, "topics");
-          const tags = parseStringListField(body.tags ?? body.watch_tags, "tags");
-          const res = cfg.store.parkSessionWait(id, {
-            reason: body.reason !== undefined ? (body.reason === null ? null : String(body.reason)) : undefined,
-            topics,
-            tags,
-            group_id: body.group_id ? String(body.group_id) : undefined,
-          });
-          return jsonResp({
-            session: publicSession(res.session),
-            watches: res.watches,
-          });
         }
 
         const watchesMatch = path.match(/^\/api\/sessions\/([^/]+)\/watches$/);
@@ -643,8 +589,10 @@ export function createNestServer(cfg: ServerConfig) {
         if (method === "POST" && retireMatch) {
           const id = decodeURIComponent(retireMatch[1]);
           const body = await readJsonBody(req);
+          if (body.handoff_to !== undefined && body.handoff_to !== null && String(body.handoff_to).trim() !== "") {
+            throw new HttpError(400, "handoff_to is no longer supported; managed sessions auto-hibernate and resume reversibly");
+          }
           const res = await cfg.dispatcher.retireSession(id, principal, {
-            handoffTo: body.handoff_to !== undefined ? (body.handoff_to ? String(body.handoff_to) : null) : undefined,
             reason: body.reason !== undefined ? (body.reason ? String(body.reason) : null) : undefined,
           });
           return jsonResp({ ...res, session: publicSession(res.session) });
@@ -738,7 +686,7 @@ export function createNestServer(cfg: ServerConfig) {
               summary,
               home_dir: cfg.paths.home,
             });
-            return jsonResp(withInboxHint(principal, res), 201);
+            return jsonResp(res, 201);
           }
 
           if (method === "GET" && path === "/api/artifacts") {
@@ -755,10 +703,10 @@ export function createNestServer(cfg: ServerConfig) {
               prefix,
               all_revs: allRevs,
             });
-            return jsonResp(withInboxHint(principal, {
+            return jsonResp({
               group_id: resolvedGroup,
               artifacts,
-            }));
+            });
           }
 
           if (method === "GET" && path === "/api/artifacts/content") {
@@ -772,10 +720,6 @@ export function createNestServer(cfg: ServerConfig) {
               rev,
               home_dir: cfg.paths.home,
             });
-            const inboxCount =
-              principal.kind === "session" && principal.sessionId
-                ? cfg.store.countPendingInboxNotifications(principal.sessionId)
-                : 0;
             return new Response(Bun.file(blobAbsPath), {
               status: 200,
               headers: {
@@ -783,7 +727,6 @@ export function createNestServer(cfg: ServerConfig) {
                 "Content-Length": String(artifact.size_bytes),
                 "x-nest-artifact-rev": String(artifact.rev),
                 "x-nest-artifact-sha256": artifact.sha256,
-                ...(principal.kind === "session" ? { "x-nest-inbox-pending": String(inboxCount) } : {}),
                 "Cache-Control": "no-store",
               },
             });
@@ -793,9 +736,9 @@ export function createNestServer(cfg: ServerConfig) {
         if (method === "GET" && path === "/api/topics") {
           checkQuery(url.searchParams, boardFields);
           const limit = integer(url.searchParams, "limit", 1, 200);
-          return jsonResp(withInboxHint(principal, {
+          return jsonResp({
             topics: cfg.store.listTopics(limit, boardGroup(principal, url.searchParams)),
-          }));
+          });
         }
 
         if (method === "GET" && path === "/api/posts") {
@@ -958,7 +901,7 @@ export function createNestServer(cfg: ServerConfig) {
             ...(tags ? { tags } : {}),
             ...(body.no_watch !== undefined ? { no_watch: Boolean(body.no_watch) } : {}),
           });
-          return jsonResp(withInboxHint(principal, res), 201);
+          return jsonResp(res, 201);
         }
 
         if (method === "GET" && path === "/api/events") {

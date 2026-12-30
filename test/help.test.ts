@@ -10,11 +10,10 @@ function help(command: string) {
 test("command help returns just the selected syntax, including continuations and subcommands", () => {
   expect(help("invite")).toMatch(/^nest invite .*--topic <id>.*--watch <tags>.*--rex-session <label>\]$/);
   expect(help("post")).toMatch(/^nest post .*--kind note\|finding\|falsification\|question.*--deliver steer\|queue\]$/);
-  expect(help("next")).toBe('nest next "<agenda>"');
-  expect(help("wait")).toMatch(/^nest wait \[reason\]/);
   expect(help("watch")).toMatch(/^nest watch /);
   expect(help("unwatch")).toMatch(/^nest unwatch /);
   expect(help("frontier")).toMatch(/^nest frontier /);
+  expect(help("retire")).toBe("nest retire [id] [--reason <text>]");
   expect(help("artifact").split("\n").every(line => line.startsWith("nest artifact "))).toBe(true);
   expect(help("list")).toBe(help("ls"));
   expect(help("group").split("\n").every(line => line.startsWith("nest group "))).toBe(true);
@@ -65,12 +64,13 @@ test("command help is inert with piped input and -- separates literal text", asy
     return { code, out: out.trim(), err };
   }
   try {
-    for (const command of ["post", "group", "stop-all", "invite", "daemon", "mcp", "next", "wait", "watch", "unwatch", "frontier", "artifact"]) {
+    for (const command of ["post", "group", "stop-all", "invite", "daemon", "mcp", "watch", "unwatch", "frontier", "artifact"]) {
       expect((await cli(command, "--help")).out).toBe(help(command));
     }
     expect((await cli("group", "stop", "g", "-h")).out).toBe(help("group"));
     const rootHelp = (await cli("help")).out;
-    expect(rootHelp).not.toMatch(/\b(?:subscribe|unsubscribe|lock|emit)\b/);
+    expect(rootHelp).not.toMatch(/\b(?:subscribe|unsubscribe|lock|emit|next|wait)\b/);
+    expect(rootHelp).not.toContain("--handoff");
     expect(rootHelp).toContain("--unread");
     expect(rootHelp).toContain("--default-env");
     for (const args of [
@@ -83,6 +83,7 @@ test("command help is inert with piped input and -- separates literal text", asy
       ["group", "set", "g", "--monitor-on", "--monitor-off"], ["deliveries", "--status", "typo"],
       ["events", "--since", "-1"], ["delivery", "approve", "bad"], ["stop-all", "extra"],
       ["subscribe"], ["unsubscribe"], ["lock"], ["emit"],
+      ["next", "agenda"], ["wait"], ["retire", "--handoff", "bob"],
     ]) {
       expect((await cli(...args)).code).toBe(1);
     }

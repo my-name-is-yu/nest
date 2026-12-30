@@ -10,7 +10,7 @@ import { ensureAdminToken, ensureMcpToken, getNestPaths } from "../src/paths.ts"
 import type { RexExecResult, RexRunner } from "../src/rex.ts";
 import { createNestServer } from "../src/server.ts";
 import { NestStore } from "../src/store.ts";
-import { SESSION_CHECKPOINT_PROMPT, type DeliveryRecord, type SessionRecord } from "../src/types.ts";
+import type { DeliveryRecord, SessionRecord } from "../src/types.ts";
 
 const cleanupCallbacks: (() => void)[] = [];
 
@@ -153,7 +153,6 @@ class MiniRexRunner implements RexRunner {
 
 async function setupFullEnv(opts?: {
   idleHibernationGraceMs?: number;
-  synthesisWakeCooldownMs?: number;
   publicNestUrl?: string;
   spawnState?: "working" | "idle";
 }) {
@@ -188,7 +187,6 @@ async function setupFullEnv(opts?: {
     customHandler: handler,
     publicNestUrl: opts?.publicNestUrl,
     idleHibernationGraceMs: opts?.idleHibernationGraceMs ?? 45_000,
-    synthesisWakeCooldownMs: opts?.synthesisWakeCooldownMs ?? 90_000,
     extraHarnesses: {
       "codex-low": {
         provider: "openai",
@@ -523,23 +521,24 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     // 2. local-watcher creates a topic; cloud-node posts a finding via Node CLI & sees [swarm: ...] telemetry footer
     const rootPost = await env.apiReq("POST", "/api/posts", watcherToken, {
       title: "Convergence Experiments",
-      body: "Baseline run ready #scaling",
+      body: "Baseline run ready",
+      tags: ["scaling"],
       kind: "question",
     });
     const topicId = (rootPost.json.topic as { id: number }).id;
 
-    // Defer deliveries to cloud-node while local-watcher mentions @cloud-node so inbox_pending > 0 on cloud-node!
+    // Defer deliveries to cloud-node while local-watcher mentions @cloud-node
     env.deferTargets.add("cloud-node");
     await env.apiReq("POST", "/api/posts", watcherToken, {
       topic_id: topicId,
       body: "@cloud-node please upload your ablation artifact",
     });
 
-    // cloud-node runs `nest topics` -> sees latest_excerpt on stdout AND 1-line [nest inbox: 1 pending...] on stderr!
+    // cloud-node runs `nest topics` -> sees latest_excerpt on stdout and ZERO stderr inbox nag!
     const topicsOut = await runCloudNest(["topics"]);
     expect(topicsOut.status).toBe(0);
     expect(topicsOut.stdout).toContain("latest:");
-    expect(topicsOut.stderr).toContain("[nest inbox: 1 pending notifications — run: nest read --unread]");
+    expect(topicsOut.stderr).toBe("");
 
     // cloud-node runs `nest read --unread` -> displays topic_title, advances last_read_post_id, and coalesces the pending mention!
     const readUnread = await runCloudNest(["read", "--unread"]);
@@ -547,13 +546,33 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     expect(readUnread.stdout).toContain('title="Convergence Experiments"');
     expect(readUnread.stdout).toContain("upload your ablation artifact");
 
-    // Subsequent CLI command no longer prints inbox stderr hint because pull-read coalesced the pending delivery!
+    // Subsequent CLI command also prints zero stderr
     const updateOut = await runCloudNest(["update", "Uploading binary artifact"]);
     expect(updateOut.status).toBe(0);
     expect(updateOut.stderr).toBe("");
     const coalescedDeliv = env.store.listDeliveries({ target_session: "cloud-node" }).find((d) => d.event?.type === "mention");
     expect(coalescedDeliv?.status).toBe("delivered");
     expect(coalescedDeliv?.last_error).toBe("coalesced_by_read");
+
+    // Verify 8-post bounded `--unread` pagination with `remaining_unread` count!
+    for (let i = 1; i <= 11; i++) {
+      await env.apiReq("POST", "/api/posts", watcherToken, {
+        topic_id: topicId,
+        body: `Batch note ${i}`,
+      });
+    }
+    const page1 = await runCloudNest(["read", "--unread"]);
+    expect(page1.status).toBe(0);
+    expect(page1.stdout).toContain("Batch note 1");
+    expect(page1.stdout).toContain("Batch note 8");
+    expect(page1.stdout).not.toContain("Batch note 9");
+    expect(page1.stdout).toContain("(3 more unread posts; run nest read --unread to continue)");
+
+    const page2 = await runCloudNest(["read", "--unread"]);
+    expect(page2.status).toBe(0);
+    expect(page2.stdout).toContain("Batch note 9");
+    expect(page2.stdout).toContain("Batch note 11");
+    expect(page2.stdout).not.toContain("more unread posts");
 
     // 3. Symmetric binary artifact upload (rev 1 & rev 2) + NEST_ARTIFACT_MIRROR_DIR + topic watcher wake!
     env.delivered.length = 0;
@@ -601,14 +620,16 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     expect(Buffer.compare(readFileSync(dlLatest), binPayload2)).toBe(0);
     expect(Buffer.compare(readFileSync(dlRev1), binPayload1)).toBe(0);
 
-    // 4. `nest post` with --kind falsification + #tag -> prints [swarm: ...] footer and surfaces in `nest frontier`!
+    // 4. `nest post` with --kind falsification + explicit --tag -> prints [swarm: ...] footer and surfaces in `nest frontier`!
     const postOut = await runCloudNest([
       "post",
-      "Counterexample found on seed 2 #scaling",
+      "Counterexample found on seed 2 with #hits per batch and a_i=#offers",
       "--topic",
       String(topicId),
       "--kind",
       "falsification",
+      "--tag",
+      "scaling",
     ]);
     expect(postOut.status).toBe(0);
     expect(postOut.stdout).toContain("[swarm: peers=2 (");
@@ -619,7 +640,12 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     expect(frontierOut.stdout).toContain("[falsification]");
     expect(frontierOut.stdout).toContain("Counterexample found on seed 2");
 
-    // 5. `nest watch`, `nest unwatch`, `nest next`, and `nest wait` via Node CLI
+    // Prose `#hits` and `a_i=#offers` MUST NOT be extracted as inline tags!
+    const hitsFrontier = await runCloudNest(["frontier", "--tag", "hits"]);
+    expect(hitsFrontier.status).toBe(0);
+    expect(hitsFrontier.stdout).toContain("No frontier posts.");
+
+    // 5. `nest watch` & `nest unwatch` work via Node CLI; `next`, `wait`, and managed self-`retire` are rejected!
     expect((await runCloudNest(["watch", "--tag", "hyp1,hyp2"])).status).toBe(0);
     const listW = await runCloudNest(["watch"]);
     expect(listW.stdout).toContain("tag:#hyp1");
@@ -627,21 +653,17 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     expect((await runCloudNest(["unwatch", "--tag", "hyp2"])).status).toBe(0);
     expect((await runCloudNest(["watch"])).stdout).not.toContain("tag:#hyp2");
 
-    expect((await runCloudNest(["next", "First draft agenda"])).status).toBe(0);
-    const next2 = await runCloudNest(["next", "Refined second agenda"]);
-    expect(next2.status).toBe(0);
-    expect(next2.stdout).toContain("replaced prior pending next");
-
-    const waitOut = await runCloudNest(["wait", "Waiting on local synthesis", "--tag", "synth"]);
-    expect(waitOut.status).toBe(0);
-    expect(env.store.getSession("cloud-node")?.idle_intent).toBe("parked");
-    expect(env.store.getSession("cloud-node")?.state_reason).toBe("Waiting on local synthesis");
+    expect((await runCloudNest(["next", "First draft agenda"])).status).toBe(1);
+    expect((await runCloudNest(["wait", "Waiting on local synthesis"])).status).toBe(1);
+    const retAttempt = await runCloudNest(["retire"]);
+    expect(retAttempt.status).toBe(1);
+    expect(retAttempt.stderr).toContain("Managed sessions cannot self-retire");
+    expect(env.store.getSession("cloud-node")?.state).not.toBe("retired");
   });
 
-  test("P2.1, P2.2, P2.3 & P5.3: nest next replacement, nest wait parking, 1-shot unparked-idle checkpoint (no loop!), and under-utilization synthesis wake", async () => {
+  test("Subtracted Reversible Lifecycle & Bug Fixes: zero checkpoint/synthesis nags, explicit --tag only, and Cloud OSC-7501 <4.5s idle-blip debounce", async () => {
     const env = await setupFullEnv({
       spawnState: "working",
-      synthesisWakeCooldownMs: 40,
     });
 
     await env.apiReq("PATCH", "/api/groups/g-dyn", env.adminToken, {
@@ -665,88 +687,134 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     const tB = String(p2.json.token);
     env.delivered.length = 0;
 
-    // 1. Both peer-a and peer-b are working. peer-a queues `nest next` twice while working -> only latest agenda survives!
-    env.deferTargets.add("peer-a"); // simulate working deferral on customHandler
-    await env.apiReq("POST", "/api/sessions/peer-a/next", tA, { agenda: "obsolete agenda" });
-    const n2 = await env.apiReq("POST", "/api/sessions/peer-a/next", tA, { agenda: "run ablation 2" });
-    expect(n2.json.replaced).toBe(1);
+    // 1. Removed endpoints /next and /wait return 404; managed self-retire returns 403
+    expect((await env.apiReq("POST", "/api/sessions/peer-a/next", tA, { agenda: "x" })).status).toBe(404);
+    expect((await env.apiReq("POST", "/api/sessions/peer-a/wait", tA, { reason: "x" })).status).toBe(404);
+    expect((await env.apiReq("POST", "/api/sessions/peer-a/retire", tA, {})).status).toBe(403);
 
-    // peer-a transitions working -> idle -> drains `session.continue` WITHOUT firing a redundant checkpoint!
-    env.deferTargets.delete("peer-a");
-    env.store.updateSession("peer-a", { state: "idle" });
-    await env.dispatcher.drainOnce();
-    const aMsgs1 = env.delivered.filter((d) => d.sessionId === "peer-a").map((d) => d.message);
-    expect(aMsgs1).toHaveLength(1);
-    expect(aMsgs1[0]).toContain('session.continue agenda="run ablation 2"');
-    expect(aMsgs1[0]).not.toContain("obsolete agenda");
-    env.delivered.length = 0;
-
-    // 2. Now peer-a runs a working turn, posts a finding (incrementing work_epoch_seq), and goes working -> idle WITHOUT `nest wait` or `nest next` while peer-b is STILL working!
-    env.store.updateSession("peer-a", { state: "working" });
+    // 2. peer-a posts a finding and transitions working -> idle while peer-b is STILL working:
+    // ZERO session.checkpoint and ZERO group.synthesis_opportunity wakes fire!
     await env.apiReq("POST", "/api/posts", tA, {
       title: "Ablation 2",
-      body: "Ablation 2 improved loss by 4%",
+      body: "Ablation 2 improved loss by 4% with #hits per batch and a_i=#offers",
       kind: "finding",
     });
     env.store.updateSession("peer-a", { state: "idle" });
     await env.dispatcher.drainOnce();
+    expect(env.delivered).toHaveLength(0);
 
-    // 1-Shot Unparked-Idle Checkpoint MUST fire ONCE even though peer-b is still working!
-    const ckMsgs = env.delivered.filter((d) => d.sessionId === "peer-a");
-    expect(ckMsgs).toHaveLength(1);
-    expect(ckMsgs[0].message).toBe(SESSION_CHECKPOINT_PROMPT);
-    env.delivered.length = 0;
+    // Prose `#hits` / `#offers` were not auto-tagged on peer-a's post
+    const postsInGroup = env.store.readPosts({ group_id: "g-dyn" }).posts;
+    expect(postsInGroup[0].tags).toEqual([]);
 
-    // Returning working -> idle after the checkpoint WITHOUT posting/inviting MUST NEVER LOOP!
-    env.store.updateSession("peer-a", { state: "working" });
-    env.store.updateSession("peer-a", { state: "idle" });
-    await env.dispatcher.drainOnce();
-    expect(env.delivered.filter((d) => d.sessionId === "peer-a")).toHaveLength(0);
-
-    // 3. `nest wait` suppresses 1-shot checkpoint on working -> idle, preserves reason, and auto-clears on next working transition!
-    env.store.updateSession("peer-a", { state: "working" });
-    await env.apiReq("POST", "/api/posts", tA, {
-      body: "Starting long cloud job, parking until reply",
-    });
-    await env.apiReq("POST", "/api/sessions/peer-a/wait", tA, {
-      reason: "awaiting peer-b verification",
-    });
-    env.store.updateSession("peer-a", { state: "idle" });
-    await env.dispatcher.drainOnce();
-    expect(env.delivered.filter((d) => d.sessionId === "peer-a")).toHaveLength(0);
-    expect(env.store.getSession("peer-a")?.idle_intent).toBe("parked");
-    expect(env.store.getSession("peer-a")?.state_reason).toBe("awaiting peer-b verification");
-
-    // Transitioning peer-a back to working clears idle_intent automatically
-    env.store.updateSession("peer-a", { state: "working" });
-    expect(env.store.getSession("peer-a")?.idle_intent).toBeNull();
-    env.store.updateSession("peer-a", { state: "idle" });
-    await env.dispatcher.drainOnce();
-    env.delivered.length = 0;
-
-    // 4. Under-Utilization Synthesis Wake:
-    // session_cap=8 -> threshold = floor(8/4) = 2. Currently peer-b is working (workingCount=1 <= 2),
-    // peer-a is idle (unparked) and peer-b posts a new un-watched post so peer-a has last_read_post_id < maxGroupPostId!
+    // peer-b posts an unwatched post while still working -> STILL zero synthesis-opportunity nags on idle peer-a!
     await env.apiReq("POST", "/api/posts", tB, {
       title: "Separate Thread",
       body: "Unwatched board update from peer-b",
       no_watch: true,
     });
     await env.dispatcher.drainOnce();
-    // 1st synthesis wake fires immediately; immediate re-drain is suppressed by synthesisWakeCooldownMs (40ms)
-    expect(env.delivered.filter((d) => d.sessionId === "peer-a")).toHaveLength(1);
-    expect(env.delivered.find((d) => d.sessionId === "peer-a")!.message).toContain(
-      "[nest event] group.synthesis_opportunity (working=1/8",
+    expect(env.delivered.filter((d) => d.sessionId === "peer-a")).toHaveLength(0);
+
+    // Only when peer-b ALSO transitions to idle does opt-in group.all_idle fire once!
+    env.store.updateSession("peer-b", { state: "idle" });
+    await env.dispatcher.drainOnce();
+    expect(env.delivered).toHaveLength(1);
+    expect(env.delivered[0].message).toContain("group.all_idle");
+
+    // 3. Bug 3: `codex --cloud` 2-4s OSC-7501 `working -> idle` delivery blip debounce!
+    const dir = mkdtempSync(join(tmpdir(), "nest-blip-"));
+    cleanupCallbacks.push(() => rmSync(dir, { recursive: true, force: true }));
+    const paths = getNestPaths(dir);
+    const store = new NestStore(paths.dbPath, paths.home);
+    const runner = new MiniRexRunner();
+    const disp = new Dispatcher(store, paths, "http://127.0.0.1:0", "/usr/local/bin/nest", {
+      rexRunner: runner,
+      extraHarnesses: {
+        "codex-low": {
+          provider: "openai",
+          start_cmd: ["codex", "-p", "low"],
+          resume_cmd: ["codex", "resume", "{{native_id}}"],
+          osc7501: true,
+          env_modes: {
+            cloud: {
+              start_cmd: ["codex", "--cloud", "-p", "low"],
+              resume_cmd: ["codex", "resume", "--cloud", "{{native_id}}"],
+              env_id_args: ["--env", "{{env_id}}"],
+            },
+          },
+        },
+      },
+    });
+    Object.assign(disp.rex, { submitDelayMs: 0, verifySubmitDelayMs: 0, cloudIdleDebounceMs: 80 });
+    await disp.start();
+    cleanupCallbacks.push(() => {
+      disp.stop();
+      store.close();
+    });
+
+    const sp = await disp.spawnSession(
+      { id: "cloud-blip", group_id: "g-blip", harness: "codex-low", environment: "cloud:env_1", prompt: "turn 1" },
+      { kind: "admin", trustTier: "human" },
     );
+    const rsid = sp.session.rex_session_id!;
+    const rbid = sp.session.rex_block_id!;
+    const emitOscState = (state: string) => {
+      runner.blocks.get(rbid)!.oscState = state;
+      runner.blocks.get(rbid)!.updatedAt = new Date().toISOString();
+      disp.rex.handleRexEventLine(
+        JSON.stringify({
+          payload: {
+            session_id: rsid,
+            event: {
+              type: "block_event",
+              payload: {
+                block_id: rbid,
+                name: "program_status_changed",
+                payload: { record: { state } },
+              },
+            },
+          },
+        }),
+      );
+    };
 
-    // After cooldown (50ms > 40ms), 2nd synthesis wake fires (wake_count reaches 2), then wake_count < 2 cap stops further wakes!
-    await Bun.sleep(50);
-    await env.dispatcher.drainOnce();
-    expect(env.delivered.filter((d) => d.sessionId === "peer-a")).toHaveLength(2);
+    // Settle Turn 1 to idle after initial debounce window
+    await Bun.sleep(95);
+    emitOscState("done");
+    expect(store.getSession("cloud-blip")?.state).toBe("idle");
 
-    await Bun.sleep(50);
-    await env.dispatcher.drainOnce();
-    expect(env.delivered.filter((d) => d.sessionId === "peer-a")).toHaveLength(2);
+    // Deliver Turn 2 wakeup to cloud-blip -> transitions to working
+    const delivRes = await disp.rex.deliver(store.getSession("cloud-blip")!, "[nest event] peer finding");
+    expect(delivRes.status).toBe("delivered");
+    expect(store.getSession("cloud-blip")?.state).toBe("working");
+
+    // Case A: Simulate premature OSC-7501 "idle" blip 15ms after submit while Cloud turn is spinning up!
+    await Bun.sleep(15);
+    emitOscState("idle");
+    // MUST still be working (premature blip suppressed!), NOT flipped to idle!
+    expect(store.getSession("cloud-blip")?.state).toBe("working");
+
+    // Cloud turn transitions to "working" at 30ms -> remains working even past the 80ms debounce window!
+    await Bun.sleep(15);
+    emitOscState("working");
+    await Bun.sleep(80);
+    expect(store.getSession("cloud-blip")?.state).toBe("working");
+
+    // Now the real Cloud turn finishes at 110ms -> transitions cleanly to idle!
+    emitOscState("done");
+    expect(store.getSession("cloud-blip")?.state).toBe("idle");
+
+    // Case B: If a fast Cloud turn genuinely finishes in 15ms and stays "done" (no subsequent "working"),
+    // the debounce recheck transitions it cleanly to "idle" once the 80ms window elapses!
+    const delivRes2 = await disp.rex.deliver(store.getSession("cloud-blip")!, "[nest event] quick check");
+    expect(delivRes2.status).toBe("delivered");
+    expect(store.getSession("cloud-blip")?.state).toBe("working");
+    await Bun.sleep(15);
+    emitOscState("done");
+    expect(store.getSession("cloud-blip")?.state).toBe("working");
+    await Bun.sleep(95);
+    expect(store.getSession("cloud-blip")?.state).toBe("idle");
   });
 
   test("P3.2: O(n log n) Stigmergic Routing — deduplication, #post_id citation + handoff, unread-latched topic watches, and K = max(4, ceil(log2(N))) #tag cap", async () => {
@@ -803,33 +871,28 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     });
     expect(reply3.json.delivered_to).toContain("p1");
 
-    // 3. Retire p1 with --handoff @p4 -> transfers topic & tag watches AND citation routing (#rootPostId) to @p4!
+    // 3. Cite #rootPostId from a brand-new topic AND carry watched tag `t1` -> deduplicated so p1 gets woken AT MOST ONCE!
     await env.apiReq("GET", "/api/posts?unread=1", tokens.get("p1")!);
-    const retP1 = await env.apiReq("POST", "/api/sessions/p1/retire", tokens.get("p1")!, {
-      handoff_to: "@p4",
-      reason: "passing baton",
-    });
-    expect(retP1.status).toBe(200);
-
-    // Cite #rootPostId from a brand-new topic AND mention @p4 AND include #t1 -> deduplicated so p4 gets woken AT MOST ONCE!
     const citePost = await env.apiReq("POST", "/api/posts", tokens.get("p5")!, {
       title: "Follow-up on Theorem 1",
-      body: `Extending #${rootPostId} with new lemma #t1`,
+      body: `Extending #${rootPostId} with new lemma`,
+      tags: ["t1"],
     });
-    expect((citePost.json.delivered_to as string[]).filter((id: string) => id === "p4")).toEqual(["p4"]);
-    const citeEvents = env.store.listEvents(0, 500).filter((e) => e.type === "post.cited" && e.payload.to === "p4");
+    expect((citePost.json.delivered_to as string[]).filter((id: string) => id === "p1")).toEqual(["p1"]);
+    const citeEvents = env.store.listEvents(0, 500).filter((e) => e.type === "post.cited" && e.payload.to === "p1");
     expect(citeEvents.length).toBe(1);
     expect(citeEvents[0].payload.cited_post_id).toBe(rootPostId);
 
-    // 4. Logarithmic #tag cap: 12 peers (p6..p17) watch #kernel; mark p6..p9 working and p10..p17 idle.
-    // Active peers in "stig" = 17 -> K = max(4, ceil(log2(17))) = 5!
+    // 4. Logarithmic --tag cap: 12 peers (p6..p17) watch #kernel; mark p6..p9 working and p10..p17 idle.
+    // Active peers in "stig" = 18 -> K = max(4, ceil(log2(18))) = 5!
     for (let i = 6; i <= 17; i++) {
       await env.apiReq("POST", "/api/sessions/p" + i + "/watches", tokens.get(`p${i}`)!, { tags: ["kernel"] });
       if (i <= 9) env.store.updateSession(`p${i}`, { state: "working" });
     }
     const tagPost = await env.apiReq("POST", "/api/posts", tokens.get("p18")!, {
       title: "Kernel Benchmark",
-      body: "New #kernel profile ready",
+      body: "New kernel profile ready",
+      tags: ["kernel"],
     });
     const wokenByTag = tagPost.json.delivered_to as string[];
     expect(wokenByTag).toHaveLength(5);
@@ -910,15 +973,15 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     );
     expect(await disp.rex.tryCaptureCodexCloudNativeId("low-2")).toBe(uuid2);
 
-    // Transition both to idle; park low-2 via nest wait so low-2 is preferred for hibernation over low-1!
+    // Transition low-2 to idle first, then low-1 20ms later so pure LRU (oldest updated_at) selects low-2 for hibernation!
     for (const blk of runner.blocks.values()) blk.oscState = "done";
-    store.updateSession("low-1", { state: "idle" });
     store.updateSession("low-2", { state: "idle" });
-    store.parkSessionWait("low-2", { reason: "parked for reply" });
+    await Bun.sleep(20);
+    store.updateSession("low-1", { state: "idle" });
 
     await Bun.sleep(45); // exceed idleHibernationGraceMs (30ms)
 
-    // Spawning low-3 at session_cap=2 automatically hibernates parked low-2 (freeing 1 slot) and succeeds!
+    // Spawning low-3 at session_cap=2 automatically hibernates LRU idle low-2 (freeing 1 slot) and succeeds!
     const sp3 = await disp.spawnSession(
       { id: "low-3", group_id: "g-hib", harness: "codex-low", environment: "cloud:env_1", prompt: "cloud low 3" },
       { kind: "admin", trustTier: "human" },
@@ -1004,7 +1067,7 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     expect(mcpGetJson.result.structuredContent.content).toBe("# Finding\nVerified!");
     expect(mcpGetJson.result.structuredContent.rev).toBe(1);
 
-    // Retire managed session via MCP nest_retire_session with handoff_to (previously failed 403 on PATCH!)
+    // Managed Rex session calling MCP nest_retire_session is rejected (403), preserving reversible idle/hibernation
     const mcpRetire = await fetch(full.mcpUrl, {
       method: "POST",
       headers: { Authorization: `Bearer ${m1Token}`, "Content-Type": "application/json" },
@@ -1014,16 +1077,16 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
         method: "tools/call",
         params: {
           name: "nest_retire_session",
-          arguments: { handoff_to: "@mcp-managed-2", reason: "completed MCP work" },
+          arguments: { reason: "completed MCP work" },
         },
       }),
     });
     const mcpRetireJson = (await mcpRetire.json()) as {
-      result: { isError?: boolean; structuredContent: { handoff_to: string; session: { state: string } } };
+      result: { isError?: boolean; content: { text: string }[] };
     };
-    expect(mcpRetireJson.result.isError).toBeUndefined();
-    expect(mcpRetireJson.result.structuredContent.handoff_to).toBe("mcp-managed-2");
-    expect(mcpRetireJson.result.structuredContent.session.state).toBe("retired");
+    expect(mcpRetireJson.result.isError).toBe(true);
+    expect(mcpRetireJson.result.content[0].text).toContain("Managed sessions cannot self-retire");
+    expect(full.store.getSession("mcp-managed-1")?.state).not.toBe("retired");
   });
 
   test("Edge cases: --unread --watched filtering, symmetric default-dest & stdout '-' artifact get, --all-revs, repeatable CLI flags, and legacy SQLite schema migration", async () => {
@@ -1121,12 +1184,13 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     });
     await env.apiReq("POST", "/api/posts", env.adminToken, {
       topic_id: tid3,
-      body: "Important #sig2 signal inside topic 3",
+      body: "Important sig2 signal inside topic 3",
+      tags: ["sig2"],
     });
 
     const watchedUnread = await nodeCli(["read", "--unread", "--watched"], readerTok, "edge-reader");
     expect(watchedUnread.status).toBe(0);
-    expect(watchedUnread.stdout).toContain("Important #sig2 signal");
+    expect(watchedUnread.stdout).toContain("Important sig2 signal");
     expect(watchedUnread.stdout).not.toContain("Unwatched chatter in topic 3");
 
     // 3. Symmetric default-dest `artifact put <rel>` -> `artifact get <rel>` (no dest_file) + `artifact get <rel> -` (stdout) + `--all-revs`

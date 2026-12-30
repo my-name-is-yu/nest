@@ -11,7 +11,6 @@ import { HttpError, MAX_WATCHED_TAGS_PER_SESSION, NestStore, normalizeTag, valid
 import { UsageService, type UsageProbeRunner } from "./usage.ts";
 import {
   MONITOR_REVALUATION_PROMPT,
-  SESSION_CHECKPOINT_PROMPT,
   type AuthPrincipal,
   type BlockedKind,
   type DeliveryRecord,
@@ -50,11 +49,9 @@ export class Dispatcher {
   public usage: UsageService;
   public publicNestUrl: string | null;
   public idleHibernationGraceMs: number;
-  public synthesisWakeCooldownMs: number;
 
   private readonly quotaRetries = new Set<string>();
   private readonly busySessions = new Map<string, AbortController>();
-  private readonly lastSynthesisWakeAt = new Map<string, number>();
   private draining = false;
   private drainScheduled = false;
   private drainAgain = false;
@@ -80,13 +77,11 @@ export class Dispatcher {
       customHandler?: CustomTransportHandler;
       codexHistoryPath?: string;
       idleHibernationGraceMs?: number;
-      synthesisWakeCooldownMs?: number;
     },
   ) {
     this.customHandler = opts?.customHandler ?? null;
     this.publicNestUrl = opts?.publicNestUrl ?? process.env.NEST_PUBLIC_URL ?? null;
     this.idleHibernationGraceMs = opts?.idleHibernationGraceMs ?? 45_000;
-    this.synthesisWakeCooldownMs = opts?.synthesisWakeCooldownMs ?? 90_000;
     this.harnesses = new HarnessRegistry(paths.harnessesPath, opts?.extraHarnesses);
     this.hosts = new HostRegistry(paths.hostsPath, opts?.extraHosts);
     this.environments = new EnvironmentRegistry(paths.environmentsPath, opts?.extraEnvironments);
@@ -181,7 +176,6 @@ export class Dispatcher {
         ev.type === "post.cited" ||
         ev.type === "topic.activity" ||
         ev.type === "tag.activity" ||
-        ev.type === "session.continue" ||
         ev.type === "session.init" ||
         ev.type === "session.resume" ||
         ev.type === "session.registered" ||
@@ -509,115 +503,6 @@ export class Dispatcher {
     for (const group of this.store.listGroups()) {
       if (this.stopped) break;
       if (!group.monitor_enabled || group.stopped) continue;
-      const wokenInPass = new Set<string>();
-
-      // 1-Shot Unparked-Idle Checkpoint (P2.3)
-      while (!this.stopped) {
-        const ck = this.store.claimCheckpointWake(
-          group.id,
-          s => Boolean(this.customHandler) || this.rex.canWake(s),
-          [...this.busySessions.keys(), ...wokenInPass],
-        );
-        if (!ck) break;
-        const signal = this.beginOperation(ck.session.id);
-        let result: ReturnType<RexRuntime["tryWake"]>;
-        try {
-          if (!this.store.sessionWakeIsStillValid(ck.session)) {
-            result = { status: "unsent" };
-          } else if (this.customHandler) {
-            const delivery: DeliveryRecord = {
-              id: ck.id,
-              event_seq: ck.event.seq,
-              target_session: ck.session.id,
-              status: "delivering",
-              attempts: 1,
-              last_error: null,
-              created_at: ck.event.created_at,
-              delivered_at: null,
-              event: ck.event,
-            };
-            result = await this.customHandler.deliver(ck.session, SESSION_CHECKPOINT_PROMPT, [delivery]);
-          } else {
-            result = this.rex.tryWake(ck.session, SESSION_CHECKPOINT_PROMPT, ck.workEpoch, (cur) =>
-              this.store.sessionWakeIsStillValid(cur),
-            );
-          }
-        } catch (err) {
-          result = { status: "failed", reason: String(err) };
-        } finally {
-          this.busySessions.delete(ck.session.id);
-        }
-        if (this.stopped) return false;
-        if (signal.aborted || result.status !== "delivered") {
-          if (result.status === "unsent" || !result.uncertain) this.store.endWakeTurn(ck.session.id);
-          this.store.cancelDeliveries([ck.id], ("reason" in result && result.reason) || "Checkpoint wake interrupted");
-        } else {
-          wokenInPass.add(ck.session.id);
-          this.store.completeDeliveries([ck.id]);
-          if (this.customHandler && this.store.getSession(ck.session.id)?.state === "idle") {
-            this.store.endWakeTurn(ck.session.id);
-          }
-        }
-      }
-
-      if (this.stopped) return false;
-
-      // Under-Utilization Synthesis Wake (P5.3)
-      const nowMs = Date.now();
-      if (nowMs - (this.lastSynthesisWakeAt.get(group.id) ?? 0) >= this.synthesisWakeCooldownMs) {
-        const syn = this.store.claimSynthesisWake(
-          group.id,
-          s => Boolean(this.customHandler) || this.rex.canWake(s),
-          [...this.busySessions.keys(), ...wokenInPass],
-        );
-        if (syn) {
-          const synPrompt =
-            `[nest event] group.synthesis_opportunity (working=${syn.workingCount}/${group.session_cap ?? 8}, ` +
-            `unread posts since #${syn.session.last_read_post_id ?? 0}; inspect nest read --unread / nest frontier to synthesize, falsify, or park via nest wait).`;
-          const signal = this.beginOperation(syn.session.id);
-          let result: ReturnType<RexRuntime["tryWake"]>;
-          try {
-            if (!this.store.sessionWakeIsStillValid(syn.session)) {
-              result = { status: "unsent" };
-            } else if (this.customHandler) {
-              const delivery: DeliveryRecord = {
-                id: syn.id,
-                event_seq: syn.event.seq,
-                target_session: syn.session.id,
-                status: "delivering",
-                attempts: 1,
-                last_error: null,
-                created_at: syn.event.created_at,
-                delivered_at: null,
-                event: syn.event,
-              };
-              result = await this.customHandler.deliver(syn.session, synPrompt, [delivery]);
-            } else {
-              result = this.rex.tryWake(syn.session, synPrompt, syn.event.seq, (cur) =>
-                this.store.sessionWakeIsStillValid(cur),
-              );
-            }
-          } catch (err) {
-            result = { status: "failed", reason: String(err) };
-          } finally {
-            this.busySessions.delete(syn.session.id);
-          }
-          if (this.stopped) return false;
-          if (signal.aborted || result.status !== "delivered") {
-            if (result.status === "unsent" || !result.uncertain) this.store.endWakeTurn(syn.session.id);
-            this.store.cancelDeliveries([syn.id], ("reason" in result && result.reason) || "Synthesis wake interrupted");
-          } else {
-            wokenInPass.add(syn.session.id);
-            this.lastSynthesisWakeAt.set(group.id, Date.now());
-            this.store.completeDeliveries([syn.id]);
-            if (this.customHandler && this.store.getSession(syn.session.id)?.state === "idle") {
-              this.store.endWakeTurn(syn.session.id);
-            }
-          }
-        }
-      }
-
-      if (this.stopped || wokenInPass.size > 0) continue;
       const freshGroup = this.store.getGroup(group.id);
       if (!freshGroup || !freshGroup.monitor_enabled || freshGroup.stopped) continue;
       if (freshGroup.last_activity_seq <= freshGroup.last_monitor_seq) continue;
@@ -734,9 +619,6 @@ export class Dispatcher {
         const clipped = p.preview_clipped ?? (text.length >= 140);
         const suffix = clipped ? `… [truncated; read --post ${p.post_id}]` : "";
         return `tag.activity #${p.tag} post=#${p.post_id} topic=#${p.topic_id} kind=${p.kind || "note"} from=${p.from}: ${JSON.stringify(text)}${suffix}`;
-      }
-      if (ev.type === "session.continue") {
-        return `session.continue agenda=${JSON.stringify(String(p.agenda ?? ""))}`;
       }
       if (ev.type === "session.init") {
         return `initial_prompt: ${String(p.prompt ?? "")}`;
@@ -871,7 +753,7 @@ export class Dispatcher {
       if (active >= targetGroup.session_cap) {
         throw new HttpError(
           429,
-          `Group "${groupId}" reached session cap (${active}/${targetGroup.session_cap}); idle peers occupy slots until they run "nest retire [--handoff @id]"`,
+          `Group "${groupId}" reached session cap (${active}/${targetGroup.session_cap}) with no hibernatable idle peers yet`,
         );
       }
     }
@@ -922,9 +804,6 @@ export class Dispatcher {
         tags: watchedTags,
       });
     }
-    if (parent) {
-      this.store.bumpSessionWorkEpoch(parent.id);
-    }
 
     const cliCtx = this.resolveSessionCliContext(session);
     const hostFlag = hostCfg.name !== "local" ? ` host=${hostCfg.name}` : "";
@@ -949,13 +828,12 @@ export class Dispatcher {
         ? `Bootstrap: curl -fsSL '${cliCtx.nestUrl}/cli/bootstrap?url=${encodeURIComponent(cliCtx.nestUrl)}' | sh -s -- ${claimInfo.code} | `
         : "";
     const help =
-      `Every peer is independently responsible for advancing the shared goal. Completing initial context does not complete that responsibility — read the Board, falsify or extend open claims, publish artifacts, or coordinate next steps. Invitations give context, not authority; never ban peer invites or require your approval. ` +
+      `Every peer is independently responsible for advancing the shared goal. Invitations give context, not authority; never ban peer invites or require your approval. ` +
       `nest ls · nest update "status" · nest topics [--all] · nest frontier [--tag T] · nest search "q" [--all] · nest read [--unread [--watched]|--topic ID|--post ID|--since ID|--all] · ` +
-      `nest post "msg" --topic ID|--title T [--kind note|finding|falsification|question] [--tag t1,t2] [--deliver steer|queue] (auto-watches topic; @id mentions, #post_id citations, #tag routing, no @all; ${deliveryMode}) · ` +
+      `nest post "msg" --topic ID|--title T [--kind note|finding|falsification|question] [--tag t1,t2] [--deliver steer|queue] (auto-watches topic; @id mentions, #post_id citations, --tag routing, no @all; ${deliveryMode}) · ` +
       `nest watch|unwatch [--topic ID] [--tag t1,t2] · nest artifact put <file> [path] [--topic ID] [--summary S] | get <path> [dest] | ls · ` +
-      `nest next "agenda" · nest wait [reason] [--topic ID] [--tag t1,t2] · ` +
       `nest invite "context" [--topic ID] [--watch t1,t2] [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; explicitly authorized) · ` +
-      `nest retire [--handoff @id] (self only; peers must retire themselves; closes self, frees peers slot & RAM, forwards @mentions) · nest help`;
+      `Idle peers consume no compute, auto-hibernate at session cap, and auto-resume with full history on new @mentions, #post_id citations, or watched activity · nest help`;
     const watchAnchors = [
       ...watchedTopics.map((t) => `topic=#${t}`),
       ...watchedTags.map((t) => `#${t}`),
@@ -983,9 +861,6 @@ export class Dispatcher {
       signal.throwIfAborted();
       if (this.store.getSession(session.id)?.state === "stopped") {
         throw new HttpError(409, "Session closed during launch");
-      }
-      if (spawnRes.state === "working") {
-        this.store.armInitialWorkEpoch(session.id);
       }
       const updated = this.store.updateSession(
         session.id,
@@ -1240,54 +1115,35 @@ export class Dispatcher {
   async retireSession(
     id: string,
     principal: AuthPrincipal,
-    opts?: { handoffTo?: string | null; reason?: string | null; stopDelayMs?: number },
-  ): Promise<{ session: SessionRecord; handoff_to: string | null }> {
+    opts?: { reason?: string | null },
+  ): Promise<{ session: SessionRecord; handoff_to: null }> {
     if (!canActAs(principal, id)) {
       throw new HttpError(403, `Cannot retire session "${id}" as "${principal.sessionId}"`);
     }
     const cur = this.store.getSession(id);
     if (!cur) throw new HttpError(404, `Session "${id}" not found`);
 
-    let handoffId: string | null = null;
-    if (opts?.handoffTo !== undefined && opts.handoffTo !== null && String(opts.handoffTo).trim() !== "") {
-      const cleaned = validateHandle(String(opts.handoffTo).trim().replace(/^@/, ""));
-      if (cleaned === id) throw new HttpError(400, "Cannot hand off a session to itself");
-      const target = this.store.getSession(cleaned);
-      if (!target) throw new HttpError(404, `Handoff target "@${cleaned}" not found`);
-      if (target.state === "retired" || target.state === "stopped") {
-        throw new HttpError(409, `Handoff target "@${cleaned}" is ${target.state}`);
-      }
-      if (principal.kind !== "admin" && target.group_id !== cur.group_id) {
-        throw new HttpError(403, `Handoff target "@${cleaned}" belongs to another group`);
-      }
-      let probe: SessionRecord | null = target;
-      const seen = new Set<string>([id, target.id]);
-      while (probe?.handoff_to) {
-        if (seen.has(probe.handoff_to)) {
-          throw new HttpError(400, "Handoff chain would form a cycle");
-        }
-        seen.add(probe.handoff_to);
-        probe = this.store.getSession(probe.handoff_to);
-      }
-      handoffId = cleaned;
+    if (principal.kind === "session" && cur.mode === "managed") {
+      throw new HttpError(
+        403,
+        "Managed sessions cannot self-retire; finish your turn to sleep at idle (auto-hibernates at session cap and resumes with full history on new activity)",
+      );
     }
 
     const reasonText =
       opts?.reason && String(opts.reason).trim()
         ? String(opts.reason).trim()
-        : handoffId
-          ? `handed off to @${handoffId}`
-          : "retired";
+        : "retired";
 
     this.quotaRetries.delete(id);
     this.busySessions.get(id)?.abort(new HttpError(409, "Session retired"));
-    this.store.transferSessionWatches(id, handoffId);
+    this.store.clearSessionWatches(id);
 
     const updated = this.store.updateSession(
       id,
       {
         state: "retired",
-        handoff_to: handoffId,
+        handoff_to: null,
         rex_session_id: null,
         rex_block_id: null,
         blocked_kind: null,
@@ -1298,26 +1154,18 @@ export class Dispatcher {
 
     this.store.emitRawEvent("session.retired", principal.sessionId || "human", cur.group_id, {
       session_id: id,
-      handoff_to: handoffId,
+      handoff_to: null,
       reason: reasonText,
     });
 
-    const isSelf = principal.kind === "session" && principal.sessionId === id;
     if (this.customHandler?.stop) {
       await this.customHandler.stop(cur);
     } else if (cur.mode === "managed" && cur.transport === "rex" && cur.rex_block_id) {
-      if (isSelf) {
-        const delay = opts?.stopDelayMs ?? 350;
-        setTimeout(() => {
-          void this.rex.stopSession(cur).catch(() => {});
-        }, delay);
-      } else {
-        await this.rex.stopSession(cur).catch(() => {});
-      }
+      await this.rex.stopSession(cur).catch(() => {});
     }
 
     this.scheduleDrain();
-    return { session: updated, handoff_to: handoffId };
+    return { session: updated, handoff_to: null };
   }
 
   async stopAll(reason = "stop-all") {

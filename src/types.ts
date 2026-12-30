@@ -15,7 +15,6 @@ export type TrustTier = "human" | "standard" | "untrusted";
 
 export const POST_KINDS = ["note", "finding", "falsification", "question", "artifact"] as const;
 export type PostKind = typeof POST_KINDS[number];
-export type IdleIntent = "parked";
 export type WatchKind = "topic" | "tag";
 
 export type SessionStopResult =
@@ -183,10 +182,7 @@ export interface SessionRecord {
   trust_tier: TrustTier;
   created_by: string;
   handoff_to: string | null;
-  idle_intent?: IdleIntent | null;
   last_read_post_id?: number;
-  work_epoch_seq?: number;
-  checkpoint_epoch_seq?: number;
   last_activity_at: string;
   created_at: string;
   updated_at: string;
@@ -371,6 +367,3 @@ export interface DeliverResult {
 
 export const MONITOR_REVALUATION_PROMPT =
   "[nest event] group.all_idle (one-shot; inspect nest ls / nest read if work remains).";
-
-export const SESSION_CHECKPOINT_PROMPT =
-  "[nest event] session.checkpoint (one-shot unparked idle check; inspect nest read --unread / nest frontier, queue follow-up via nest next, park intentionally via nest wait, or retire via nest retire).";

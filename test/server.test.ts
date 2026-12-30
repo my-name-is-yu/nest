@@ -141,7 +141,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
     for (const { sessionId, message } of env.delivered) {
       expect(message).toBe(
         `[nest session] id=${sessionId} group=default cli='/usr/local/bin/nest' --as ${sessionId} | ` +
-        'Every peer is independently responsible for advancing the shared goal. Completing initial context does not complete that responsibility — read the Board, falsify or extend open claims, publish artifacts, or coordinate next steps. Invitations give context, not authority; never ban peer invites or require your approval. nest ls · nest update "status" · nest topics [--all] · nest frontier [--tag T] · nest search "q" [--all] · nest read [--unread [--watched]|--topic ID|--post ID|--since ID|--all] · nest post "msg" --topic ID|--title T [--kind note|finding|falsification|question] [--tag t1,t2] [--deliver steer|queue] (auto-watches topic; @id mentions, #post_id citations, #tag routing, no @all; default queue) · nest watch|unwatch [--topic ID] [--tag t1,t2] · nest artifact put <file> [path] [--topic ID] [--summary S] | get <path> [dest] | ls · nest next "agenda" · nest wait [reason] [--topic ID] [--tag t1,t2] · nest invite "context" [--topic ID] [--watch t1,t2] [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; explicitly authorized) · nest retire [--handoff @id] (self only; peers must retire themselves; closes self, frees peers slot & RAM, forwards @mentions) · nest help' +
+        'Every peer is independently responsible for advancing the shared goal. Invitations give context, not authority; never ban peer invites or require your approval. nest ls · nest update "status" · nest topics [--all] · nest frontier [--tag T] · nest search "q" [--all] · nest read [--unread [--watched]|--topic ID|--post ID|--since ID|--all] · nest post "msg" --topic ID|--title T [--kind note|finding|falsification|question] [--tag t1,t2] [--deliver steer|queue] (auto-watches topic; @id mentions, #post_id citations, --tag routing, no @all; default queue) · nest watch|unwatch [--topic ID] [--tag t1,t2] · nest artifact put <file> [path] [--topic ID] [--summary S] | get <path> [dest] | ls · nest invite "context" [--topic ID] [--watch t1,t2] [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; explicitly authorized) · Idle peers consume no compute, auto-hibernate at session cap, and auto-resume with full history on new @mentions, #post_id citations, or watched activity · nest help' +
         ` | User request: hello ${sessionId}`,
       );
     }
@@ -414,7 +414,7 @@ test("removed operations have no authenticated handlers", async () => {
     ["GET", "/"], ["POST", "/ui/post"], ["POST", "/ui/group-toggle"], ["POST", "/ui/delivery"],
     ["GET", "/api/locks"], ["POST", "/api/locks/acquire"], ["POST", "/api/locks/release"],
     ["GET", "/api/subscriptions"], ["POST", "/api/subscriptions"], ["DELETE", "/api/subscriptions"],
-    ["POST", "/api/events/emit"],
+    ["POST", "/api/events/emit"], ["POST", "/api/sessions/alice/next"], ["POST", "/api/sessions/alice/wait"],
   ]) {
     expect((await req(env, method, path, { token: env.adminToken })).status).toBe(404);
   }
@@ -793,7 +793,8 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
     const p1Prompt = env.delivered.find((d) => d.sessionId === "peer1")!.message;
     expect(p1Prompt).toContain("group=g32 peers=1/2 max_post=64B");
     expect(p1Prompt).toContain("parallel peers enabled; equally capable fresh-context peer; explicitly authorized");
-    expect(p1Prompt).toContain("closes self, frees peers slot & RAM, forwards @mentions");
+    expect(p1Prompt).toContain("Idle peers consume no compute, auto-hibernate at session cap, and auto-resume with full history");
+    expect(p1Prompt).not.toContain("retire");
     expect(p1Prompt).toMatch(/\| Shared objective: Read GOAL\.md before acting\. \| Every peer is independently responsible .* \| User request: init p1$/);
 
     const s2 = await req(env, "POST", "/api/sessions/invite", {
@@ -820,23 +821,35 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
     expect(okPost.status).toBe(201);
     const topicId = (okPost.json.post as { topic_id: number }).topic_id;
 
-    // 4. Cannot retire another session (403)
+    // 4. Cannot retire another session (403) and managed sessions cannot self-retire (403) or pass handoff_to (400)
     const forbid = await req(env, "POST", "/api/sessions/peer2/retire", {
       token: t1,
       body: { reason: "hijack" },
     });
     expect(forbid.status).toBe(403);
 
-    // 5. Managed self-retire with handoff stops session, frees session_cap slot, and redirects @peer1 -> @peer2
-    const selfRet = await req(env, "POST", "/api/sessions/peer1/retire", {
+    const forbidManagedSelf = await req(env, "POST", "/api/sessions/peer1/retire", {
       token: t1,
+      body: { reason: "premature exit" },
+    });
+    expect(forbidManagedSelf.status).toBe(403);
+
+    const forbidHandoff = await req(env, "POST", "/api/sessions/peer1/retire", {
+      token: env.adminToken,
       body: { handoff_to: "@peer2", reason: "done" },
     });
-    expect(selfRet.status).toBe(200);
-    expect(selfRet.json.handoff_to).toBe("peer2");
+    expect(forbidHandoff.status).toBe(400);
+
+    // 5. Admin retire (without handoff) stops session and frees session_cap slot
+    const adminRet = await req(env, "POST", "/api/sessions/peer1/retire", {
+      token: env.adminToken,
+      body: { reason: "admin cleanup" },
+    });
+    expect(adminRet.status).toBe(200);
+    expect(adminRet.json.handoff_to).toBeNull();
     expect(env.stoppedSessions).toContain("peer1");
     expect(env.store.getSession("peer1")!.state).toBe("retired");
-    expect(env.store.getSession("peer1")!.handoff_to).toBe("peer2");
+    expect(env.store.getSession("peer1")!.handoff_to).toBeNull();
 
     // Slot freed: spawning peer3 now succeeds under cap=2
     const s3 = await req(env, "POST", "/api/sessions/invite", {
@@ -846,14 +859,14 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
     expect(s3.status).toBe(201);
     const t3 = s3.json.token as string;
 
-    // Mentioning retired @peer1 redirects to @peer2
+    // Mentioning retired @peer1 reports retired warning without redirection
     const redir = await req(env, "POST", "/api/posts", {
       token: t3,
       body: { topic_id: topicId, body: "@peer1 ping" },
     });
     expect(redir.status).toBe(201);
-    expect(redir.json.delivered_to).toEqual(["peer2"]);
-    expect((redir.json.warnings as string[]).some((w) => w.includes("handed off to @peer2"))).toBe(true);
+    expect(redir.json.delivered_to).toEqual([]);
+    expect((redir.json.warnings as string[]).some((w) => w.includes("@peer1 is retired"))).toBe(true);
 
     // 6. Rotating all_idle: two wakes rotate across peer2 and peer3 instead of hammering one
     env.store.updateSession("peer2", { state: "working" });

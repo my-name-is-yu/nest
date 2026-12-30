@@ -148,13 +148,12 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: "nest_retire_session",
-    title: "Retire current Nest session",
-    description: "Mark this session as retired, closing its block if managed, freeing its group session_cap slot, and optionally handing off mentions & watches.",
+    title: "Retire passive/attached Nest session",
+    description: "Mark a passive or attached conversation session as retired (managed Rex sessions sleep automatically at idle and cannot self-retire).",
     inputSchema: {
       type: "object",
       properties: {
         session_id: OPTIONAL_SESSION_ID_PROP,
-        handoff_to: { type: "string", description: "Optional target session handle (@target or target) to inherit mentions and watches." },
         reason: { type: "string", description: "Optional factual retirement reason." },
       },
       additionalProperties: false,
@@ -1545,7 +1544,6 @@ export class NestMcpBridge {
 
       case "nest_retire_session": {
         const reqSid = this.optionalString(args, "session_id");
-        const handoffTo = this.optionalString(args, "handoff_to")?.trim() || undefined;
         const reason = this.optionalString(args, "reason");
         const identity = await this.ensureActiveParticipant(ctx, meta, reqSid);
         const res = await this.nestFetch(
@@ -1553,7 +1551,6 @@ export class NestMcpBridge {
           `/api/sessions/${encodeURIComponent(identity.sessionId)}/retire`,
           identity.sessionToken,
           {
-            ...(handoffTo !== undefined ? { handoff_to: handoffTo } : {}),
             ...(reason !== undefined ? { reason } : {}),
           },
         );
