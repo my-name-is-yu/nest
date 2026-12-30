@@ -11,9 +11,9 @@ export interface NestPaths {
   environmentsPath: string;
   adminTokenPath: string;
   mcpTokenPath: string;
-  mcpDbPath: string;
   tokensDir: string;
-  artifactsDir: string;
+  casDir: string;
+  workspacesDir: string;
   pidPath: string;
   logPath: string;
   mcpPidPath: string;
@@ -27,7 +27,7 @@ export function resolveNestHome(): string {
 export function computeNestPaths(customHome?: string): NestPaths {
   const home = customHome || resolveNestHome();
   const tokensDir = join(home, "tokens");
-  const artifactsDir = join(home, "artifacts");
+  const casDir = join(home, "cas");
   return {
     home,
     dbPath: process.env.NEST_DB || join(home, "nest.sqlite"),
@@ -36,9 +36,9 @@ export function computeNestPaths(customHome?: string): NestPaths {
     environmentsPath: process.env.NEST_ENVIRONMENTS || join(home, "environments.json"),
     adminTokenPath: join(home, "admin.token"),
     mcpTokenPath: join(home, "mcp.token"),
-    mcpDbPath: process.env.NEST_MCP_DB || join(home, "mcp-state.sqlite"),
     tokensDir,
-    artifactsDir,
+    casDir,
+    workspacesDir: join(home, "workspaces"),
     pidPath: join(home, "nestd.pid"),
     logPath: join(home, "nestd.log"),
     mcpPidPath: join(home, "nest-mcp.pid"),
@@ -50,7 +50,8 @@ export function getNestPaths(customHome?: string): NestPaths {
   const paths = computeNestPaths(customHome);
   mkdirSync(paths.home, { recursive: true, mode: 0o700 });
   mkdirSync(paths.tokensDir, { recursive: true, mode: 0o700 });
-  mkdirSync(paths.artifactsDir, { recursive: true, mode: 0o700 });
+  mkdirSync(paths.casDir, { recursive: true, mode: 0o700 });
+  mkdirSync(paths.workspacesDir, { recursive: true, mode: 0o700 });
   return paths;
 }
 
@@ -62,7 +63,9 @@ export function ensureAdminToken(paths: NestPaths): string {
   }
   const token = randomBytes(24).toString("hex");
   writeFileSync(paths.adminTokenPath, token + "\n", { mode: 0o600 });
-  try { chmodSync(paths.adminTokenPath, 0o600); } catch {}
+  try {
+    chmodSync(paths.adminTokenPath, 0o600);
+  } catch {}
   return token;
 }
 
@@ -74,14 +77,18 @@ export function ensureMcpToken(paths: NestPaths): string {
   }
   const token = randomBytes(24).toString("hex");
   writeFileSync(paths.mcpTokenPath, token + "\n", { mode: 0o600 });
-  try { chmodSync(paths.mcpTokenPath, 0o600); } catch {}
+  try {
+    chmodSync(paths.mcpTokenPath, 0o600);
+  } catch {}
   return token;
 }
 
 export function saveSessionToken(paths: NestPaths, sessionId: string, token: string): string {
   const filePath = join(paths.tokensDir, `${sessionId}.token`);
   writeFileSync(filePath, token + "\n", { mode: 0o600 });
-  try { chmodSync(filePath, 0o600); } catch {}
+  try {
+    chmodSync(filePath, 0o600);
+  } catch {}
   return filePath;
 }
 
@@ -101,6 +108,7 @@ export function loadLocalToken(sessionId?: string): string | null {
     if (existsSync(tmpTok)) return readFileSync(tmpTok, "utf8").trim();
     return null;
   }
+  if (process.env.NEST_ADMIN_TOKEN) return process.env.NEST_ADMIN_TOKEN.trim();
   if (existsSync(paths.adminTokenPath)) {
     return readFileSync(paths.adminTokenPath, "utf8").trim();
   }

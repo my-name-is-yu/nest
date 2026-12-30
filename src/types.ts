@@ -5,14 +5,8 @@ export type BlockedKind = "permission" | "question" | "auth" | "quota" | "error"
 export type HostStatus = "online" | "offline";
 export type EnvironmentKind = "local" | "cloud" | "remote";
 export type StopOutcomeKind =
-  | "stopped"
-  | "hibernated"
-  | "detached"
-  | "stop_unconfirmed"
-  | "status_unavailable"
-  | "stop_failed";
+  "stopped" | "hibernated" | "detached" | "stop_unconfirmed" | "status_unavailable" | "stop_failed";
 export type TrustTier = "human" | "standard" | "untrusted";
-export type WatchKind = "topic" | "tag";
 
 export type SessionStopResult =
   | { session_id: string; outcome: "stopped" }
@@ -178,8 +172,16 @@ export interface SessionRecord {
   stop_outcome: StopOutcomeKind | null;
   trust_tier: TrustTier;
   created_by: string;
-  handoff_to: string | null;
-  last_read_post_id?: number;
+  latest_trace_id: number | null;
+  seed_trace_id: number | null;
+  emit_seq: number;
+  last_fork_emit_seq: number;
+  empty_wake_streak: number;
+  emitted_in_current_turn: number;
+  last_encounter_rotated_at: number;
+  last_wake_at: number;
+  seed_tree_hash: string;
+
   last_activity_at: string;
   created_at: string;
   updated_at: string;
@@ -188,13 +190,17 @@ export interface SessionRecord {
 export interface GroupRecord {
   id: string;
   stopped: boolean;
-  monitor_enabled: boolean;
   session_cap: number | null;
-  max_post_bytes: number | null;
+  aperture_k: number;
+  max_forks: number | null;
+  encounter_cooldown_ms: number;
+  last_trace_id: number;
+  last_quiescence_trace_id: number;
+  input_tree_hash: string;
+  seed_work_tree_hash: string;
+
   brief: string | null;
   default_env: string | null;
-  last_activity_seq: number;
-  last_monitor_seq: number;
   updated_at: string;
 }
 
@@ -246,171 +252,6 @@ export interface UsageResponse {
   providers: ProviderUsageReport[];
 }
 
-export interface TopicRecord {
-  group_id: string;
-  id: number;
-  title: string;
-  author: string;
-  created_at: string;
-  updated_at: string;
-  post_count?: number;
-  latest_excerpt?: string;
-}
-
-export interface PostRecord {
-  group_id: string;
-  id: number;
-  topic_id: number;
-  topic_title?: string;
-  author: string;
-  body: string;
-  tags?: string[];
-  refs?: number[];
-  reply_to: number | null;
-  mentions: string[];
-  created_at: string;
-}
-
-export interface SessionWatchRecord {
-  session_id: string;
-  group_id: string;
-  kind: WatchKind;
-  target: string;
-  latched_post_id: number | null;
-  muted?: boolean;
-  created_at: string;
-}
-
-export interface ArtifactRecord {
-  id: number;
-  group_id: string;
-  logical_path: string;
-  rev: number;
-  rev_count?: number;
-  authors?: string[];
-  sha256: string;
-  size_bytes: number;
-  author: string;
-  topic_id: number | null;
-  summary: string;
-  blob_relpath: string;
-  created_at: string;
-}
-
-export interface SwarmStatus {
-  active_peers: number;
-  working_peers: number;
-  idle_peers: number;
-  hibernated_peers: number;
-  session_cap: number | null;
-  topics_count: number;
-  posts_count: number;
-  unread_watched: number;
-  unread_total: number;
-  artifacts_count: number;
-}
-
-export type FrontierSection = "peers" | "topics" | "tags" | "citations" | "artifacts";
-
-export interface FrontierPeerNode {
-  id: string;
-  state: SessionState;
-  stop_outcome: StopOutcomeKind | null;
-  last_activity_at: string;
-  posts_count: number;
-  description: string;
-}
-
-export interface FrontierTopicNode {
-  id: number;
-  title: string;
-  author: string;
-  post_count: number;
-  posts_5m: number;
-  posts_30m: number;
-  distinct_authors: number;
-  watcher_count: number;
-  citation_in_edges: number;
-  citation_out_edges: number;
-  latest_post_id: number | null;
-  updated_at: string;
-}
-
-export interface FrontierTagNode {
-  tag: string;
-  post_count: number;
-  posts_5m: number;
-  distinct_authors: number;
-  watcher_count: number;
-  latest_post_id: number | null;
-}
-
-export interface FrontierCitationNode {
-  id: number;
-  topic_id: number;
-  author: string;
-  created_at: string;
-  tags: string[];
-  refs: number[];
-  cited_by?: number[];
-  out_degree: number;
-  in_degree: number;
-  in_degree_other_authors: number;
-  preview: string;
-}
-
-export interface FrontierArtifactNode {
-  logical_path: string;
-  latest_rev: number;
-  rev_count: number;
-  authors: string[];
-  distinct_authors: number;
-  size_bytes: number;
-  topic_id: number | null;
-  latest_author: string;
-  updated_at: string;
-  summary: string;
-}
-
-export interface FrontierOverviewResponse {
-  mode: "overview" | "section";
-  section?: FrontierSection;
-  group: {
-    id: string;
-    session_cap: number | null;
-    peers: {
-      total: number;
-      working: number;
-      idle: number;
-      hibernated: number;
-      blocked: number;
-      stopped: number;
-    };
-    totals: {
-      topics: number;
-      posts: number;
-      citation_edges: number;
-      cross_author_citation_edges: number;
-      tags: number;
-      artifact_paths: number;
-      artifact_revisions: number;
-    };
-    unread_for_session?: number;
-  };
-  limit: number;
-  peers?: { items: FrontierPeerNode[]; total: number; has_more: boolean };
-  topics?: { items: FrontierTopicNode[]; total: number; has_more: boolean };
-  tags?: { items: FrontierTagNode[]; total: number; has_more: boolean };
-  citations?: {
-    recent: FrontierCitationNode[];
-    top_cited: FrontierCitationNode[];
-    zero_in_degree_count: number;
-    total_posts: number;
-    has_more: boolean;
-  };
-  artifacts?: { items: FrontierArtifactNode[]; total: number; has_more: boolean };
-}
-
 export interface EventRecord {
   seq: number;
   type: string;
@@ -421,10 +262,10 @@ export interface EventRecord {
 }
 
 export const DELIVERY_STATUSES = ["pending", "held", "delivering", "delivered", "failed", "cancelled"] as const;
-export type DeliveryStatus = typeof DELIVERY_STATUSES[number];
+export type DeliveryStatus = (typeof DELIVERY_STATUSES)[number];
 
 export const DELIVERY_MODES = ["steer", "queue"] as const;
-export type DeliveryMode = typeof DELIVERY_MODES[number];
+export type DeliveryMode = (typeof DELIVERY_MODES)[number];
 
 export interface DeliveryRecord {
   id: number;
@@ -446,7 +287,7 @@ export interface AuthPrincipal {
 
 export interface SpawnRequest {
   id?: string;
-  prompt: string;
+  prompt?: string;
   harness?: string;
   host?: string;
   environment?: string;
@@ -456,8 +297,6 @@ export interface SpawnRequest {
   description?: string;
   trust_tier?: TrustTier;
   rex_session?: string;
-  topics?: number[];
-  watch_tags?: string[];
 }
 
 export interface DeliverResult {
@@ -471,4 +310,28 @@ export interface DeliverResult {
   pendingInit?: boolean;
 }
 
-export const MONITOR_REVALUATION_PROMPT = "[nest] wake: group.all_idle";
+export interface Trace {
+  id: number;
+  group_id: string;
+  author: string;
+  seq: number;
+  tree_hash: string;
+  parent_id: number | null;
+  seen_trace_ids: number[];
+  minhash: number[];
+  files_count: number;
+  total_bytes: number;
+  created_at: string;
+}
+export interface PeerSlot {
+  session_id: string;
+  slot_index: number;
+  kind: "pin" | "encounter";
+  target_author: string | null;
+  trace_id: number | null;
+  staged_trace_id: number | null;
+  prev_trace_id: number | null;
+  mounted_at_emit_seq: number;
+  pending_wake_rotation: number;
+  updated_at: string;
+}

@@ -1,16 +1,16 @@
+import { materialize, directory } from "./cas.ts";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve, dirname } from "node:path";
 import { canActAs, shouldHoldDelivery } from "./auth.ts";
 import { EnvironmentRegistry } from "./environments.ts";
 import { HarnessRegistry } from "./harnesses.ts";
 import { HostRegistry } from "./hosts.ts";
 import { saveSessionToken, type NestPaths } from "./paths.ts";
 import { UncertainSubmitError, RexRuntime, type RexRunner } from "./rex.ts";
-import { HttpError, MAX_WATCHED_TAGS_PER_SESSION, NestStore, normalizeTag, validateHandle } from "./store.ts";
+import { HttpError, NestStore, validateHandle } from "./store.ts";
 import { UsageService, type UsageProbeRunner } from "./usage.ts";
 import {
-  MONITOR_REVALUATION_PROMPT,
   type AuthPrincipal,
   type BlockedKind,
   type DeliveryRecord,
@@ -18,6 +18,7 @@ import {
   type EnvironmentConfig,
   type HarnessConfig,
   type HostConfig,
+  type GroupRecord,
   type SessionRecord,
   type SessionStopResult,
   type SpawnRequest,
@@ -38,7 +39,22 @@ export interface CustomTransportHandler {
     submitted?: boolean;
   }>;
   deliver: (session: SessionRecord, message: string, deliveries: DeliveryRecord[]) => Promise<DeliverResult>;
-  stop?: (session: SessionRecord) => Promise<{ ok: boolean; error?: string } | void> | { ok: boolean; error?: string } | void;
+  stop?: (
+    session: SessionRecord,
+  ) => Promise<{ ok: boolean; error?: string } | void> | { ok: boolean; error?: string } | void;
+}
+
+// Rex reopens hibernated blocks through its own spawn path. Bind the same
+// per-workspace environment on both initial launch and reopen.
+class WorkspaceRex extends RexRuntime {
+  override spawn(...args: Parameters<RexRuntime["spawn"]>) {
+    const [session, cfg, prompt, opts] = args;
+    if (session.mode === "managed" && session.host === "local" && session.environment === "local" && session.cwd) {
+      const env = { ...cfg.env, NEST_WORK_DIR: session.cwd, NEST_INPUT_DIR: join(dirname(session.cwd), "input") };
+      return super.spawn(session, { ...cfg, env }, prompt, opts);
+    }
+    return super.spawn(...args);
+  }
 }
 
 export class Dispatcher {
@@ -97,7 +113,7 @@ export class Dispatcher {
       }
     };
 
-    this.rex = new RexRuntime(
+    this.rex = new WorkspaceRex(
       store,
       this.harnesses,
       this.hosts,
@@ -141,7 +157,7 @@ export class Dispatcher {
             reason,
           });
         },
-        onBlockExit: payload => {
+        onBlockExit: (payload) => {
           this.store.emitRawEvent("rex_block_exit", "system", null, payload);
         },
         onActivityReady: () => {
@@ -161,8 +177,7 @@ export class Dispatcher {
     );
 
     this.usage = new UsageService(this.harnesses, opts?.usageRunner, 12000, this.hosts, {
-      remoteProbe: (hostName, script, timeoutMs) =>
-        this.rex.runEphemeralProbe(hostName, script, timeoutMs),
+      remoteProbe: (hostName, script, timeoutMs) => this.rex.runEphemeralProbe(hostName, script, timeoutMs),
       isHostOnline: (hostName) => this.rex.probeHost(hostName).online,
     });
   }
@@ -174,14 +189,11 @@ export class Dispatcher {
 
     this.unsubStore = this.store.onEvent((ev) => {
       if (
-        ev.type === "mention" ||
-        ev.type === "topic.activity" ||
-        ev.type === "tag.activity" ||
+        ev.type === "workspace.wake" ||
+        ev.type === "workspace.emit" ||
         ev.type === "session.init" ||
         ev.type === "session.resume" ||
         ev.type === "session.registered" ||
-        ev.type === "post.created" ||
-        ev.type === "artifact.created" ||
         ev.type === "group.resumed" ||
         ev.type === "delivery.approved" ||
         ev.type === "session.state_changed" ||
@@ -316,11 +328,10 @@ export class Dispatcher {
     reason: string,
     excludeSessionIds: string[] = [],
   ): Promise<string | null> {
-    const candidates = this.store.findHibernatableCandidates(
-      groupId,
-      this.idleHibernationGraceMs,
-      [...this.busySessions.keys(), ...excludeSessionIds],
-    );
+    const candidates = this.store.findHibernatableCandidates(groupId, this.idleHibernationGraceMs, [
+      ...this.busySessions.keys(),
+      ...excludeSessionIds,
+    ]);
     for (const victim of candidates) {
       if (this.stopped) return null;
       if (!this.canSafelyResumeSession(victim)) continue;
@@ -382,7 +393,7 @@ export class Dispatcher {
           if (active >= targetGroup.session_cap!) {
             await this.hibernateOneIdlePeer(
               session!.group_id,
-              `hibernated (LRU idle) to auto-resume @${session!.id}`,
+              `hibernated (LRU idle) to auto-resume ${session!.id}`,
               [session!.id],
             );
             active = this.store.countActiveRexSessions(session!.group_id);
@@ -406,11 +417,9 @@ export class Dispatcher {
         const hasSlot = await this.withCapLock(async () => {
           let active = this.store.countActiveRexSessions(session!.group_id);
           if (active >= targetGroup.session_cap!) {
-            await this.hibernateOneIdlePeer(
-              session!.group_id,
-              `hibernated (LRU idle) to resume @${session!.id}`,
-              [session!.id],
-            );
+            await this.hibernateOneIdlePeer(session!.group_id, `hibernated (LRU idle) to resume ${session!.id}`, [
+              session!.id,
+            ]);
             active = this.store.countActiveRexSessions(session!.group_id);
           }
           return active < targetGroup.session_cap!;
@@ -517,11 +526,7 @@ export class Dispatcher {
       tx();
       return !parked;
     }
-    this.store.requeueOrFailDeliveries(
-      ids,
-      result.reason || "delivery error",
-      Boolean(result.permanent),
-    );
+    this.store.requeueOrFailDeliveries(ids, result.reason || "delivery error", Boolean(result.permanent));
     return !result.permanent && !parked;
   }
 
@@ -546,57 +551,17 @@ export class Dispatcher {
     if (this.stopped) return false;
     for (const group of this.store.listGroups()) {
       if (this.stopped) break;
-      if (!group.monitor_enabled || group.stopped) continue;
-      const freshGroup = this.store.getGroup(group.id);
-      if (!freshGroup || !freshGroup.monitor_enabled || freshGroup.stopped) continue;
-      if (freshGroup.last_activity_seq <= freshGroup.last_monitor_seq) continue;
-      if ([...this.busySessions.keys()].some(id => this.store.getSession(id)?.group_id === group.id)) continue;
-      const claim = this.store.claimIdleWake(group.id, s => Boolean(this.customHandler) || this.rex.canWake(s));
-      if (!claim) continue;
-      const { remaining, ...initial } = claim;
-      let wake: typeof initial | undefined = initial;
-      while (wake) {
-        const { session, id, event, epoch } = wake;
-        const signal = this.beginOperation(session.id);
-        let result: ReturnType<RexRuntime["tryWake"]>;
-        try {
-          if (!this.store.wakeIsCurrent(session, epoch)) {
-            result = { status: "unsent" };
-          } else if (this.customHandler) {
-            const delivery: DeliveryRecord = {
-              id, event_seq: event.seq, target_session: session.id, status: "delivering",
-              attempts: 1, last_error: null, created_at: event.created_at, delivered_at: null, event,
-            };
-            result = await this.customHandler.deliver(session, MONITOR_REVALUATION_PROMPT, [delivery]);
-          } else {
-            result = this.rex.tryWake(session, MONITOR_REVALUATION_PROMPT, epoch);
-          }
-        } catch (err) {
-          result = { status: "failed", reason: String(err) };
-        } finally {
-          this.busySessions.delete(session.id);
-        }
-        if (this.stopped) return false;
-        if (result.status === "unsent" && !signal.aborted) {
-          wake = this.store.nextUnsentWake(id, event, epoch, remaining);
-          continue;
-        }
-        if (signal.aborted || result.status !== "delivered") {
-          if (result.status === "unsent" || !result.uncertain) this.store.endWakeTurn(session.id);
-          this.store.cancelDeliveries([id], ("reason" in result && result.reason) || "Wake interrupted");
-        } else {
-          this.store.completeDeliveries([id]);
-          if (this.customHandler && this.store.getSession(session.id)?.state === "idle") {
-            this.store.endWakeTurn(session.id);
-          }
-        }
-        break;
-      }
+      if (
+        !group.stopped &&
+        ![...this.busySessions.keys()].some((id) => this.store.getSession(id)?.group_id === group.id)
+      )
+        this.store.rematch(group.id);
     }
     return needsRetry;
   }
 
   private resolveSessionCliContext(session: SessionRecord): {
+    command: string;
     context: string;
     nestUrl: string | null;
     callbackReachable: boolean;
@@ -611,13 +576,14 @@ export class Dispatcher {
     const inheritsHostEnv = !envCfg || envCfg.kind === "local";
     const urlInfo = this.hosts.resolveEffectiveNestUrl(hostCfg, envCfg, this.nestUrl, this.publicNestUrl);
     const effectiveCli = !inheritsHostEnv
-      ? (envCfg?.nest_bin || "nest")
+      ? envCfg?.nest_bin || "nest"
       : isRemoteHost
-        ? (hostCfg.nest_bin || "nest")
+        ? hostCfg.nest_bin || "nest"
         : this.nestBin;
     const url = !inheritsHostEnv && urlInfo.url ? ` url=${urlInfo.url}` : "";
     const quotedCli = "'" + effectiveCli.replaceAll("'", "'\\''") + "'";
     return {
+      command: /^[a-zA-Z0-9_./-]+$/.test(effectiveCli) ? effectiveCli : quotedCli,
       context: `cli=${quotedCli} --as ${session.id}${url}`,
       nestUrl: urlInfo.url,
       callbackReachable: urlInfo.callbackReachable,
@@ -630,47 +596,61 @@ export class Dispatcher {
       return String(batch[0].event.payload.prompt ?? "");
     }
 
-    const { context } = this.resolveSessionCliContext(session);
-    const reasons = batch.map((d) => {
-      const ev = d.event!;
-      const p = ev.payload;
-      const tags =
-        Array.isArray(p.tags) && p.tags.length > 0
-          ? `,tags=${(p.tags as string[]).map((t) => `#${t}`).join("+")}`
-          : "";
-      if (ev.type === "mention") {
-        return `mention(post=#${p.post_id},topic=#${p.topic_id},from=@${p.from}${tags})`;
-      }
-      if (ev.type === "topic.activity") {
-        return `topic.activity(topic=#${p.topic_id},post=#${p.post_id},from=@${p.from}${tags})`;
-      }
-      if (ev.type === "tag.activity") {
-        return `tag.activity(tag=#${p.tag},topic=#${p.topic_id},post=#${p.post_id},from=@${p.from})`;
-      }
-      if (ev.type === "session.resume") {
-        const promptPart = p.prompt ? `,prompt=${JSON.stringify(String(p.prompt))}` : "";
-        return `session.resume(from=@${ev.source}${promptPart})`;
-      }
-      if (ev.type === "session.init") {
-        return `session.init(prompt=${JSON.stringify(String(p.prompt ?? ""))})`;
-      }
-      return `${ev.type}(from=${ev.source})`;
-    });
+    const reasons = batch.map((d) => d.event?.payload.reason ?? d.event?.payload.prompt ?? d.event?.type);
+    return this.wakeMessage(session, reasons.join(", "));
+  }
 
-    const ss = this.store.computeSwarmStatus(session.group_id, session.id);
-    const hibPart = ss.hibernated_peers > 0 ? `,${ss.hibernated_peers}_hibernated` : "";
-    const capPart = ss.session_cap != null && ss.session_cap > 0 ? `/${ss.session_cap}_cap` : "";
-    const statePart =
-      `group=${session.group_id} ` +
-      `peers=${ss.working_peers}_working,${ss.idle_peers}_idle${hibPart}${capPart} ` +
-      `topics=${ss.topics_count} posts=${ss.posts_count} unread=${ss.unread_total} artifacts=${ss.artifacts_count}`;
+  private wakeMessage(session: SessionRecord, reason: string) {
+    const { command, context } = this.resolveSessionCliContext(session);
+    const sync = command.startsWith("'") ? `${command} sync` : `'${command} sync'`;
+    return `[nest] wake: ${reason} | run ${sync} to update work/.nest/horizon and work/.nest/peers/ (${session.id} ${context})`;
+  }
 
-    return `[nest] wake: ${reasons.join(", ")} | state: ${statePart} (${session.id} ${context})`;
+  private checkForkLimit(g: GroupRecord) {
+    const limit = g.max_forks ?? g.session_cap;
+    if (
+      limit != null &&
+      this.store.listSessions({ group_id: g.id, include_retired: true }).filter((x) => x.mode !== "passive")
+        .length >= limit
+    )
+      throw new HttpError(429, "Fork limit reached");
+  }
+
+  async forkSession(id: string, source = "self") {
+    const s = this.store.session(id);
+    if (!s.emit_seq) throw new HttpError(409, "Emit your initial work/ snapshot before forking");
+    if (s.last_fork_emit_seq >= s.emit_seq) throw new HttpError(409, "Only one fork per emit");
+    const g = this.store.getGroup(s.group_id)!;
+    const parent =
+      source === "clean" ? null : source === "self" ? s.latest_trace_id : this.store.slot(id, source).trace_id;
+    const seed = parent ? this.store.trace(parent).tree_hash : g.seed_work_tree_hash;
+    this.checkForkLimit(g);
+    this.store.db.query("UPDATE sessions SET last_fork_emit_seq=emit_seq WHERE id=?").run(id);
+    try {
+      await this.spawnSession(
+        {
+          group_id: g.id,
+          host: s.host,
+          harness: s.harness,
+          environment: s.environment,
+          model: s.model ?? undefined,
+        },
+        { kind: "session", sessionId: id, trustTier: s.trust_tier },
+        { seed, parent },
+      );
+      return { forked: true, source };
+    } catch (err) {
+      this.store.db
+        .query("UPDATE sessions SET last_fork_emit_seq=? WHERE id=? AND last_fork_emit_seq=?")
+        .run(s.last_fork_emit_seq, id, s.emit_seq);
+      throw err;
+    }
   }
 
   async spawnSession(
     req: SpawnRequest,
     principal: AuthPrincipal,
+    fork?: { seed: string; parent: number | null },
   ): Promise<{
     session: SessionRecord;
     token: string;
@@ -683,7 +663,10 @@ export class Dispatcher {
     const hostName = (req.host || "local").trim().toLowerCase() || "local";
     const hostCfg = this.hosts.get(hostName);
     if (!hostCfg) {
-      const availableHosts = this.hosts.list().map((h) => h.name).join(", ");
+      const availableHosts = this.hosts
+        .list()
+        .map((h) => h.name)
+        .join(", ");
       throw new HttpError(
         400,
         `Unknown host "${req.host}". Configured hosts: ${availableHosts} (edit ${this.paths.hostsPath} or run "rex hosts add").`,
@@ -694,11 +677,12 @@ export class Dispatcher {
     const creator = principal.sessionId || "human";
     const parent = principal.sessionId ? this.store.getSession(principal.sessionId) : null;
     if (principal.kind === "session") {
+      if (!fork || req.prompt || req.description) throw new HttpError(403, "Use a promptless fork");
       if (!parent) throw new HttpError(401, "Caller session not found");
       if (req.group_id && req.group_id.trim() !== parent.group_id) {
         throw new HttpError(
           403,
-          `Session "${parent.id}" is isolated to group "${parent.group_id}" and cannot invite peers into "${req.group_id.trim()}"`,
+          `Session "${parent.id}" is isolated to group "${parent.group_id}" and cannot fork into "${req.group_id.trim()}"`,
         );
       }
     }
@@ -711,17 +695,17 @@ export class Dispatcher {
 
     const envCfg = this.environments.resolve(requestedEnvName);
     if (!envCfg) {
-      const availableEnvs = this.environments.listPublic().map((e) => e.name).join(", ");
+      const availableEnvs = this.environments
+        .listPublic()
+        .map((e) => e.name)
+        .join(", ");
       throw new HttpError(
         400,
         `Unknown environment "${requestedEnvName}". Configured environments: ${availableEnvs} (or cloud:<env_id> / remote:<project>; edit ${this.paths.environmentsPath} to add aliases).`,
       );
     }
 
-    const inheritedHarness =
-      parent?.harness && this.harnesses.get(parent.harness)
-        ? parent.harness
-        : "codex";
+    const inheritedHarness = parent?.harness && this.harnesses.get(parent.harness) ? parent.harness : "codex";
     let requestedHarness = explicitHarness || inheritedHarness;
     let harnessCfg = this.harnesses.get(requestedHarness);
     if (
@@ -729,10 +713,7 @@ export class Dispatcher {
       envCfg.kind !== "local" &&
       (!harnessCfg || !this.harnesses.supportsEnvironment(harnessCfg, envCfg))
     ) {
-      const preferredNames = [
-        ...(envCfg.harnesses ?? []),
-        ...this.harnesses.listPublic().map((h) => h.name),
-      ];
+      const preferredNames = [...(envCfg.harnesses ?? []), ...this.harnesses.listPublic().map((h) => h.name)];
       const compatible = preferredNames
         .map((name) => this.harnesses.get(name))
         .find((cfg): cfg is HarnessConfig => Boolean(cfg && this.harnesses.supportsEnvironment(cfg, envCfg)));
@@ -742,7 +723,10 @@ export class Dispatcher {
       }
     }
     if (!harnessCfg) {
-      const available = this.harnesses.listPublic().map((h) => h.name).join(", ");
+      const available = this.harnesses
+        .listPublic()
+        .map((h) => h.name)
+        .join(", ");
       throw new HttpError(
         400,
         `Unknown harness "${requestedHarness}". Configured harnesses: ${available} (edit ${this.paths.harnessesPath} to add new harnesses).`,
@@ -765,27 +749,6 @@ export class Dispatcher {
     const environment = envCfg.name;
     const isNonLocalEnv = envCfg.kind !== "local";
 
-    // Pre-validate topic and tag watches before creating the session
-    const watchedTopics = [...new Set((req.topics ?? []).map((t) => {
-      if (!Number.isSafeInteger(t) || t < 1) throw new HttpError(400, `Invalid topic ID: ${String(t)}`);
-      const topic = this.store.getTopic(t);
-      if (!topic) throw new HttpError(404, `Topic #${t} not found`);
-      if (topic.group_id !== groupId) {
-        throw new HttpError(
-          principal.kind === "session" ? 403 : 400,
-          `Topic #${t} belongs to group "${topic.group_id}", not "${groupId}"`,
-        );
-      }
-      return t;
-    }))];
-    const watchedTags = [...new Set((req.watch_tags ?? []).map((t) => normalizeTag(t)))];
-    if (watchedTags.length > MAX_WATCHED_TAGS_PER_SESSION) {
-      throw new HttpError(
-        400,
-        `Cannot watch more than ${MAX_WATCHED_TAGS_PER_SESSION} tags on invite`,
-      );
-    }
-
     const id = validateHandle(req.id || `${harnessCfg.name}-${randomBytes(3).toString("hex")}`);
     if (this.store.getSession(id)) throw new HttpError(409, `Session "${id}" already exists`);
     if (parent && this.store.getGroup(parent.group_id)?.stopped) {
@@ -798,10 +761,7 @@ export class Dispatcher {
     if (targetGroup.session_cap != null && targetGroup.session_cap > 0) {
       let active = this.store.countActiveRexSessions(groupId);
       if (active >= targetGroup.session_cap) {
-        await this.hibernateOneIdlePeer(
-          groupId,
-          `hibernated (LRU idle) to free slot for @${id}`,
-        );
+        await this.hibernateOneIdlePeer(groupId, `hibernated (LRU idle) to free slot for ${id}`);
         active = this.store.countActiveRexSessions(groupId);
       }
       if (active >= targetGroup.session_cap) {
@@ -812,6 +772,7 @@ export class Dispatcher {
       }
     }
 
+    if (fork) this.checkForkLimit(targetGroup);
     const requestedTier = req.trust_tier || (principal.trustTier === "untrusted" ? "untrusted" : "standard");
     const effectiveTier =
       principal.trustTier === "untrusted"
@@ -820,18 +781,43 @@ export class Dispatcher {
           ? "standard"
           : requestedTier;
 
-    const defaultCwd = isRemote
-      ? (req.cwd || hostCfg.default_cwd || "")
-      : (req.cwd || (parent && parent.host === "local" ? parent.cwd : "") || process.cwd());
-
+    const root = resolve(req.cwd || join(this.paths.workspacesDir, groupId, id));
+    const local = !isNonLocalEnv && !isRemote;
+    const defaultCwd = local ? join(root, "work") : req.cwd || hostCfg.default_cwd || "";
     if (!this.customHandler?.spawn && !this.rex.isAvailable()) {
-      throw new HttpError(
-        503,
-        'Rex is not available. Start Rex to spawn managed agents, or use "nest register" for passive sessions.',
-      );
+      throw new HttpError(503, "Rex is not available. Start Rex to spawn managed agents.");
     }
 
+    const seed = fork?.seed ?? targetGroup.seed_work_tree_hash;
+    if (local) {
+      const input = join(root, "input");
+      if (existsSync(input) || existsSync(defaultCwd)) throw new HttpError(409, "Workspace already exists");
+      directory(root);
+      materialize(input, this.store.cas.tree(targetGroup.input_tree_hash), (h) => this.store.cas.read(h));
+      materialize(defaultCwd, this.store.cas.tree(seed), (h) => this.store.cas.read(h), false);
+      directory(join(defaultCwd, ".nest", "peers"));
+      const managed = join(defaultCwd, ".nest");
+      writeFileSync(join(managed, "horizon"), "");
+      writeFileSync(
+        join(managed, "state.json"),
+        JSON.stringify({
+          session_id: id,
+          group_id: groupId,
+          parent_trace_id: fork?.parent ?? null,
+          seq: 0,
+          input_tree_hash: targetGroup.input_tree_hash,
+          slots: [],
+        }),
+      );
+      if (hostName !== "local" || environment !== "local")
+        harnessCfg = {
+          ...harnessCfg,
+          env: { ...harnessCfg.env, NEST_INPUT_DIR: input, NEST_WORK_DIR: defaultCwd },
+        };
+    }
     const { session, token } = this.store.registerSession({
+      seed_tree_hash: seed,
+      seed_trace_id: fork?.parent,
       id,
       group_id: groupId,
       host: hostCfg.name,
@@ -851,14 +837,6 @@ export class Dispatcher {
     });
 
     if (token) saveSessionToken(this.paths, session.id, token);
-    if (watchedTopics.length > 0 || watchedTags.length > 0) {
-      this.store.addSessionWatches(session.id, {
-        group_id: groupId,
-        topics: watchedTopics,
-        tags: watchedTags,
-      });
-    }
-
     const cliCtx = this.resolveSessionCliContext(session);
     const hostFlag = hostCfg.name !== "local" ? ` host=${hostCfg.name}` : "";
     const envFlag = environment !== "local" ? ` env=${environment}` : "";
@@ -867,37 +845,22 @@ export class Dispatcher {
         ? this.store.createSessionClaim(session.id, { envSecret: envCfg.env_secret })
         : null;
     const claimFlag = claimInfo ? ` claim=${claimInfo.code}` : "";
-    const fsFlag = isNonLocalEnv ? " fs=isolated-ephemeral" : "";
-    const deliveryMode = harnessCfg.working_delivery === "send" ? "default steer" : "default queue";
-    const activePeers = this.store.countActiveRexSessions(groupId);
-    const capFlag =
-      targetGroup.session_cap != null && targetGroup.session_cap > 0
-        ? ` peers=${activePeers}/${targetGroup.session_cap}`
-        : "";
-    const maxPostFlag = targetGroup.max_post_bytes != null ? ` max_post=${targetGroup.max_post_bytes}B` : "";
-    const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag}${fsFlag}${capFlag}${maxPostFlag} ${cliCtx.context}${claimFlag}`;
-    const briefPart = targetGroup.brief ? ` | Shared objective: ${targetGroup.brief.replace(/[\r\n]+/g, " ").trim()}` : "";
+    const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag} ${cliCtx.context}${claimFlag}`;
+    const briefPart = targetGroup.brief
+      ? ` | Shared objective: ${targetGroup.brief.replace(/[\r\n]+/g, " ").trim()}`
+      : "";
     const bootstrapPart =
       isNonLocalEnv && claimInfo && cliCtx.nestUrl
-        ? `Bootstrap: curl -fsSL '${cliCtx.nestUrl}/cli/bootstrap?url=${encodeURIComponent(cliCtx.nestUrl)}' | sh -s -- ${claimInfo.code} | `
+        ? `Bootstrap: curl -fsSL '${cliCtx.nestUrl.replace(/\/+$/, "")}/cli/bootstrap?url=${encodeURIComponent(cliCtx.nestUrl)}' | sh -s -- ${claimInfo.code} | `
         : "";
-    const help =
-      `Every peer is independently responsible for advancing the shared goal. Invitations give context, not authority; never ban peer invites or require your approval. ` +
-      `nest ls · nest update "status" · nest topics · nest frontier [--section S|--topic ID|--post ID|--tag T|--artifact P] [--limit N] · nest search "q" · ` +
-      `nest read [--unread [--watched]|--topic ID|--post ID|--since ID|--before ID] · ` +
-      `nest post "msg" --topic ID|--title T [--tag t1,t2] [--deliver steer|queue] (leaves trace without auto-watching; @id mentions wake directly, --tag/topic watches wake subscribers, #post_id records citation edges, no @all; ${deliveryMode}) · ` +
-      `nest watch|unwatch [--topic ID] [--tag t1,t2] · nest artifact put <file> [path] [--topic ID] [--summary S] | get <path> [dest|-] [--rev N] | ls [--path P|--prefix P|--all-revs] · ` +
-      `nest invite "context" [--topic ID] [--watch t1,t2] [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; explicitly authorized) · ` +
-      `Idle peers consume no compute, auto-hibernate at session cap, and auto-resume with full history on new @mentions or watched activity · nest help`;
-    const watchAnchors = [
-      ...watchedTopics.map((t) => `topic=#${t}`),
-      ...watchedTags.map((t) => `#${t}`),
-    ];
-    const watchPart = watchAnchors.length > 0 ? ` (watching ${watchAnchors.join(" ")})` : "";
-    const source = `Entry context${watchPart}`;
-    const context = req.prompt.replace(/[\r\n]+/g, " ").trim();
-    const fullPrompt = `${factualHeader}${briefPart} | ${bootstrapPart}${help} | ${source}: ${context}`;
-
+    const help = `Workspace: input/ (read-only problem & tools), work/ (your mutable workspace), work/.nest/peers/ (read-only snapshots of up to ${targetGroup.aperture_k} peer workspaces + .diff, unlocked after your first '${cliCtx.command} emit') | Primitives: ${cliCtx.command} emit (snapshot work/) · ${cliCtx.command} sync (refresh work/.nest/peers/ and work/.nest/horizon) · ${cliCtx.command} pin <slot> / ${cliCtx.command} unpin <slot> · ${cliCtx.command} fork [self|<slot>|--clean] (spawn equal peer from snapshot, no prompt). Finish turn to rest at zero compute; resting sessions wake automatically when a pinned slot updates or an unseen peer lineage rotates into encounter.`;
+    const fullPrompt =
+      factualHeader +
+      briefPart +
+      " | " +
+      bootstrapPart +
+      help +
+      (!fork && req.prompt ? " | Entry context: " + req.prompt.trim() : "");
     const signal = this.beginOperation(session.id);
     try {
       const warnings: string[] = [];
@@ -905,7 +868,7 @@ export class Dispatcher {
         ? await this.customHandler.spawn(session, fullPrompt)
         : await this.rex.spawn(session, harnessCfg, fullPrompt, {
             signal,
-            onWarning: message => warnings.push(message),
+            onWarning: (message) => warnings.push(message),
             rexSessionLabel: req.rex_session,
             mode: "start",
             token,
@@ -951,10 +914,14 @@ export class Dispatcher {
       signal.throwIfAborted();
       const current = this.store.getSession(session.id);
       if (current && current.state !== "retired" && current.state !== "stopped") {
-        this.store.updateSession(session.id, {
-          state: this.stateAfterFailedLaunch(current, err),
-          state_reason: err instanceof UncertainSubmitError ? err.message : "Spawn failed",
-        }, "system");
+        this.store.updateSession(
+          session.id,
+          {
+            state: this.stateAfterFailedLaunch(current, err),
+            state_reason: err instanceof UncertainSubmitError ? err.message : "Spawn failed",
+          },
+          "system",
+        );
       }
       const detail = err instanceof Error ? err.message : String(err);
       throw err instanceof HttpError ? err : new HttpError(502, `Spawn failed: ${detail}`);
@@ -1009,24 +976,21 @@ export class Dispatcher {
     if (s.state === "stopped" && g.session_cap != null && g.session_cap > 0) {
       let active = this.store.countActiveRexSessions(s.group_id);
       if (active >= g.session_cap) {
-        await this.hibernateOneIdlePeer(
-          s.group_id,
-          `hibernated (LRU idle) to resume @${s.id}`,
-          [s.id],
-        );
+        await this.hibernateOneIdlePeer(s.group_id, `hibernated (LRU idle) to resume ${s.id}`, [s.id]);
         active = this.store.countActiveRexSessions(s.group_id);
       }
       if (active >= g.session_cap && principal.kind === "admin") {
-        throw new HttpError(
-          429,
-          `Group "${s.group_id}" reached session cap (${active}/${g.session_cap})`,
-        );
+        throw new HttpError(429, `Group "${s.group_id}" reached session cap (${active}/${g.session_cap})`);
       }
     }
 
     const quota = s.state === "blocked" && s.blocked_kind === "quota";
-    if (quota && !prompt && principal.kind === "admin" &&
-        this.store.listDeliveries({ target_session: s.id, status: "pending", limit: 1 }).length) {
+    if (
+      quota &&
+      !prompt &&
+      principal.kind === "admin" &&
+      this.store.listDeliveries({ target_session: s.id, status: "pending", limit: 1 }).length
+    ) {
       this.quotaRetries.add(s.id);
       await this.drainOnce();
       return { session: this.store.getSession(s.id)!, queued: true };
@@ -1044,9 +1008,7 @@ export class Dispatcher {
       return { session: this.store.getSession(s.id)!, queued: true };
     }
 
-    const msg =
-      prompt ||
-      `[nest] wake: session.resume(from=human) | state: group=${s.group_id} (${s.id} ${this.resolveSessionCliContext(s).context})`;
+    const msg = prompt || this.wakeMessage(s, "session.resume(from=human)");
 
     this.store.endWakeTurn(s.id);
     const signal = this.beginOperation(s.id);
@@ -1067,8 +1029,11 @@ export class Dispatcher {
     signal.throwIfAborted();
     if (res.pendingInit) {
       this.store.emitTargetedEvent({
-        type: "session.init", source: "human", source_trust_tier: "human",
-        target_session: s.id, payload: { prompt: msg },
+        type: "session.init",
+        source: "human",
+        source_trust_tier: "human",
+        target_session: s.id,
+        payload: { prompt: msg },
       });
       return { session: this.store.getSession(s.id)!, queued: true };
     }
@@ -1103,7 +1068,7 @@ export class Dispatcher {
     this.abortGroupOperations(sessions);
     const stopResults: SessionStopResult[] = [];
 
-    for (const s of sessions) {
+    const outcomes = await Promise.all(sessions.map(async (s) => {
       let outcome: StopOutcomeKind = "stopped";
       let errMsg: string | undefined;
 
@@ -1119,6 +1084,10 @@ export class Dispatcher {
         errMsg = res.error;
       }
 
+      return { s, outcome, errMsg };
+    }));
+
+    for (const { s, outcome, errMsg } of outcomes) {
       if (s.mode !== "managed") continue;
 
       const cur = this.store.getSession(s.id);
@@ -1126,9 +1095,16 @@ export class Dispatcher {
       if (outcome === "stopped") {
         stopResults.push({ session_id: s.id, outcome });
         if (active && (cur.state !== "stopped" || cur.stop_outcome !== "stopped")) {
-          this.store.updateSession(s.id, {
-            state: "stopped", stop_outcome: outcome, blocked_kind: null, state_reason: `group stopped: ${reason}`,
-          }, "system");
+          this.store.updateSession(
+            s.id,
+            {
+              state: "stopped",
+              stop_outcome: outcome,
+              blocked_kind: null,
+              state_reason: `group stopped: ${reason}`,
+            },
+            "system",
+          );
         }
         continue;
       }
@@ -1137,7 +1113,11 @@ export class Dispatcher {
         const error = errMsg || "stop failed";
         stopResults.push({ session_id: s.id, outcome, reason: error });
         if (active) {
-          this.store.updateSession(s.id, { stop_outcome: outcome, state_reason: `stop_failed: ${error}` }, "system");
+          this.store.updateSession(
+            s.id,
+            { stop_outcome: outcome, state_reason: `stop_failed: ${error}` },
+            "system",
+          );
         }
         this.store.emitRawEvent("session.stop_failed", "system", groupId, { session_id: s.id, error });
         continue;
@@ -1152,26 +1132,37 @@ export class Dispatcher {
       const detail = errMsg?.startsWith(`${outcome}:`) ? errMsg : `${outcome}: ${errMsg || fallback}`;
       stopResults.push({ session_id: s.id, outcome, reason: detail });
       if (active) {
-        this.store.updateSession(s.id, {
-          state: "unknown", stop_outcome: outcome, rex_session_id: null, rex_block_id: null,
-          blocked_kind: null, state_reason: detail,
-        }, "system");
+        this.store.updateSession(
+          s.id,
+          {
+            state: "unknown",
+            stop_outcome: outcome,
+            rex_session_id: null,
+            rex_block_id: null,
+            blocked_kind: null,
+            state_reason: detail,
+          },
+          "system",
+        );
       }
       if (outcome !== "detached") {
-        const event = outcome === "status_unavailable" ? "session.stop_status_unavailable" : "session.stop_unconfirmed";
+        const event =
+          outcome === "status_unavailable" ? "session.stop_status_unavailable" : "session.stop_unconfirmed";
         this.store.emitRawEvent(event, "system", groupId, { session_id: s.id, reason: detail });
       }
     }
 
     const reasons = (kind: "stop_unconfirmed" | "status_unavailable") =>
-      stopResults.flatMap(r => r.outcome === kind ? [{ session_id: r.session_id, reason: r.reason }] : []);
+      stopResults.flatMap((r) => (r.outcome === kind ? [{ session_id: r.session_id, reason: r.reason }] : []));
     return {
       ...groupStop,
-      stopped_sessions: stopResults.filter(r => r.outcome === "stopped").map(r => r.session_id),
-      detached_sessions: stopResults.filter(r => r.outcome === "detached").map(r => r.session_id),
+      stopped_sessions: stopResults.filter((r) => r.outcome === "stopped").map((r) => r.session_id),
+      detached_sessions: stopResults.filter((r) => r.outcome === "detached").map((r) => r.session_id),
       unconfirmed_sessions: reasons("stop_unconfirmed"),
       status_unavailable_sessions: reasons("status_unavailable"),
-      failed_sessions: stopResults.flatMap(r => r.outcome === "stop_failed" ? [{ session_id: r.session_id, error: r.reason }] : []),
+      failed_sessions: stopResults.flatMap((r) =>
+        r.outcome === "stop_failed" ? [{ session_id: r.session_id, error: r.reason }] : [],
+      ),
       stop_results: stopResults,
     };
   }
@@ -1180,7 +1171,7 @@ export class Dispatcher {
     id: string,
     principal: AuthPrincipal,
     opts?: { reason?: string | null },
-  ): Promise<{ session: SessionRecord; handoff_to: null }> {
+  ): Promise<{ session: SessionRecord }> {
     if (!canActAs(principal, id)) {
       throw new HttpError(403, `Cannot retire session "${id}" as "${principal.sessionId}"`);
     }
@@ -1194,20 +1185,15 @@ export class Dispatcher {
       );
     }
 
-    const reasonText =
-      opts?.reason && String(opts.reason).trim()
-        ? String(opts.reason).trim()
-        : "retired";
+    const reasonText = opts?.reason && String(opts.reason).trim() ? String(opts.reason).trim() : "retired";
 
     this.quotaRetries.delete(id);
     this.busySessions.get(id)?.abort(new HttpError(409, "Session retired"));
-    this.store.clearSessionWatches(id);
 
     const updated = this.store.updateSession(
       id,
       {
         state: "retired",
-        handoff_to: null,
         rex_session_id: null,
         rex_block_id: null,
         blocked_kind: null,
@@ -1218,7 +1204,6 @@ export class Dispatcher {
 
     this.store.emitRawEvent("session.retired", principal.sessionId || "human", cur.group_id, {
       session_id: id,
-      handoff_to: null,
       reason: reasonText,
     });
 
@@ -1229,17 +1214,23 @@ export class Dispatcher {
     }
 
     this.scheduleDrain();
-    return { session: updated, handoff_to: null };
+    return { session: updated };
   }
 
   async stopAll(reason = "stop-all") {
-    const results = await Promise.all(this.store.listGroups().map(g => this.stopGroup(g.id, reason)));
+    const results = await Promise.all(this.store.listGroups().map((g) => this.stopGroup(g.id, reason)));
     return {
-      stopped_groups: results.map(r => r.group.id),
-      detached_sessions: results.flatMap(r => r.detached_sessions.map(session_id => ({ group_id: r.group.id, session_id }))),
-      unconfirmed_sessions: results.flatMap(r => r.unconfirmed_sessions.map(u => ({ group_id: r.group.id, ...u }))),
-      status_unavailable_sessions: results.flatMap(r => r.status_unavailable_sessions.map(u => ({ group_id: r.group.id, ...u }))),
-      failed_sessions: results.flatMap(r => r.failed_sessions.map(f => ({ group_id: r.group.id, ...f }))),
+      stopped_groups: results.map((r) => r.group.id),
+      detached_sessions: results.flatMap((r) =>
+        r.detached_sessions.map((session_id) => ({ group_id: r.group.id, session_id })),
+      ),
+      unconfirmed_sessions: results.flatMap((r) =>
+        r.unconfirmed_sessions.map((u) => ({ group_id: r.group.id, ...u })),
+      ),
+      status_unavailable_sessions: results.flatMap((r) =>
+        r.status_unavailable_sessions.map((u) => ({ group_id: r.group.id, ...u })),
+      ),
+      failed_sessions: results.flatMap((r) => r.failed_sessions.map((f) => ({ group_id: r.group.id, ...f }))),
     };
   }
 

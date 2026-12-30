@@ -1,3 +1,4 @@
+import { genesis } from "./workspace.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -51,7 +52,7 @@ function makeDummySession(overrides: Partial<SessionRecord>): SessionRecord {
     stop_outcome: null,
     trust_tier: "standard",
     created_by: "human",
-    handoff_to: null,
+    ...genesis,
     last_activity_at: now,
     created_at: now,
     updated_at: now,
@@ -395,14 +396,14 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       expect(envData.environments.map((e) => e.name)).toContain("cloud:research");
 
       // 2. Reject unknown environment & unsupported harness/environment pair (HTTP 400)
-      const badEnv = await fetch(`${baseUrl}/api/sessions/invite`, {
+      const badEnv = await fetch(`${baseUrl}/api/sessions/spawn`, {
         method: "POST",
         headers,
         body: JSON.stringify({ prompt: "hi", harness: "codex", environment: "k8s-unknown" }),
       });
       expect(badEnv.status).toBe(400);
 
-      const badPair = await fetch(`${baseUrl}/api/sessions/invite`, {
+      const badPair = await fetch(`${baseUrl}/api/sessions/spawn`, {
         method: "POST",
         headers,
         body: JSON.stringify({ prompt: "hi", harness: "claude", environment: "cloud" }),
@@ -410,7 +411,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       expect(badPair.status).toBe(400);
 
       // 3. Spawn codex on cloud:research -> invokes `codex --cloud --env env_research_7` with cloud nest_url + /tmp/nest
-      const sp = await fetch(`${baseUrl}/api/sessions/invite`, {
+      const sp = await fetch(`${baseUrl}/api/sessions/spawn`, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -433,6 +434,8 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       expect(runner.sentInputs[0].text).toContain("env=cloud:research");
       expect(runner.sentInputs[0].text).toContain("url=https://nest.example.ts.net:8445");
       expect(runner.sentInputs[0].text).toContain("cli='/tmp/nest'");
+      expect(runner.sentInputs[0].text).toContain("/tmp/nest emit");
+      expect(runner.sentInputs[0].text).toContain("/tmp/nest sync");
 
       // 4. Stopping a cloud session BEFORE native_id is captured -> resume MUST return HTTP 409 resume_unavailable (NEVER --last!)
       const stopResp = await fetch(`${baseUrl}/api/groups/g-cloud/stop`, {
@@ -492,6 +495,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       const resumeMsg = runner.sentInputs[runner.sentInputs.length - 1].text;
       expect(resumeMsg).toContain("url=https://nest.example.ts.net:8445");
       expect(resumeMsg).toContain("cli='/tmp/nest'");
+      expect(resumeMsg).toContain("run '/tmp/nest sync'");
     } finally {
       srv.stop(true);
       dispatcher.stop();
@@ -499,7 +503,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
     }
   });
 
-  test("Regression P1 #5 & P2 #6: Cloud NEST_URL prefers publicNestUrl (never 127.0.0.1), one-time per-session claim prevents impersonation & wakes local/remote peers, and unconfirmed/detach stops are reported truthfully", async () => {
+  test("Regression P1 #5 & P2 #6: Cloud NEST_URL prefers publicNestUrl (never 127.0.0.1), one-time per-session claim prevents impersonation, and unconfirmed/detach stops are reported truthfully", async () => {
     const dir = mkdtempSync(join(tmpdir(), "nest-cloud-auth-stop-"));
     cleanupDirs.push(dir);
     const paths = getNestPaths(dir);
@@ -575,7 +579,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       });
 
       // Spawn two Cloud sessions in the SAME shared environment
-      const sp1 = await fetch(`${base2}/api/sessions/invite`, {
+      const sp1 = await fetch(`${base2}/api/sessions/spawn`, {
         method: "POST",
         headers: adminHeaders,
         body: JSON.stringify({
@@ -590,7 +594,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       const sp1Body = (await sp1.json()) as { callback_reachable: boolean };
       expect(sp1Body.callback_reachable).toBe(true);
 
-      const sp2 = await fetch(`${base2}/api/sessions/invite`, {
+      const sp2 = await fetch(`${base2}/api/sessions/spawn`, {
         method: "POST",
         headers: adminHeaders,
         body: JSON.stringify({
@@ -613,12 +617,12 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       expect(claim2).toBeTruthy();
       expect(claim1).not.toBe(claim2);
 
-      // 1. Unused claim code can download portable /cli/nest.mjs
+      // 1. Unused claim code cannot download portable /cli/nest.mjs
       const cliDl = await fetch(`${base2}/cli/nest.mjs`, {
         headers: { Authorization: `Bearer ${claim1}` },
       });
-      expect(cliDl.status).toBe(200);
-      expect(await cliDl.text()).toContain("#!/usr/bin/env node");
+      expect(cliDl.status).toBe(401);
+
 
       // 2. Claim exchange requires X-Nest-Env-Secret when configured on environment
       const badSecret = await fetch(`${base2}/api/auth/claim`, {
@@ -647,34 +651,22 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       });
       expect(replay.status).toBe(401);
 
-      // 4. Per-session identity: cloud-1 can post as cloud-1 (waking @mini-peer) & spawn local child,
-      //    but CANNOT impersonate cloud-2 (HTTP 403)!
       const c1Headers = { Authorization: `Bearer ${c1Data.token}`, "Content-Type": "application/json" };
-      const postOk = await fetch(`${base2}/api/posts`, {
-        method: "POST",
-        headers: c1Headers,
-        body: JSON.stringify({ title: "Cloud Findings", body: "@mini-peer Cloud-1 finished check" }),
+      const local = { id: "local-from-cloud", environment: "local", group_id: "g-shared" };
+      for (const [route, data, expected] of [
+        ["workspace/init", {}, 200],
+        ["workspace/init", { session_id: "cloud-2" }, 403],
+        ["sessions/spawn", local, 403],
+      ] as const) {
+        const response = await fetch(base2 + "/api/" + route, {
+          method: "POST", headers: c1Headers, body: JSON.stringify(data),
+        });
+        expect(response.status).toBe(expected);
+      }
+      const localSpawn = await fetch(base2 + "/api/sessions/spawn", {
+        method: "POST", headers: adminHeaders, body: JSON.stringify(local),
       });
-      expect(postOk.status).toBe(201);
-      const postData = (await postOk.json()) as { post: { author: string }; delivered_to: string[] };
-      expect(postData.post.author).toBe("cloud-1");
-      expect(postData.delivered_to).toContain("mini-peer");
-
-      const impersonate = await fetch(`${base2}/api/posts`, {
-        method: "POST",
-        headers: c1Headers,
-        body: JSON.stringify({ author: "cloud-2", title: "Spoof", body: "fake" }),
-      });
-      expect(impersonate.status).toBe(403);
-
-      // Cloud-1 can spawn a local session via Nest API
-      const cloudSpawnsLocal = await fetch(`${base2}/api/sessions/invite`, {
-        method: "POST",
-        headers: c1Headers,
-        body: JSON.stringify({ id: "local-from-cloud", harness: "codex", prompt: "follow up locally" }),
-      });
-      expect(cloudSpawnsLocal.status).toBe(201);
-      expect(store2.getSession("local-from-cloud")?.created_by).toBe("cloud-1");
+      expect(localSpawn.status).toBe(201);
 
       // 5. Honest stop confirmation: when Cloud turn ignores interrupts and stays working past interrupt_wait_ms,
       //    stop MUST report stop_unconfirmed (NOT stopped!) and leave session state="unknown" with factual reason!
@@ -697,7 +689,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
 
       // 6. Explicit detach_only closes Rex block without sending interrupt keys and reports detached
       await fetch(`${base2}/api/groups/g-detach/resume`, { method: "POST", headers: adminHeaders, body: "{}" }).catch(() => {});
-      await fetch(`${base2}/api/sessions/invite`, {
+      await fetch(`${base2}/api/sessions/spawn`, {
         method: "POST",
         headers: adminHeaders,
         body: JSON.stringify({ id: "cloud-det", group_id: "g-detach", harness: "codex", environment: "cloud", prompt: "bg job" }),
@@ -762,7 +754,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
     const headers = { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" };
 
     try {
-      await fetch(`${base1}/api/sessions/invite`, {
+      await fetch(`${base1}/api/sessions/spawn`, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -793,7 +785,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       runner.timeoutProgramStatusOnInterrupt = false;
       runner.interruptStarted = false;
 
-      await fetch(`${base1}/api/sessions/invite`, {
+      await fetch(`${base1}/api/sessions/spawn`, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -822,7 +814,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       runner.exitLocalCliOnInterrupt = false;
       runner.interruptStarted = false;
 
-      const spEv = await fetch(`${base1}/api/sessions/invite`, {
+      const spEv = await fetch(`${base1}/api/sessions/spawn`, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -855,7 +847,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       expect(store.getSession("cloud-rex-exit-ev")?.stop_outcome).toBe("stop_unconfirmed");
 
       for (const id of ["cloud-stale-idle", "cloud-undated-idle"]) {
-        const spStale = await fetch(`${base1}/api/sessions/invite`, {
+        const spStale = await fetch(`${base1}/api/sessions/spawn`, {
           method: "POST",
           headers,
           body: JSON.stringify({
@@ -885,7 +877,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
         runner.interruptStarted = false;
       }
 
-      await fetch(`${base1}/api/sessions/invite`, {
+      await fetch(`${base1}/api/sessions/spawn`, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -910,7 +902,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       runner.interruptStarted = false;
 
       // Also create a detached Cloud session
-      await fetch(`${base1}/api/sessions/invite`, {
+      await fetch(`${base1}/api/sessions/spawn`, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -1065,7 +1057,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
 
     try {
       // Spawn a session in cloud:vault so sessions/events/UI are all populated
-      const sp = await fetch(`${base}/api/sessions/invite`, {
+      const sp = await fetch(`${base}/api/sessions/spawn`, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -1216,14 +1208,14 @@ describe("agy permissions on Rex hosts", () => {
   const cfg = {
     ...reg.get("agy")!,
     permission_args: ["--mode", "auto", "--settings",
-      JSON.stringify({ permissions: { allow: ["command({{nest_bin}} post)"] } })],
+      JSON.stringify({ permissions: { allow: ["command({{nest_bin}} emit)"] } })],
   };
   for (const host of ["local", "macbook"]) {
-    test(`${host} uses only its own Nest post rule across start and resume`, () => {
+    test(`${host} uses only its own Nest emit rule across start and resume`, () => {
       const nestBin = `/opt/${host}/bin/nest`;
       const s = makeDummySession({ host, harness: "agy" });
       const policy = ["--mode", "auto", "--settings",
-        JSON.stringify({ permissions: { allow: [`command(${nestBin} post)`] } })];
+        JSON.stringify({ permissions: { allow: [`command(${nestBin} emit)`] } })];
       const base = ["agy", "--no-server"];
       expect(reg.buildCommand(cfg, s, "start", { nestBin })).toEqual([...base, ...policy]);
       expect(reg.buildCommand(cfg, s, "resume", { nestBin })).toEqual([...base, "--continue", ...policy]);

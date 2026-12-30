@@ -1,4 +1,4 @@
-import { MONITOR_REVALUATION_PROMPT } from "../src/types.ts";
+import { queueWake } from "./workspace.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -213,7 +213,7 @@ describe("Multi-Host Rex (Phase 2): Discovery, Remote Spawn, Sleep/Offline Separ
 
     // 2. Spawn Monitor on local + Worker on macbook
     const spMon = await dispatcher.spawnSession(
-      { id: "mon-mini", host: "local", harness: "codex", prompt: "monitor", group_id: "g-multi" },
+      { id: "mon-mini", host: "local", harness: "codex", prompt: "observe", group_id: "g-multi" },
       { kind: "admin", trustTier: "human" },
     );
     store.updateSession("mon-mini", { state: "idle" }, "test");
@@ -232,7 +232,6 @@ describe("Multi-Host Rex (Phase 2): Discovery, Remote Spawn, Sleep/Offline Separ
     expect(mbBlk.cmd.some((a) => a.startsWith("NEST_TOKEN="))).toBe(true);
     expect(mbBlk.cmd.some((a) => a.startsWith("NEST_HOME="))).toBe(false);
 
-    store.updateGroup("g-multi", { monitor_enabled: true });
 
     // 3. MacBook goes to sleep (offline)!
     mock.setOnline("https://mb.tail.ts.net", false);
@@ -244,18 +243,18 @@ describe("Multi-Host Rex (Phase 2): Discovery, Remote Spawn, Sleep/Offline Separ
     expect(mbWhileAsleep.state).toBe("working");
     expect(mbWhileAsleep.host_status).toBe("offline");
 
-    // Monitor wakes ONCE because no online session is progressing
+    // No new trace, so going offline alone creates no wake.
     await dispatcher.drainOnce();
-    expect(monBlk.sentTexts.some((t) => t.includes(MONITOR_REVALUATION_PROMPT))).toBe(true);
+    expect(monBlk.sentTexts.some((t) => t.includes("[nest] wake:"))).toBe(false);
 
-    // Mentioning beta-mb while MacBook is asleep defers cleanly without duplicating/reopening
+    // Notifying beta-mb while MacBook is asleep defers cleanly without duplicating/reopening
     const blocksBefore = mock.blocks.size;
-    store.createPost({ author: "human", author_trust_tier: "human", body: "@beta-mb ping while asleep" });
+    queueWake(store, "beta-mb");
     await dispatcher.drainOnce();
     expect(mock.blocks.size).toBe(blocksBefore);
     expect(store.listDeliveries({ status: "pending", target_session: "beta-mb" }).length).toBe(1);
 
-    // 4. MacBook wakes back up! Actual Rex state is now "idle" -> reconciliation updates state and drains queued mention!
+    // 4. MacBook wakes back up! Actual Rex state is now "idle" -> reconciliation updates state and drains queued wake!
     mbBlk.oscState = "idle";
     mock.setOnline("https://mb.tail.ts.net", true);
     dispatcher.rex.probeHost("macbook");

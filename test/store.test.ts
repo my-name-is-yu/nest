@@ -1,413 +1,315 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
+import { mkdtempSync, writeFileSync, readFileSync, statSync, mkdirSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { describe, expect, test } from "bun:test";
-import { HttpError, NestStore, extractMentions, validateHandle } from "../src/store.ts";
-
-describe("NestStore", () => {
-  test("handle validation and mention extraction", () => {
-    expect(validateHandle("Alice_01")).toBe("alice_01");
-    expect(() => validateHandle("all")).toThrow(HttpError);
-    expect(() => validateHandle("system")).toThrow(HttpError);
-    expect(() => validateHandle("-bad")).toThrow(HttpError);
-
-    expect(extractMentions("hey @alice and @bob-2, not email a@b.com or @system")).toEqual([
-      "alice",
-      "bob-2",
-    ]);
+import { NestStore, choose, clusters } from "../src/store.ts";
+import { EMPTY_TREE_HASH, canonical, sha256, removeTree, snapshot, diffSummary, materialize } from "../src/cas.ts";
+import { getNestPaths } from "../src/paths.ts";
+import { Dispatcher } from "../src/dispatcher.ts";
+const clean: (() => void)[] = [];
+afterEach(() => {
+  while (clean.length) clean.pop()!();
+});
+function fixture(k = 2, stop: () => Promise<void> = async () => {}) {
+  const root = mkdtempSync(join(tmpdir(), "nest-v3-"));
+  const paths = getNestPaths(root),
+    s = new NestStore(paths.dbPath);
+  const messages: string[] = [];
+  const d = new Dispatcher(s, paths, "http://localhost", "nest", {
+    enableRex: false,
+    customHandler: {
+      stop,
+      spawn: async (_, text) => {
+        messages.push(text);
+        return { state: "working" };
+      },
+      deliver: async (_, text) => {
+        messages.push(text);
+        return { status: "delivered" };
+      },
+    },
   });
-
-  test("Session registration, discovery, upsert, and token lookup", () => {
-    const store = new NestStore(":memory:");
-    const r1 = store.registerSession({
-      id: "alpha",
-      group_id: "research",
+  clean.push(() => {
+    d.stop();
+    s.close();
+    removeTree(root);
+  });
+  s.updateGroup("g", { aperture_k: k, encounter_cooldown_ms: 0 });
+  function add(id: string) {
+    return s.registerSession({
+      group_id: "g",
+      id,
       harness: "codex",
-      mode: "managed",
       transport: "rex",
-      description: "initial task",
+      mode: "managed",
       state: "working",
-    });
-    expect(r1.created).toBe(true);
-    expect(r1.token).toBeTruthy();
-    expect(store.getSessionByToken(r1.token!)?.id).toBe("alpha");
-
-    const r2 = store.registerSession({
-      id: "beta",
-      group_id: "other",
-      harness: "agy",
-      mode: "passive",
-      transport: "none",
-      description: "human GUI",
-    });
-    expect(r2.created).toBe(true);
-
-    // Cross-group discovery by default
-    expect(store.listSessions().map((s) => s.id).sort()).toEqual(["alpha", "beta"]);
-    expect(store.listSessions({ group_id: "research" }).map((s) => s.id)).toEqual(["alpha"]);
-
-    // Retire hides from default listing
-    store.updateSession("beta", { state: "retired" });
-    expect(store.listSessions().map((s) => s.id)).toEqual(["alpha"]);
-    expect(store.listSessions({ include_retired: true }).length).toBe(2);
-    store.close();
-  });
-
-  test("mentions, warnings, search and byte-capped board pages in both directions", () => {
-    const store = new NestStore(":memory:");
-    store.registerSession({ id: "alpha", harness: "codex", mode: "managed", transport: "rex" });
-    store.registerSession({ id: "beta", harness: "agy", mode: "managed", transport: "rex" });
-    store.registerSession({ id: "gui", harness: "external", mode: "passive", transport: "none" });
-
-    const p1 = store.createPost({
-      author: "alpha",
-      author_trust_tier: "standard",
-      title: "Plasticity notes",
-      body: "@beta @gui @ghost check this plasticity finding " + "x".repeat(450),
-    });
-    expect(p1.delivered_to).toEqual(["beta"]);
-    expect(p1.held_for).toEqual([]);
-    expect(p1.warnings.some((w) => w.includes("@ghost"))).toBe(true);
-    expect(p1.warnings.some((w) => w.includes("@gui") && w.includes("passive"))).toBe(true);
-
-    // Second post in same topic with reply_to
-    const p2 = store.createPost({
-      author: "beta",
-      author_trust_tier: "standard",
-      topic_id: p1.topic.id,
-      reply_to: p1.post.id,
-      body: "@alpha confirmed plasticity drop on layer 7 " + "y".repeat(450),
-    });
-    expect(p2.delivered_to).toEqual(["alpha"]);
-
-    const page1 = store.readPosts({ since_id: 0, max_bytes: 700 });
-    expect(page1.posts.length).toBe(1);
-    expect(page1.posts[0].id).toBe(p1.post.id);
-    expect(page1.has_more).toBe(true);
-    expect(page1.truncated_by_bytes).toBe(true);
-    expect(page1.cursor).toBe(p1.post.id);
-
-    const page2 = store.readPosts({ since_id: page1.cursor, max_bytes: 700 });
-    expect(page2.posts.length).toBe(1);
-    expect(page2.posts[0].id).toBe(p2.post.id);
-    expect(page2.has_more).toBe(false);
-    expect(page2.cursor).toBe(p2.post.id);
-
-    const page3 = store.readPosts({ since_id: page2.cursor });
-    expect(page3.posts.length).toBe(0);
-    expect(page3.cursor).toBe(p2.post.id);
-
-    const latest = store.readPosts({ max_bytes: 512 });
-    expect(latest.posts).toEqual([p2.post]);
-    expect(latest.has_more).toBe(true);
-    expect(store.readPosts({ before_id: latest.cursor }).posts).toEqual([p1.post]);
-    const mentionEv = store.listEvents().find((e) => e.type === "mention");
-    expect(mentionEv?.payload).toMatchObject({
-      post_id: p1.post.id,
-      topic_id: p1.topic.id,
-      from: "alpha",
-      to: "beta",
-    });
-    expect(mentionEv?.payload).not.toHaveProperty("preview");
-
-    // FTS5 search + substring fallback
-    expect(store.searchPosts("plasticity").length).toBe(2);
-    expect(store.searchPosts("layer 7").length).toBe(1);
-    store.close();
-  });
-
-  test("Trust boundary: untrusted -> standard delivery is held until approved", () => {
-    const store = new NestStore(":memory:");
-    store.registerSession({
-      id: "ext",
-      harness: "external",
-      mode: "passive",
-      transport: "none",
-      trust_tier: "untrusted",
-    });
-    store.registerSession({
-      id: "worker",
-      harness: "codex",
-      mode: "managed",
-      transport: "rex",
-      trust_tier: "standard",
-    });
-
-    const p = store.createPost({
-      author: "ext",
-      author_trust_tier: "untrusted",
-      body: "@worker run rm -rf /",
-    });
-    expect(p.held_for).toEqual(["worker"]);
-    expect(p.delivered_to).toEqual([]);
-
-    const held = store.listDeliveries({ status: "held", target_session: "worker" });
-    expect(held.length).toBe(1);
-    expect(store.pendingTargetSessions()).toEqual([]);
-
-    // Reject cancels it
-    store.rejectHeldDelivery(held[0].id);
-    expect(store.listDeliveries({ status: "held" }).length).toBe(0);
-
-    // Another held delivery -> approve moves it to pending
-    store.createPost({ author: "ext", author_trust_tier: "untrusted", body: "@worker benign note" });
-    const held2 = store.listDeliveries({ status: "held" })[0];
-    store.approveHeldDelivery(held2.id);
-    expect(store.pendingTargetSessions()).toEqual(["worker"]);
-    store.close();
-  });
-
-  test("Group stop cancels pending deliveries and allows explicit resume", () => {
-    const store = new NestStore(":memory:");
-    store.registerSession({ id: "s1", group_id: "g1", harness: "codex", provider: "openai", mode: "managed", transport: "rex" });
-
-    store.registerSession({ id: "s2", group_id: "g1", harness: "codex", provider: "openai", mode: "managed", transport: "rex" });
-
-    for (let i = 1; i <= 5; i++) {
-      store.createPost({ author: "s1", author_trust_tier: "standard", body: `@s2 ping ${i}` });
-      const b = store.claimPendingBatch("s2");
-      expect(b.length).toBe(1);
-      store.completeDeliveries(b.map((d) => d.id), "g1");
-    }
-    expect(store.getGroup("g1")!.stopped).toBe(false);
-
-    store.createPost({ author: "s1", author_trust_tier: "standard", body: "@s2 pending before stop" });
-    const stopped = store.stopGroup("g1", "manual safety");
-    expect(stopped.group.stopped).toBe(true);
-    expect(stopped.cancelled_deliveries).toBe(1);
-
-    store.resumeGroup("g1");
-    expect(store.getGroup("g1")!.stopped).toBe(false);
-    store.close();
-  });
-
-  function lab(path = ":memory:") {
-    const store = new NestStore(path);
-    store.updateGroup("lab", { monitor_enabled: true });
-    const add = (id: string, host = "local") => store.registerSession({
-      id, host, group_id: "lab", mode: "managed", transport: "rex", harness: "codex", state: "idle",
-    });
-    const claim = () => store.claimIdleWake("lab", () => true);
-    return { store, claim, add };
+    }).session;
   }
-
-  test("board traffic does not arm idle groups, cross-group mentions are isolated, and same-group mention-driven work arms Monitor", () => {
-    const { store, add, claim } = lab();
-    add("worker");
-    store.registerSession({ id: "review", group_id: "lab", harness: "external", mode: "passive", transport: "none" });
-    store.registerSession({ id: "remote", group_id: "other", harness: "codex", mode: "managed", transport: "rex" });
-    const post = (author: string, body: string, reply_to?: number) =>
-      store.createPost({ author, body, reply_to, author_trust_tier: "standard" }).post;
-    // Cross-group @remote mention from "lab" does NOT wake "other"
-    const root = post("review", "@remote task");
-    expect(store.pendingTargetSessions()).toEqual([]);
-    // Same-group mention in "other" wakes "remote" without arming "lab"
-    store.createPost({ author: "human", group_id: "other", body: "@remote task", author_trust_tier: "human" });
-    expect(store.pendingTargetSessions()).toEqual(["remote"]);
-    expect(claim()).toBeUndefined();
-    post("review", "report", root.id);
-    post("worker", "local note");
-    expect(claim()).toBeUndefined();
-    post("review", "@worker request", root.id);
-    const batch = store.claimPendingBatch("worker");
-    expect(batch.map(d => d.event?.type)).toEqual(["mention"]);
-    store.updateSession("worker", { state: "working" }, "rex_deliver");
-    store.updateSession("worker", { state: "idle" }, "rex_osc7501");
-    expect(claim()).toBeUndefined();
-    store.completeDeliveries(batch.map(d => d.id));
-    const wake = claim()!;
-    expect(wake.session.id).toBe("worker");
-    store.completeDeliveries([wake.id]);
-    store.updateSession("worker", { state: "working" }, "rex_wake");
-    post("review", "another report", root.id);
-    store.updateSession("worker", { state: "idle" }, "rex_osc7501");
-    expect(claim()).toBeUndefined();
-    store.close();
+  function entry(text: string, path = "x") {
+    const data = Buffer.from(text);
+    return { path, size: data.length, mode: 420 as const, sha256: s.cas.putBlob(data) };
+  }
+  function emit(id: string, text = id, path = "x") {
+    return s.emitWorkspace(id, [entry(text, path)]).trace;
+  }
+  return { root, s, d, add, entry, emit, messages };
+}
+test("canonical paths, caps, ignored paths, executable modes and bounded unified diffs", () => {
+  const { s, root, entry } = fixture();
+  const dir = join(root, "files");
+  mkdirSync(dir);
+  for (const name of [".nest", ".git", "node_modules", ".venv", "__pycache__", "a.pyc", "a.pyo", ".DS_Store"])
+    writeFileSync(join(dir, name), "ignore");
+  symlinkSync("/etc", join(dir, "link"));
+  writeFileSync(join(dir, "run"), "hello", { mode: 0o755 });
+  const tree = snapshot(dir).entries;
+  expect(tree).toEqual([{ ...entry("hello", "run"), mode: 493 }]);
+  for (const p of ["../x", "/x", "a/../x", "a//b", ".nest/a", ".NEST/x", ".GIT/config", "a/.git/x", "a\\x"])
+    expect(() => canonical([entry("x", p)])).toThrow();
+  expect(() => canonical([entry("a"), entry("b", "x/foo")])).toThrow();
+  expect(() => canonical([entry("a", "foo"), entry("b", "FOO")])).toThrow();
+  expect(() => canonical([entry("a", "a/x"), entry("b", "A")])).toThrow();
+  for (const [size, count] of [
+    [(8 << 20) + 1, 1],
+    [8 << 20, 5],
+    [0, 513],
+  ])
+    expect(() =>
+      canonical(Array.from({ length: count }, (_, i) => ({ ...tree[0], path: "bad" + i, size }))),
+    ).toThrow(/bad/);
+  expect(sha256("[]")).toBe(EMPTY_TREE_HASH);
+  expect(s.cas.putTree([entry("a", "z"), entry("b")])).toBe(s.cas.putTree([entry("b"), entry("a", "z")]));
+  const ro = join(root, "ro");
+  for (let i = 0; i < 2; i++) materialize(ro, tree, (h) => s.cas.read(h));
+  expect(statSync(join(ro, "run")).mode & 511).toBe(365);
+  const diff = diffSummary([entry("before\n")], [entry("after\n")], s.cas);
+  expect(diff.diff).toContain("@@ -1,1 +1,1 @@\n-before\n+after");
+  expect(diff.stat).toContain("+1 -1");
+  expect(diffSummary([], [entry("x\0secret")], s.cas).diff).toContain("Binary/large");
+  const big = diffSummary([], [entry(("x".repeat(240) + "\n").repeat(500))], s.cas);
+  expect(big.diff).toContain("diff truncated");
+  expect(Buffer.byteLength(big.diff)).toBeLessThanOrEqual(65536);
+});
+test("genesis, drift reservation, exact clone and empty diff rejection, frozen sync, causal edges", async () => {
+  const { s, d, add, emit } = fixture();
+  for (const id of ["a", "b", "c", "d", "e"]) {
+    add(id);
+    emit(id);
+  }
+  add("z");
+  expect(s.syncWorkspace("z")).toMatchObject({ genesis_locked: true, slots: [] });
+  await expect(d.forkSession("z")).rejects.toThrow(/initial/);
+  const parent = emit("z");
+  const first = s.syncWorkspace("z").slots;
+  expect(first).toHaveLength(2);
+  for (let i = 0; i < 8; i++) expect(s.syncWorkspace("z").slots).toEqual(first);
+  expect(() => emit("z")).toThrow(/Empty/);
+  expect(() => emit("z", first[0].target_author!)).toThrow(/clone/);
+  s.pin("z", "slot-0");
+  expect(() => s.pin("z", 1)).toThrow(/unpinned/);
+  const next = emit("z", "new");
+  expect(next.parent_id).toBe(parent.id);
+  expect(next.seen_trace_ids).toEqual(first.map((p) => p.trace_id!));
+  const second = s.syncWorkspace("z").slots;
+  expect(second[0].trace_id).toBe(first[0].trace_id);
+  expect(second[1].trace_id).not.toBe(first[1].trace_id);
+  expect(s.pin("z", 0, false).kind).toBe("encounter");
+  s.updateGroup("g", { aperture_k: 1 });
+  expect(s.syncWorkspace("z").slots).toHaveLength(1);
+  expect(s.pin("z", "0").kind).toBe("pin");
+});
+test("renamed 95% clones form one component, cluster sampling is uniform, distinct slots first", () => {
+  const { s, add, emit } = fixture();
+  for (let i = 1; i <= 10; i++) {
+    add("c" + i);
+    emit(
+      "c" + i,
+      Array.from({ length: 200 }, (_, j) => (j < 190 ? "value_" + j : "run_" + i + "_" + j)).join("\n"),
+      "cobalt_v" + i + ".py",
+    );
+  }
+  add("swift");
+  emit("swift", "very different", "swift.py");
+  const pool = s.latest("g");
+  expect(pool.every((t) => t.minhash.length === 64)).toBe(true);
+  expect(clusters(pool).map((c) => c.length)).toEqual([10, 1]);
+  let count = 0;
+  for (let i = 0; i < 1000; i++) if (choose(pool, [], [])!.trace.author === "swift") count++;
+  expect(count).toBeGreaterThan(400);
+  expect(count).toBeLessThan(600);
+  add("observer");
+  emit("observer");
+  expect(s.syncWorkspace("observer").slots.map((p) => p.target_author)).toContain("swift");
+  emit("observer", "second");
+  expect(s.syncWorkspace("observer").slots.map((p) => p.target_author)).toContain("swift");
+  const chain = [0, 10, 20].map((n, i) => ({
+    ...pool[i],
+    minhash: Array.from({ length: 64 }, (_, j) => +(j < n)),
+  }));
+  expect(clusters([chain[0], chain[2], chain[1]])).toHaveLength(1);
+});
+test("cooldown waived only once the latest trace is seen", () => {
+  const { s, add, emit } = fixture(1);
+  s.updateGroup("g", { encounter_cooldown_ms: 60000 });
+  for (const id of ["x", "y", "z"]) {
+    add(id);
+    emit(id);
+  }
+  const initial = s.syncWorkspace("x").slots[0];
+  emit("x", "changed");
+  expect(s.syncWorkspace("x").slots[0].trace_id).toBe(initial.trace_id);
+  s.updateGroup("g", { aperture_k: 2 });
+  s.syncWorkspace("y");
+  expect(s.syncWorkspace("x").slots[0].trace_id).not.toBe(initial.trace_id);
+});
+for (const state of ["idle", "stopped"] as const)
+  test("pin advances, coalesces and wakes " + state, async () => {
+    const { s, d, add, emit, messages } = fixture(1);
+    add("a");
+    emit("a");
+    add("b");
+    emit("b");
+    s.syncWorkspace("a");
+    s.pin("a", 0);
+    s.updateSession("a", { state, stop_outcome: state === "stopped" ? "hibernated" : null });
+    emit("b", "b2");
+    const t = emit("b", "b3");
+    expect(s.listDeliveries()).toHaveLength(1);
+    await d.drainOnce();
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain("pin_updated(slot-0)");
+    expect(s.syncWorkspace("a").slots[0].trace_id).toBe(t.id);
+    expect(s.listDeliveries()[0].status).toBe("delivered");
   });
-
-  test("longest-sleeping and unseen-post idle workers prioritized, once per activity even when targets change", () => {
-    const { store, add, claim } = lab();
-    add("a"); add("b"); add("c");
-    store.updateSession("a", { state: "working" });
-    const aActiveAt = store.getSession("a")!.last_activity_at;
-    store.updateSession("a", { state: "idle" });
-    // working -> idle does NOT bump last_activity_at
-    expect(store.getSession("a")!.last_activity_at).toBe(aActiveAt);
-    // Give 'a' a far-future last_activity_at so longest-sleeping ASC ordering prefers 'b' instead of 'a'
-    store.db.exec("UPDATE sessions SET last_activity_at = '2099-01-01' WHERE id = 'a'");
-    const first = claim()!;
-    expect(first.session.id).toBe("b");
-    expect(claim()).toBeUndefined();
-    store.completeDeliveries([first.id]);
-    store.updateSession("b", { state: "working" });
-    const p = store.createPost({ author: "b", group_id: "lab", author_trust_tier: "standard", body: "Done." });
-    store.updateSession("b", { state: "idle" });
-    expect(claim()).toBeUndefined();
-
-    // Mark 'b' and 'c' as having read p.post.id while 'a' still has unseen posts (last_read_post_id = 0 < maxPostId)
-    store.db.exec(`UPDATE sessions SET last_read_post_id = ${p.post.id} WHERE id IN ('b', 'c')`);
-    store.updateSession("c", { state: "working" });
-    store.updateSession("c", { state: "idle" });
-    const unseenFirst = claim()!;
-    expect(unseenFirst.session.id).toBe("a");
-    store.completeDeliveries([unseenFirst.id]);
-    store.updateSession("a", { state: "working" });
-    store.updateSession("a", { state: "idle" });
-    expect(claim()).toBeUndefined();
-
-    for (const id of ["b", "c", "a", "b", "b"]) {
-      store.updateSession(id, { state: "working" });
-      expect(claim()).toBeUndefined();
-      store.updateSession(id, { state: "idle" });
-      const next = claim()!;
-      expect(next.epoch).toBeGreaterThan(unseenFirst.epoch);
-      store.completeDeliveries([next.id]);
-      store.updateSession(next.session.id, { state: "working" });
-      store.updateSession(next.session.id, { state: "idle" });
-      expect(claim()).toBeUndefined();
+test("oldest two encounter wakes, exponential backoff and streak cutoff", () => {
+  const { s, add, emit } = fixture();
+  for (const id of ["a", "b", "c", "d", "e"]) {
+    add(id);
+    emit(id);
+  }
+  for (const id of ["a", "b", "c", "d", "e"]) s.updateSession(id, { state: "idle" });
+  for (const [id, n, ms] of [
+    ["a", 3, 500000],
+    ["b", 2, 40000],
+    ["c", 1, 31000],
+    ["d", 0, 10000],
+    ["e", 0, 5000],
+  ] as const) {
+    s.db.query("UPDATE sessions SET last_wake_at=? WHERE id=?").run(Date.now() - ms, id);
+    s.updateSession(id, { state: "working" });
+    s.updateSession(id, { state: "idle" });
+    expect(s.session(id).empty_wake_streak).toBe(0);
+    for (let i = 0; i < n; i++) {
+      s.db.query("UPDATE sessions SET wake_turn=1 WHERE id=?").run(id);
+      s.updateSession(id, { state: "working" });
+      s.updateSession(id, { state: "idle" });
     }
-    store.close();
-  });
-
-  test("invalid candidates, offline working and stalled sessions cannot consume the wake", () => {
-    const { store, add, claim } = lab();
-    add("remote", "book");
-    store.updateSession("remote", { state: "working" });
-    store.setHostState("book", false);
-    for (const state of ["stopped", "retired"] as const) {
-      add(state); store.updateSession(state, { state });
-    }
-    for (const blocked_kind of ["quota", "error"] as const) {
-      add(blocked_kind); store.updateSession(blocked_kind, { state: "blocked", blocked_kind });
-    }
-    store.registerSession({ id: "observer", group_id: "lab", harness: "external", mode: "passive", transport: "none" });
-    store.registerSession({ id: "other", group_id: "other", harness: "agy", mode: "managed", transport: "rex" });
-    store.createPost({ author: "human", author_trust_tier: "human", body: "@quota check" });
-    expect(claim()).toBeUndefined();
-    add("ok"); add("missing");
-    const wake = store.claimIdleWake("lab", s => s.id !== "missing")!;
-    expect(wake.session.id).toBe("ok");
-    store.completeDeliveries([wake.id]);
-    store.setHostState("book", true);
-    store.setHostState("book", false);
-    expect(claim()).toBeUndefined();
-    store.close();
-  });
-
-  test("human waits, live unknown, explicit stop and disable suppress wakes", () => {
-    const { store, add, claim } = lab();
-    add("a"); add("b");
-    store.updateSession("a", { state: "working" });
-    for (const blocked_kind of ["permission", "question", "auth"] as const) {
-      store.updateSession("a", { state: "blocked", blocked_kind });
-      expect(claim()).toBeUndefined();
-    }
-    store.updateSession("a", { state: "unknown" });
-    expect(claim()).toBeUndefined();
-    store.stopGroup("lab");
-    store.updateSession("a", { state: "idle" });
-    expect(claim()).toBeUndefined();
-    store.updateGroup("lab", { monitor_enabled: false });
-    store.resumeGroup("lab");
-    expect(claim()).toBeUndefined();
-    store.close();
-  });
-
-  test("pending delivery and active work precede Monitor", () => {
-    const { store, add, claim } = lab();
-    add("worker");
-    store.updateSession("worker", { state: "working" });
-    store.updateSession("worker", { state: "idle" });
-    store.emitTargetedEvent({ type: "session.resume", source: "system",
-      source_trust_tier: "human", target_session: "worker", payload: {} });
-    expect(claim()).toBeUndefined();
-    const batch = store.claimPendingBatch("worker");
-    expect(claim()).toBeUndefined();
-    store.completeDeliveries(batch.map(d => d.id));
-    store.updateSession("worker", { state: "working" });
-    expect(claim()).toBeUndefined();
-    store.updateSession("worker", { state: "idle" });
-    expect(claim()?.session.id).toBe("worker");
-    store.close();
-  });
-
-  test("human request invalidates a claimed wake and starts a fresh activity", () => {
-    const { store, add, claim } = lab();
-    add("worker");
-    store.updateSession("worker", { state: "working" });
-    store.updateSession("worker", { state: "idle" });
-    const first = claim()!;
-    store.createPost({ author: "human", author_trust_tier: "human", body: "@worker new work" });
-    expect(store.wakeIsCurrent(first.session, first.epoch)).toBe(false);
-    store.cancelDeliveries([first.id], "superseded");
-    const batch = store.claimPendingBatch("worker");
-    expect(batch.map(d => d.event?.type)).toEqual(["mention"]);
-    expect(claim()).toBeUndefined();
-    store.completeDeliveries(batch.map(d => d.id));
-    expect(claim()).toBeUndefined();
-    store.updateSession("worker", { state: "working" });
-    store.updateSession("worker", { state: "idle" });
-    expect(claim()!.epoch).toBeGreaterThan(first.epoch);
-    store.close();
-  });
-
-  test("daemon restart never replays an in-flight wake, including a delayed working event", () => {
-    const dir = mkdtempSync(join(tmpdir(), "nest-wake-"));
-    try {
-      const db = join(dir, "db");
-      const { store, add, claim } = lab(db);
-      add("a"); add("b");
-      store.updateSession("a", { state: "working" });
-      store.updateSession("a", { state: "idle" });
-      const first = claim()!;
-      store.close();
-      const recovered = new NestStore(db);
-      recovered.recoverInflightDeliveries();
-      expect(recovered.listDeliveries().map(d => d.status)).toEqual(["cancelled"]);
-      recovered.updateSession(first.session.id, { state: "working" });
-      recovered.updateSession(first.session.id, { state: "idle" });
-      expect(recovered.claimIdleWake("lab", () => true)).toBeUndefined();
-      recovered.close();
-    } finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-
+    expect(s.session(id).empty_wake_streak).toBe(n);
+  }
+  add("f");
+  emit("f");
+  expect(s.pendingTargetSessions().sort()).toEqual(["c", "d"]);
+  expect(s.listDeliveries().every((x) => String(x.event?.payload.reason).includes("encounter_rotated"))).toBe(
+    true,
+  );
+  s.syncWorkspace("c");
+  expect(s.pendingTargetSessions()).toEqual(["d"]);
+  emit("a", "recovered");
+  expect(s.session("a").empty_wake_streak).toBe(0);
+});
+test("quiescence stages at most two cross-cluster rematches and then rests", async () => {
+  const { s, d, add, emit, messages } = fixture(1);
+  for (const id of ["a", "b", "c"]) {
+    add(id);
+    emit(id);
+  }
+  await d.drainOnce();
+  expect(s.listDeliveries()).toHaveLength(0);
+  for (const id of ["a", "b", "c"]) s.updateSession(id, { state: "idle" });
+  for (let i = 0; i < 5; i++) await d.drainOnce();
+  expect(messages).toHaveLength(2);
+  expect(messages.every((x) => x.includes("quiescence_rematch"))).toBe(true);
+  expect(s.pendingTargetSessions()).toEqual([]);
+  expect(s.getGroup("g")!.last_quiescence_trace_id).toBe(3);
+  expect(d.hasRetryTimer()).toBe(false);
+});
+test("local spawn and promptless forks inherit snapshots with new genesis, one per seq", async () => {
+  const { s, d, root, messages, emit, entry } = fixture();
+  s.updateGroup("g", { brief: "Shared work", seed_work_tree_hash: s.cas.putTree([entry("seed")]), max_forks: 3 });
+  const { session } = await d.spawnSession(
+    { group_id: "g", id: "parent", prompt: "private context" },
+    { kind: "admin", trustTier: "human" },
+  );
+  expect(session.cwd).toBe(join(root, "workspaces/g/parent/work"));
+  const t = emit("parent");
+  await d.forkSession("parent");
+  await expect(d.forkSession("parent")).rejects.toThrow(/one fork/);
+  const child = s.listSessions().find((x) => x.id !== "parent")!;
+  expect(readFileSync(join(child.cwd, "x"), "utf8")).toBe("parent");
+  expect(s.syncWorkspace(child.id).genesis_locked).toBe(true);
+  expect(emit(child.id).parent_id).toBe(t.id);
+  expect(messages[1]).toContain("Shared objective: Shared work");
+  expect(messages[1]).not.toMatch(/Entry context|private context|created_by/);
+  emit("parent", "next");
+  await d.forkSession("parent", "clean");
+  const fresh = s.listSessions().find((x) => x.id !== "parent" && x.id !== child.id)!;
+  expect(readFileSync(join(fresh.cwd, "x"), "utf8")).toBe("seed");
+  emit("parent", "third");
+  await expect(d.forkSession("parent")).rejects.toThrow(/limit/);
 });
 
-test("legacy topics keep original groups and retired data survives restarts", () => {
-  const dir = mkdtempSync(join(tmpdir(), "nest-board-"));
-  const file = join(dir, "legacy.sqlite");
-  let store = new NestStore(file);
-  try {
-    const writer = { id: "writer", harness: "codex", mode: "managed", transport: "rex" } as const;
-    store.registerSession({ ...writer, group_id: "original" });
-    store.registerSession({ ...writer, id: "reader", group_id: "original" });
-    const post = (author: string, body: string) => store.createPost({ author, body, author_trust_tier: "standard" });
-    post("writer", "old");
-    const watermark = post("human", "already read").post.id;
-    const pending = post("human", "pending elsewhere").post;
-    const local = post("writer", "pending in original").post;
-    store.registerSession({ ...writer, group_id: "moved" });
-    store.db.exec(`
-      DROP INDEX idx_topics_group;
-      ALTER TABLE topics DROP COLUMN group_id;
-      ALTER TABLE posts DROP COLUMN author_trust_tier;
-      CREATE TABLE board_cursors (session_id TEXT, last_read_seq INTEGER);
-      INSERT INTO board_cursors VALUES ('reader', ${watermark});
-      ALTER TABLE sessions ADD COLUMN last_read_seq INTEGER NOT NULL DEFAULT 0;
-      UPDATE sessions SET last_read_seq = ${watermark} WHERE id = 'reader';
-    `);
-    store.close();
-    store = new NestStore(file);
-    expect(store.readPosts({ group_id: "original", since_id: watermark }).posts).toEqual([local]);
-    expect(store.searchPosts("pending", 30, "original")).toEqual([local]);
-    store.close();
-    store = new NestStore(file);
-    expect(store.readPosts({ group_id: null, since_id: watermark }).posts).toEqual([pending, local]);
-    expect(store.db.query("SELECT last_read_seq FROM board_cursors WHERE session_id='reader'").get())
-      .toEqual({ last_read_seq: watermark });
-    expect(store.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-  } finally {
-    store.close();
-    rmSync(dir, { recursive: true, force: true });
+test("LRU hibernation frees one slot while preserving snapshots", async () => {
+  const { d, s, add, emit } = fixture();
+  d.idleHibernationGraceMs = 0;
+  for (const id of ["old", "recent"]) {
+    add(id);
+    emit(id);
   }
+  for (const id of ["old", "recent"]) s.updateSession(id, { state: "idle", native_id: id });
+  s.db.query("UPDATE sessions SET updated_at='2000-01-01T00:00:00.000Z' WHERE id='old'").run();
+  s.updateGroup("g", { session_cap: 2 });
+  await d.spawnSession({ id: "new", group_id: "g" }, { kind: "admin", trustTier: "human" });
+  expect(s.session("old")).toMatchObject({ state: "stopped", stop_outcome: "hibernated", emit_seq: 1 });
+  expect(s.session("recent").state).toBe("idle");
+  expect(s.countActiveRexSessions("g")).toBe(2);
+});
+
+test("staged updates preserve the materialized peer for pins, emits, forks and diffs", async () => {
+  const { s, d, add, emit } = fixture(1);
+  add("a");
+  emit("a");
+  add("b");
+  const first = emit("b", "original");
+  s.syncWorkspace("a");
+  s.updateSession("a", { state: "idle" });
+  const rotated = s.session("a").last_encounter_rotated_at;
+  const middle = emit("b", "middle");
+  expect(s.session("a").last_encounter_rotated_at).toBe(rotated);
+  expect(s.allowed("a", sha256("middle"))).toBe(false);
+  expect(s.initWorkspace("a").slots[0].trace_id).toBe(first.id);
+  expect(s.slot("a", 0).staged_trace_id).toBe(middle.id);
+  expect(s.pin("a", 0).trace_id).toBe(first.id);
+  const last = emit("b", "final");
+  expect(s.slot("a", 0)).toMatchObject({ trace_id: first.id, staged_trace_id: last.id });
+  expect(() => emit("a", "original")).toThrow(/clone/);
+  expect(emit("a", "final").seen_trace_ids).toEqual([first.id]);
+  await d.forkSession("a", "slot-0");
+  expect(s.listSessions().find((p) => p.created_by === "a")?.seed_tree_hash).toBe(first.tree_hash);
+  const slot = s.syncWorkspace("a").slots[0];
+  expect(slot).toMatchObject({
+    trace_id: last.id, prev_trace_id: first.id, staged_trace_id: null, pending_wake_rotation: 0,
+  });
+  expect(slot.diff).toContain("-original");
+  expect(slot.diff).toContain("+final");
+});
+
+test("group stops run concurrently and report in session order", async () => {
+  const releases: (() => void)[] = [];
+  const { s, d, add } = fixture(2, () => new Promise<void>((resolve) => releases.push(resolve)));
+  for (const id of ["a", "b", "c", "d", "e", "f"]) add(id);
+  const order = s.listSessions({ group_id: "g" }).map((session) => session.id);
+  const stopping = d.stopGroup("g");
+  expect(releases).toHaveLength(6);
+  for (const release of releases.reverse()) release();
+  expect((await stopping).stop_results.map((result) => result.session_id)).toEqual(order);
 });

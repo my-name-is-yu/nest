@@ -1,3 +1,4 @@
+import { queueWake } from "./workspace.ts";
 import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -39,10 +40,10 @@ test("only the home owner can recover in-flight deliveries or report startup suc
     add("watcher");
     store.updateSession("watcher", { state: "working" });
     store.updateSession("watcher", { state: "idle" });
-    store.updateGroup("watcher", { monitor_enabled: true });
-    store.createPost({ author: "human", author_trust_tier: "human", body: "@worker work" });
+    queueWake(store, "worker");
     expect(store.claimPendingBatch("worker")).toHaveLength(1);
-    expect(store.claimIdleWake("watcher", () => true)).toBeDefined();
+    queueWake(store, "watcher");
+    expect(store.claimPendingBatch("watcher")).toHaveLength(1);
     const before = store.listDeliveries();
     for (const port of [new URL(url).port, "0"]) {
       const result = await cli("start", "--port", port, "--json");
