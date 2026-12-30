@@ -7,13 +7,13 @@ import { boardResponse } from "./board.ts";
 import type { Dispatcher } from "./dispatcher.ts";
 import { saveSessionToken, type NestPaths } from "./paths.ts";
 import { HttpError, resolveMaxArtifactBytes, type NestStore } from "./store.ts";
-import { DELIVERY_MODES, DELIVERY_STATUSES, POST_KINDS } from "./types.ts";
+import { DELIVERY_MODES, DELIVERY_STATUSES } from "./types.ts";
 import type {
   AuthPrincipal,
   BlockedKind,
   DeliveryMode,
   EventRecord,
-  PostKind,
+  FrontierSection,
   SessionMode,
   SessionRecord,
   SessionState,
@@ -216,6 +216,13 @@ export function createNestServer(cfg: ServerConfig) {
     };
   }
 
+  function callerSessionGroup(principal: AuthPrincipal): string | null {
+    if (principal.kind !== "session") return null;
+    const sess = principal.sessionId ? cfg.store.getSession(principal.sessionId) : null;
+    if (!sess) throw new HttpError(401, "Session not found for token");
+    return sess.group_id;
+  }
+
   function boardGroup(principal: AuthPrincipal, query: URLSearchParams, exactId?: number) {
     if (query.has("all") && query.get("all") !== "1") throw new HttpError(400, "Use all=1 for all groups");
     const group = query.get("group")?.trim();
@@ -225,6 +232,16 @@ export function createNestServer(cfg: ServerConfig) {
       throw new HttpError(403, "Cannot assume another board identity");
     }
     if (group === "" || (all && group)) throw new HttpError(400, "Choose a group or all groups");
+    const callerGroup = callerSessionGroup(principal);
+    if (callerGroup !== null) {
+      if (all) {
+        throw new HttpError(403, "Session tokens are isolated to their own group (--all requires admin token)");
+      }
+      if (group && group !== callerGroup) {
+        throw new HttpError(403, `Session "${principal.sessionId}" is isolated to group "${callerGroup}"`);
+      }
+      return callerGroup;
+    }
     if (group) return group;
     if (all || exactId) return null;
     return sessionId ? cfg.store.getSession(sessionId)?.group_id ?? "default" : "default";
@@ -356,16 +373,21 @@ export function createNestServer(cfg: ServerConfig) {
           if (allGroups && groupId) {
             throw new HttpError(400, "Choose group or all_groups=1");
           }
+          const callerGroup = callerSessionGroup(principal);
+          if (callerGroup !== null) {
+            if (allGroups) {
+              throw new HttpError(403, "Session tokens are isolated to their own group (--all-groups requires admin token)");
+            }
+            if (groupId && groupId !== callerGroup) {
+              throw new HttpError(403, `Session "${principal.sessionId}" is isolated to group "${callerGroup}"`);
+            }
+          }
           const host = url.searchParams.get("host") || undefined;
           const includeRetired = url.searchParams.get("include_retired") === "1";
           const rawStopped = url.searchParams.get("include_stopped");
           const includeStopped = rawStopped !== null ? rawStopped === "1" : includeRetired;
-          const scopeGroupId =
-            groupId ||
-            (principal.kind === "session" && principal.sessionId
-              ? cfg.store.getSession(principal.sessionId)?.group_id
-              : undefined);
-          const filterGroupId = allGroups ? undefined : (groupId || scopeGroupId);
+          const scopeGroupId = callerGroup ?? groupId;
+          const filterGroupId = allGroups ? undefined : scopeGroupId;
           const scopeGroup = scopeGroupId ? cfg.store.getGroup(scopeGroupId) : null;
           const activePeers = scopeGroupId ? cfg.store.countActiveRexSessions(scopeGroupId) : undefined;
           const harnesses = cfg.dispatcher.harnesses.listPublic().map((h) => h.name);
@@ -481,6 +503,10 @@ export function createNestServer(cfg: ServerConfig) {
           if (method === "GET") {
             const s = cfg.store.getSession(id);
             if (!s) throw new HttpError(404, `Session "${id}" not found`);
+            const callerGroup = callerSessionGroup(principal);
+            if (callerGroup !== null && s.group_id !== callerGroup) {
+              throw new HttpError(403, `Session "${id}" belongs to another group`);
+            }
             return jsonResp({ session: publicSession(s) });
           }
           if (method === "PATCH") {
@@ -540,24 +566,41 @@ export function createNestServer(cfg: ServerConfig) {
           if (!canActAs(principal, id)) {
             throw new HttpError(403, `Cannot manage watches for session "${id}" as "${principal.sessionId}"`);
           }
+          const callerGroup = callerSessionGroup(principal);
           if (method === "GET") {
             checkQuery(url.searchParams, ["group"]);
             const groupId = url.searchParams.get("group")?.trim() || undefined;
+            if (callerGroup !== null && groupId && groupId !== callerGroup) {
+              throw new HttpError(403, `Session "${principal.sessionId}" is isolated to group "${callerGroup}"`);
+            }
             if (!cfg.store.getSession(id)) throw new HttpError(404, `Session "${id}" not found`);
             return jsonResp({
               session_id: id,
-              watches: cfg.store.listSessionWatches(id, groupId),
+              watches: cfg.store.listSessionWatches(id, callerGroup ?? groupId),
             });
           }
           if (method === "POST") {
             const body = await readJsonBody(req);
+            const reqGroup = body.group_id ? String(body.group_id).trim() : undefined;
+            if (callerGroup !== null && reqGroup && reqGroup !== callerGroup) {
+              throw new HttpError(403, `Session "${principal.sessionId}" is isolated to group "${callerGroup}"`);
+            }
             const topics = parseIntListField(body.topics, "topics") ?? [];
             const tags = parseStringListField(body.tags, "tags") ?? [];
             if (topics.length === 0 && tags.length === 0) {
               throw new HttpError(400, "Specify topics and/or tags to watch");
             }
+            if (callerGroup !== null) {
+              for (const tid of topics) {
+                const t = cfg.store.getTopic(tid);
+                if (!t) throw new HttpError(404, `Topic #${tid} not found`);
+                if (t.group_id !== callerGroup) {
+                  throw new HttpError(403, `Topic #${tid} belongs to another group`);
+                }
+              }
+            }
             const watches = cfg.store.addSessionWatches(id, {
-              group_id: body.group_id ? String(body.group_id) : undefined,
+              group_id: callerGroup ?? reqGroup,
               topics,
               tags,
             });
@@ -573,11 +616,22 @@ export function createNestServer(cfg: ServerConfig) {
               throw new HttpError(400, "Specify topics and/or tags to unwatch");
             }
             const groupId =
-              (body.group_id ? String(body.group_id) : undefined) ||
+              (body.group_id ? String(body.group_id).trim() : undefined) ||
               url.searchParams.get("group")?.trim() ||
               undefined;
+            if (callerGroup !== null && groupId && groupId !== callerGroup) {
+              throw new HttpError(403, `Session "${principal.sessionId}" is isolated to group "${callerGroup}"`);
+            }
+            if (callerGroup !== null) {
+              for (const tid of topics) {
+                const t = cfg.store.getTopic(tid);
+                if (t && t.group_id !== callerGroup) {
+                  throw new HttpError(403, `Topic #${tid} belongs to another group`);
+                }
+              }
+            }
             const res = cfg.store.removeSessionWatches(id, {
-              group_id: groupId,
+              group_id: callerGroup ?? groupId,
               topics,
               tags,
             });
@@ -627,16 +681,32 @@ export function createNestServer(cfg: ServerConfig) {
           if (actSession && !canActAs(principal, actSession)) {
             throw new HttpError(403, `Cannot act as session "${actSession}"`);
           }
+          const callerGroup = callerSessionGroup(principal);
+          const reqGroup = query.get("group")?.trim();
+          if (query.has("group") && !reqGroup) {
+            throw new HttpError(400, "Empty group parameter");
+          }
+          if (callerGroup !== null && reqGroup && reqGroup !== callerGroup) {
+            throw new HttpError(403, `Session "${principal.sessionId}" is isolated to group "${callerGroup}"`);
+          }
           const resolvedGroup =
-            query.get("group")?.trim() ||
-            (actSession ? cfg.store.getSession(actSession)?.group_id : undefined) ||
-            "default";
+            callerGroup ??
+            (reqGroup ||
+              (actSession ? cfg.store.getSession(actSession)?.group_id : undefined) ||
+              "default");
 
           if (method === "PUT" && path === "/api/artifacts") {
             checkQuery(query, ["path", "group", "topic_id", "summary", "session_id"]);
             const logicalPath = query.get("path") || "";
             if (!logicalPath.trim()) throw new HttpError(400, "path query parameter is required");
             const topicId = integer(query, "topic_id", 1);
+            if (topicId !== undefined && callerGroup !== null) {
+              const t = cfg.store.getTopic(topicId);
+              if (!t) throw new HttpError(404, `Topic #${topicId} not found`);
+              if (t.group_id !== callerGroup) {
+                throw new HttpError(403, `Topic #${topicId} belongs to another group`);
+              }
+            }
             const summary = query.get("summary") ?? undefined;
             const maxBytes = resolveMaxArtifactBytes();
             const contentLengthHeader = req.headers.get("content-length");
@@ -675,7 +745,7 @@ export function createNestServer(cfg: ServerConfig) {
                 ? (authorSession?.trust_tier ?? "human")
                 : principal.trustTier;
             const res = cfg.store.putArtifact({
-              group_id: query.get("group")?.trim() || undefined,
+              group_id: callerGroup ?? reqGroup,
               logical_path: logicalPath,
               temp_file_path: tmpUpload,
               sha256,
@@ -690,16 +760,27 @@ export function createNestServer(cfg: ServerConfig) {
           }
 
           if (method === "GET" && path === "/api/artifacts") {
-            checkQuery(query, ["group", "topic_id", "prefix", "all_revs", "session_id"]);
+            checkQuery(query, ["group", "topic_id", "path", "prefix", "all_revs", "session_id"]);
             if (query.has("all_revs") && query.get("all_revs") !== "1") {
               throw new HttpError(400, "Use all_revs=1 to include all revisions");
             }
             const topicId = integer(query, "topic_id", 1);
+            if (topicId !== undefined && callerGroup !== null) {
+              const t = cfg.store.getTopic(topicId);
+              if (t && t.group_id !== callerGroup) {
+                throw new HttpError(403, `Topic #${topicId} belongs to another group`);
+              }
+            }
+            const exactPath = query.get("path")?.trim() || undefined;
             const prefix = query.get("prefix") ?? undefined;
+            if (exactPath && prefix) {
+              throw new HttpError(400, "Choose path or prefix");
+            }
             const allRevs = query.get("all_revs") === "1";
             const artifacts = cfg.store.listArtifacts({
               group_id: resolvedGroup,
               topic_id: topicId,
+              logical_path: exactPath,
               prefix,
               all_revs: allRevs,
             });
@@ -741,19 +822,116 @@ export function createNestServer(cfg: ServerConfig) {
           });
         }
 
+        if (method === "GET" && path === "/api/frontier") {
+          const query = url.searchParams;
+          checkQuery(query, [
+            "session_id",
+            "group",
+            "section",
+            "topic_id",
+            "post_id",
+            "tag",
+            "artifact",
+            "before_id",
+            "since_id",
+            "limit",
+          ]);
+          const sessionId = query.get("session_id")?.trim() || principal.sessionId;
+          if (sessionId && !canActAs(principal, sessionId)) {
+            throw new HttpError(403, "Cannot assume another board identity");
+          }
+          const callerGroup = callerSessionGroup(principal);
+          const reqGroup = query.get("group")?.trim();
+          if (query.has("group") && !reqGroup) throw new HttpError(400, "Empty group parameter");
+          if (callerGroup !== null && reqGroup && reqGroup !== callerGroup) {
+            throw new HttpError(403, `Session "${principal.sessionId}" is isolated to group "${callerGroup}"`);
+          }
+          const targetGroup =
+            callerGroup ??
+            (reqGroup ||
+              (sessionId ? cfg.store.getSession(sessionId)?.group_id : undefined) ||
+              "default");
+
+          const rawSection = query.get("section")?.trim() || undefined;
+          const validSections = ["peers", "topics", "tags", "citations", "artifacts"] as const;
+          if (rawSection && !(validSections as readonly string[]).includes(rawSection)) {
+            throw new HttpError(400, `Invalid section "${rawSection}" (expected ${validSections.join(", ")})`);
+          }
+          const section = rawSection as FrontierSection | undefined;
+          const topicId = integer(query, "topic_id", 1);
+          const postId = integer(query, "post_id", 1);
+          const tag = query.get("tag")?.trim() || undefined;
+          const artifactPath = query.get("artifact")?.trim() || undefined;
+          const selectorCount = [section, topicId, postId, tag, artifactPath].filter((x) => x !== undefined).length;
+          if (selectorCount > 1) {
+            throw new HttpError(400, "Choose at most one of section, topic_id, post_id, tag, or artifact");
+          }
+          if (query.has("since_id") && query.has("before_id")) {
+            throw new HttpError(400, "Choose since_id or before_id");
+          }
+          if ((query.has("since_id") || query.has("before_id")) && topicId === undefined && tag === undefined) {
+            throw new HttpError(400, "since_id and before_id are only valid with topic_id or tag");
+          }
+          if (callerGroup !== null) {
+            if (topicId !== undefined) {
+              const t = cfg.store.getTopic(topicId);
+              if (!t) throw new HttpError(404, `Topic #${topicId} not found`);
+              if (t.group_id !== callerGroup) throw new HttpError(403, `Topic #${topicId} belongs to another group`);
+            }
+            if (postId !== undefined) {
+              const p = cfg.store.getPost(postId);
+              if (!p) throw new HttpError(404, `Post #${postId} not found`);
+              if (p.group_id !== callerGroup) throw new HttpError(403, `Post #${postId} belongs to another group`);
+            }
+          }
+          const maxLim = selectorCount > 0 ? 200 : 50;
+          const limit = integer(query, "limit", 1, maxLim);
+          return jsonResp(
+            cfg.store.getFrontier({
+              group_id: targetGroup,
+              reader_session_id: sessionId,
+              section,
+              topic_id: topicId,
+              post_id: postId,
+              tag,
+              artifact_path: artifactPath,
+              before_id: integer(query, "before_id", 1),
+              since_id: integer(query, "since_id", 0),
+              limit,
+            }),
+          );
+        }
+
         if (method === "GET" && path === "/api/posts") {
           const query = url.searchParams;
+          const callerGroup = callerSessionGroup(principal);
           const postId = integer(query, "post_id");
           if (postId !== undefined) {
             checkQuery(query, ["session_id", "post_id"]);
-            boardGroup(principal, query, postId);
+            const sessionId = query.get("session_id") || principal.sessionId;
+            if (sessionId && !canActAs(principal, sessionId)) {
+              throw new HttpError(403, "Cannot assume another board identity");
+            }
             const post = cfg.store.getPost(postId);
             if (!post) throw new HttpError(404, `Post #${postId} not found`);
-            const readerSid = principal.sessionId || query.get("session_id") || undefined;
-            if (readerSid) {
-              cfg.store.coalesceReadForSession(readerSid, [post], { advance_cursor: false });
+            if (callerGroup !== null && post.group_id !== callerGroup) {
+              throw new HttpError(403, `Post #${postId} belongs to another group`);
             }
-            return jsonResp({ posts: [post], has_more: false, cursor: postId, truncated_by_bytes: false });
+            let remainingUnread: number | undefined;
+            if (sessionId) {
+              const coal = cfg.store.coalesceReadForSession(sessionId, [post], {
+                group_id: post.group_id,
+                advance_cursor: false,
+              });
+              remainingUnread = coal.remaining_unread;
+            }
+            return jsonResp({
+              posts: [post],
+              has_more: false,
+              cursor: postId,
+              truncated_by_bytes: false,
+              ...(remainingUnread !== undefined ? { remaining_unread: remainingUnread } : {}),
+            });
           }
           checkQuery(query, [
             ...boardFields,
@@ -763,38 +941,29 @@ export function createNestServer(cfg: ServerConfig) {
             "max_bytes",
             "unread",
             "watched",
-            "frontier",
-            "kind",
             "tag",
           ]);
           if (query.has("since_id") && query.has("before_id")) throw new HttpError(400, "Choose since_id or before_id");
           if (query.has("unread") && query.get("unread") !== "1") throw new HttpError(400, "Use unread=1");
           if (query.has("watched") && query.get("watched") !== "1") throw new HttpError(400, "Use watched=1");
-          if (query.has("frontier") && query.get("frontier") !== "1") throw new HttpError(400, "Use frontier=1");
 
           const unread = query.get("unread") === "1";
           const watched = query.get("watched") === "1";
-          const frontier = query.get("frontier") === "1";
           if (watched && !unread) throw new HttpError(400, "watched=1 requires unread=1");
           if (unread && (query.has("since_id") || query.has("before_id"))) {
             throw new HttpError(400, "Cannot combine unread=1 with since_id or before_id");
           }
           const topicId = integer(query, "topic_id");
+          if (topicId !== undefined && callerGroup !== null) {
+            const topic = cfg.store.getTopic(topicId);
+            if (topic && topic.group_id !== callerGroup) {
+              throw new HttpError(403, `Topic #${topicId} belongs to another group`);
+            }
+          }
           const resolvedGroup = boardGroup(principal, query, topicId);
           const readerSessionId = query.get("session_id")?.trim() || principal.sessionId;
           if (unread && !readerSessionId) {
             throw new HttpError(400, "unread=1 requires a session identity (--as <session>)");
-          }
-          let kinds: PostKind[] | undefined;
-          const rawKind = query.get("kind")?.trim();
-          if (rawKind) {
-            kinds = rawKind.split(",").map((k) => {
-              const clean = k.trim();
-              if (!(POST_KINDS as readonly string[]).includes(clean)) {
-                throw new HttpError(400, `Invalid kind "${clean}" (expected ${POST_KINDS.join(", ")})`);
-              }
-              return clean as PostKind;
-            });
           }
 
           const readRes = cfg.store.readPosts({
@@ -806,17 +975,18 @@ export function createNestServer(cfg: ServerConfig) {
             max_bytes: integer(query, "max_bytes", 512, 262144),
             unread_for: unread ? readerSessionId : undefined,
             watched_only: watched,
-            frontier,
-            kinds,
             tag: query.get("tag")?.trim() || undefined,
           });
 
           if (readerSessionId && readRes.posts.length > 0) {
-            cfg.store.coalesceReadForSession(readerSessionId, readRes.posts, {
+            const coal = cfg.store.coalesceReadForSession(readerSessionId, readRes.posts, {
               group_id: resolvedGroup,
               topic_id: topicId,
-              advance_cursor: !frontier && !query.has("before_id"),
+              advance_cursor: !query.has("before_id"),
             });
+            if (readRes.remaining_unread === undefined) {
+              readRes.remaining_unread = coal.remaining_unread;
+            }
           }
           return jsonResp(readRes);
         }
@@ -841,7 +1011,6 @@ export function createNestServer(cfg: ServerConfig) {
                 "title",
                 "body",
                 "delivery_mode",
-                "kind",
                 "tags",
                 "no_watch",
               ].includes(key)
@@ -867,13 +1036,6 @@ export function createNestServer(cfg: ServerConfig) {
             }
             deliveryMode = body.delivery_mode as DeliveryMode;
           }
-          let postKind: PostKind | undefined;
-          if (body.kind !== undefined) {
-            if (typeof body.kind !== "string" || !(POST_KINDS as readonly string[]).includes(body.kind)) {
-              throw new HttpError(400, `Invalid kind "${String(body.kind)}" (expected ${POST_KINDS.join(", ")})`);
-            }
-            postKind = body.kind as PostKind;
-          }
           const tags = parseStringListField(body.tags, "tags");
           if (body.no_watch !== undefined && typeof body.no_watch !== "boolean") {
             throw new HttpError(400, "no_watch must be boolean");
@@ -881,6 +1043,29 @@ export function createNestServer(cfg: ServerConfig) {
           const requestedAuthor = body.author ? String(body.author) : principal.sessionId || "human";
           if (principal.kind === "session" && requestedAuthor !== principal.sessionId) {
             throw new HttpError(403, `Session "${principal.sessionId}" cannot post as "${requestedAuthor}"`);
+          }
+          const callerGroup = callerSessionGroup(principal);
+          if (callerGroup !== null) {
+            if (body.group_id !== undefined && body.group_id.trim() !== callerGroup) {
+              throw new HttpError(
+                403,
+                `Session "${principal.sessionId}" is isolated to group "${callerGroup}" and cannot post to "${body.group_id.trim()}"`,
+              );
+            }
+            if (body.topic_id !== undefined) {
+              const t = cfg.store.getTopic(Number(body.topic_id));
+              if (!t) throw new HttpError(404, `Topic #${body.topic_id} not found`);
+              if (t.group_id !== callerGroup) {
+                throw new HttpError(403, `Topic #${body.topic_id} belongs to another group`);
+              }
+            }
+            if (body.reply_to != null) {
+              const rp = cfg.store.getPost(Number(body.reply_to));
+              if (!rp) throw new HttpError(400, `Invalid reply_to post #${body.reply_to} for this topic`);
+              if (rp.group_id !== callerGroup) {
+                throw new HttpError(403, `Post #${body.reply_to} belongs to another group`);
+              }
+            }
           }
           const authorSession = cfg.store.getSession(requestedAuthor);
           const authorTier: TrustTier =
@@ -890,14 +1075,13 @@ export function createNestServer(cfg: ServerConfig) {
 
           const res = cfg.store.createPost({
             author: requestedAuthor,
-            group_id: body.group_id,
+            group_id: callerGroup ?? body.group_id,
             author_trust_tier: authorTier,
             body: body.body,
             topic_id: body.topic_id !== undefined ? Number(body.topic_id) : undefined,
             title: body.title ? String(body.title) : undefined,
             reply_to: body.reply_to != null ? Number(body.reply_to) : null,
             ...(deliveryMode ? { delivery_mode: deliveryMode } : {}),
-            ...(postKind ? { kind: postKind } : {}),
             ...(tags ? { tags } : {}),
             ...(body.no_watch !== undefined ? { no_watch: Boolean(body.no_watch) } : {}),
           });
@@ -908,22 +1092,25 @@ export function createNestServer(cfg: ServerConfig) {
           checkQuery(url.searchParams, ["since", "limit"]);
           const since = integer(url.searchParams, "since", 0);
           const limit = integer(url.searchParams, "limit", 1, 500) ?? 50;
-          return jsonResp({ events: cfg.store.listEvents(since, limit) });
+          const callerGroup = callerSessionGroup(principal);
+          return jsonResp({ events: cfg.store.listEvents(since, limit, callerGroup ?? undefined) });
         }
 
         if (method === "GET" && path === "/api/events/stream") {
           checkQuery(url.searchParams, ["since"]);
           const since = integer(url.searchParams, "since", 0);
+          const callerGroup = callerSessionGroup(principal);
           const encoder = new TextEncoder();
           let unsub: (() => void) | null = null;
           const stream = new ReadableStream({
             start(controller) {
               const send = (ev: EventRecord) => {
+                if (callerGroup !== null && ev.group_id !== callerGroup) return;
                 controller.enqueue(
                   encoder.encode(`id: ${ev.seq}\nevent: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`),
                 );
               };
-              for (const ev of cfg.store.listEvents(since, 200)) send(ev);
+              for (const ev of cfg.store.listEvents(since, 200, callerGroup ?? undefined)) send(ev);
               unsub = cfg.store.onEvent(send);
             },
             cancel() {
@@ -948,10 +1135,21 @@ export function createNestServer(cfg: ServerConfig) {
           }
           const target = query.get("target")?.trim();
           if (target === "") throw new HttpError(400, "Target session is required");
+          const callerGroup = callerSessionGroup(principal);
+          if (callerGroup !== null && target) {
+            const targetSess = cfg.store.getSession(target);
+            if (targetSess && targetSess.group_id !== callerGroup) {
+              throw new HttpError(403, `Session "${target}" belongs to another group`);
+            }
+          }
           const after = integer(query, "after_id", 0) ?? 0;
           const limit = integer(query, "limit", 1, 200) ?? 100;
           const deliveries = cfg.store.listDeliveries({
-            status, target_session: target, after_id: after, limit: limit + 1,
+            status,
+            target_session: target,
+            ...(callerGroup !== null ? { group_id: callerGroup } : {}),
+            after_id: after,
+            limit: limit + 1,
           });
           const hasMore = deliveries.length > limit;
           if (hasMore) deliveries.pop();
@@ -970,13 +1168,21 @@ export function createNestServer(cfg: ServerConfig) {
         }
 
         if (method === "GET" && path === "/api/groups") {
-          return jsonResp({ groups: cfg.store.listGroups() });
+          const callerGroup = callerSessionGroup(principal);
+          const all = cfg.store.listGroups();
+          return jsonResp({
+            groups: callerGroup !== null ? all.filter((g) => g.id === callerGroup) : all,
+          });
         }
 
         const grpMatch = path.match(/^\/api\/groups\/([^/]+)$/);
         if (grpMatch) {
           const gid = decodeURIComponent(grpMatch[1]);
           if (method === "GET") {
+            const callerGroup = callerSessionGroup(principal);
+            if (callerGroup !== null && gid !== callerGroup) {
+              throw new HttpError(403, `Session "${principal.sessionId}" is isolated to group "${callerGroup}"`);
+            }
             const g = cfg.store.getGroup(gid);
             if (!g) throw new HttpError(404, `Group "${gid}" not found`);
             return jsonResp({ group: g });

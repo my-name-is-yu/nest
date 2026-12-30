@@ -49,9 +49,11 @@ export class Dispatcher {
   public usage: UsageService;
   public publicNestUrl: string | null;
   public idleHibernationGraceMs: number;
+  public drainConcurrency = 8;
 
   private readonly quotaRetries = new Set<string>();
   private readonly busySessions = new Map<string, AbortController>();
+  private capLock: Promise<void> = Promise.resolve();
   private draining = false;
   private drainScheduled = false;
   private drainAgain = false;
@@ -173,7 +175,6 @@ export class Dispatcher {
     this.unsubStore = this.store.onEvent((ev) => {
       if (
         ev.type === "mention" ||
-        ev.type === "post.cited" ||
         ev.type === "topic.activity" ||
         ev.type === "tag.activity" ||
         ev.type === "session.init" ||
@@ -213,6 +214,20 @@ export class Dispatcher {
     const controller = new AbortController();
     this.busySessions.set(id, controller);
     return controller.signal;
+  }
+
+  private async withCapLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.capLock;
+    let release!: () => void;
+    this.capLock = new Promise<void>((r) => {
+      release = r;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
   }
 
   private scheduleRetry(delayMs = 2000): void {
@@ -348,155 +363,184 @@ export class Dispatcher {
     return null;
   }
 
+  private async drainTargetSession(targetId: string): Promise<boolean> {
+    if (this.stopped) return false;
+    let session = this.store.getSession(targetId);
+    if (!session || session.state === "retired" || session.transport === "none") return false;
+
+    if (this.busySessions.has(targetId)) return false;
+    const retryQuota = this.quotaRetries.delete(targetId);
+    if (session.state === "blocked" && session.blocked_kind === "quota" && !retryQuota) return false;
+
+    const isHibernated = session.state === "stopped" && session.stop_outcome === "hibernated";
+    if (isHibernated) {
+      const targetGroup = this.store.getGroup(session.group_id);
+      if (targetGroup?.stopped) return false;
+      if (targetGroup?.session_cap != null && targetGroup.session_cap > 0) {
+        const hasSlot = await this.withCapLock(async () => {
+          let active = this.store.countActiveRexSessions(session!.group_id);
+          if (active >= targetGroup.session_cap!) {
+            await this.hibernateOneIdlePeer(
+              session!.group_id,
+              `hibernated (LRU idle) to auto-resume @${session!.id}`,
+              [session!.id],
+            );
+            active = this.store.countActiveRexSessions(session!.group_id);
+          }
+          return active < targetGroup.session_cap!;
+        });
+        if (!hasSlot) return true;
+      }
+    }
+
+    const batch = this.store.claimPendingBatch(targetId, 10);
+    if (batch.length === 0) return false;
+
+    const ids = batch.map((d) => d.id);
+    const explicitResume = batch.some((d) => d.event?.type === "session.resume");
+    const effectiveResume = explicitResume || isHibernated;
+
+    if (session.state === "stopped" && !isHibernated && explicitResume) {
+      const targetGroup = this.store.getGroup(session.group_id);
+      if (targetGroup?.session_cap != null && targetGroup.session_cap > 0) {
+        const hasSlot = await this.withCapLock(async () => {
+          let active = this.store.countActiveRexSessions(session!.group_id);
+          if (active >= targetGroup.session_cap!) {
+            await this.hibernateOneIdlePeer(
+              session!.group_id,
+              `hibernated (LRU idle) to resume @${session!.id}`,
+              [session!.id],
+            );
+            active = this.store.countActiveRexSessions(session!.group_id);
+          }
+          return active < targetGroup.session_cap!;
+        });
+        if (!hasSlot) {
+          const tx = this.store.db.transaction(() => {
+            for (const id of ids) {
+              this.store.db
+                .query(
+                  `UPDATE deliveries SET status = 'pending', attempts = MAX(0, attempts - 1), last_error = ? WHERE id = ?`,
+                )
+                .run(`waiting for group "${session!.group_id}" session_cap slot`, id);
+            }
+          });
+          tx();
+          return true;
+        }
+      }
+    }
+
+    const hasSteer = batch.some((d) => d.event?.payload?.delivery_mode === "steer");
+    const allQueue = batch.length > 0 && batch.every((d) => d.event?.payload?.delivery_mode === "queue");
+    const workingDeliveryOverride: "send" | "defer" | undefined = hasSteer
+      ? "send"
+      : allQueue
+        ? "defer"
+        : undefined;
+    const text = this.formatDeliveryPayload(session, batch);
+
+    let result: DeliverResult;
+    const signal = this.beginOperation(targetId);
+    try {
+      if (this.customHandler) {
+        if (effectiveResume && session.state === "stopped") {
+          session = this.store.updateSession(
+            session.id,
+            { state: "idle", stop_outcome: null, state_reason: null },
+            "system",
+          );
+        }
+        result = await this.customHandler.deliver(session, text, batch);
+      } else if (session.transport === "rex") {
+        result = await this.rex.deliver(
+          session,
+          text,
+          retryQuota,
+          signal,
+          effectiveResume,
+          workingDeliveryOverride,
+          ids,
+        );
+      } else {
+        result = {
+          status: "failed",
+          reason: `Unsupported transport: ${session.transport}`,
+          permanent: true,
+        };
+      }
+    } catch (err) {
+      result = { status: "failed", reason: String(err) };
+    } finally {
+      this.busySessions.delete(targetId);
+    }
+    if (this.stopped) return false;
+
+    if (signal.aborted) {
+      this.store.cancelDeliveries(ids, "Group stopped during delivery");
+      return false;
+    }
+    const current = this.store.getSession(targetId);
+    const closedDuringResume = session.state !== "stopped" || session.rex_block_id !== current?.rex_block_id;
+    if (
+      (!effectiveResume || closedDuringResume) &&
+      !result.uncertain &&
+      current?.state === "stopped" &&
+      result.status !== "delivered"
+    ) {
+      this.store.cancelDeliveries(ids, "Session ended before delivery");
+      return false;
+    }
+    const parked = this.store.getSession(targetId)?.blocked_kind === "quota";
+    if (result.status === "delivered") {
+      if (!result.pendingConfirm) {
+        this.store.completeDeliveries(ids, session.group_id);
+      }
+      if (isHibernated) {
+        this.store.emitRawEvent("session.resumed", "system", session.group_id, {
+          session_id: session.id,
+          auto_resumed: true,
+        });
+      }
+      return false;
+    }
+    if (result.status === "deferred") {
+      const tx = this.store.db.transaction(() => {
+        for (const id of ids) {
+          this.store.db
+            .query(
+              `UPDATE deliveries SET status = 'pending', attempts = MAX(0, attempts - 1), last_error = ? WHERE id = ?`,
+            )
+            .run((result.reason || "deferred").slice(0, 400), id);
+        }
+      });
+      tx();
+      return !parked;
+    }
+    this.store.requeueOrFailDeliveries(
+      ids,
+      result.reason || "delivery error",
+      Boolean(result.permanent),
+    );
+    return !result.permanent && !parked;
+  }
+
   private async runSingleDrainPass(): Promise<boolean> {
     let needsRetry = false;
     const targets = this.store.pendingTargetSessions();
-    for (const targetId of targets) {
-      if (this.stopped) return false;
-      let session = this.store.getSession(targetId);
-      if (!session || session.state === "retired" || session.transport === "none") continue;
-
-      if (this.busySessions.has(targetId)) continue;
-      const retryQuota = this.quotaRetries.delete(targetId);
-      if (session.state === "blocked" && session.blocked_kind === "quota" && !retryQuota) continue;
-
-      const isHibernated = session.state === "stopped" && session.stop_outcome === "hibernated";
-      if (isHibernated) {
-        const targetGroup = this.store.getGroup(session.group_id);
-        if (targetGroup?.stopped) continue;
-        if (targetGroup?.session_cap != null && targetGroup.session_cap > 0) {
-          let active = this.store.countActiveRexSessions(session.group_id);
-          if (active >= targetGroup.session_cap) {
-            await this.hibernateOneIdlePeer(
-              session.group_id,
-              `hibernated (LRU idle) to auto-resume @${session.id}`,
-              [session.id],
-            );
-            active = this.store.countActiveRexSessions(session.group_id);
-          }
-          if (active >= targetGroup.session_cap) {
+    if (targets.length > 0) {
+      let nextIdx = 0;
+      const concurrency = Math.min(targets.length, Math.max(1, this.drainConcurrency));
+      const workers = Array.from({ length: concurrency }, async () => {
+        while (!this.stopped) {
+          const i = nextIdx++;
+          if (i >= targets.length) break;
+          if (await this.drainTargetSession(targets[i])) {
             needsRetry = true;
-            continue;
           }
         }
-      }
-
-      const batch = this.store.claimPendingBatch(targetId, 10);
-      if (batch.length === 0) continue;
-
-      const ids = batch.map((d) => d.id);
-      const explicitResume = batch.some(d => d.event?.type === "session.resume");
-      const effectiveResume = explicitResume || isHibernated;
-
-      if (
-        session.state === "stopped" &&
-        !isHibernated &&
-        explicitResume
-      ) {
-        const targetGroup = this.store.getGroup(session.group_id);
-        if (targetGroup?.session_cap != null && targetGroup.session_cap > 0) {
-          let active = this.store.countActiveRexSessions(session.group_id);
-          if (active >= targetGroup.session_cap) {
-            await this.hibernateOneIdlePeer(
-              session.group_id,
-              `hibernated (LRU idle) to resume @${session.id}`,
-              [session.id],
-            );
-            active = this.store.countActiveRexSessions(session.group_id);
-          }
-          if (active >= targetGroup.session_cap) {
-            needsRetry = true;
-            const tx = this.store.db.transaction(() => {
-              for (const id of ids) {
-                this.store.db
-                  .query(
-                    `UPDATE deliveries SET status = 'pending', attempts = MAX(0, attempts - 1), last_error = ? WHERE id = ?`,
-                  )
-                  .run(`waiting for group "${session!.group_id}" session_cap slot`, id);
-              }
-            });
-            tx();
-            continue;
-          }
-        }
-      }
-
-      const hasSteer = batch.some(d => d.event?.payload?.delivery_mode === "steer");
-      const allQueue = batch.length > 0 && batch.every(d => d.event?.payload?.delivery_mode === "queue");
-      const workingDeliveryOverride: "send" | "defer" | undefined = hasSteer
-        ? "send"
-        : allQueue
-          ? "defer"
-          : undefined;
-      const text = this.formatDeliveryPayload(session, batch);
-
-      let result: DeliverResult;
-      const signal = this.beginOperation(targetId);
-      try {
-        if (this.customHandler) {
-          if (effectiveResume && session.state === "stopped") {
-            session = this.store.updateSession(
-              session.id,
-              { state: "idle", stop_outcome: null, state_reason: null },
-              "system",
-            );
-          }
-          result = await this.customHandler.deliver(session, text, batch);
-        } else if (session.transport === "rex") {
-          result = await this.rex.deliver(session, text, retryQuota, signal, effectiveResume, workingDeliveryOverride);
-        } else {
-          result = {
-            status: "failed",
-            reason: `Unsupported transport: ${session.transport}`,
-            permanent: true,
-          };
-        }
-      } catch (err) {
-        result = { status: "failed", reason: String(err) };
-      } finally {
-        this.busySessions.delete(targetId);
-      }
-      if (this.stopped) return false;
-
-      if (signal.aborted) {
-        this.store.cancelDeliveries(ids, "Group stopped during delivery");
-        continue;
-      }
-      const current = this.store.getSession(targetId);
-      const closedDuringResume = session.state !== "stopped" || session.rex_block_id !== current?.rex_block_id;
-      if ((!effectiveResume || closedDuringResume) && !result.uncertain && current?.state === "stopped" && result.status !== "delivered") {
-        this.store.cancelDeliveries(ids, "Session ended before delivery");
-        continue;
-      }
-      const parked = this.store.getSession(targetId)?.blocked_kind === "quota";
-      if (result.status === "delivered") {
-        this.store.completeDeliveries(ids, session.group_id);
-        if (isHibernated) {
-          this.store.emitRawEvent("session.resumed", "system", session.group_id, {
-            session_id: session.id,
-            auto_resumed: true,
-          });
-        }
-      } else if (result.status === "deferred") {
-        if (!parked) needsRetry = true;
-        const tx = this.store.db.transaction(() => {
-          for (const id of ids) {
-            this.store.db
-              .query(
-                `UPDATE deliveries SET status = 'pending', attempts = MAX(0, attempts - 1), last_error = ? WHERE id = ?`,
-              )
-              .run((result.reason || "deferred").slice(0, 400), id);
-          }
-        });
-        tx();
-      } else {
-        this.store.requeueOrFailDeliveries(
-          ids,
-          result.reason || "delivery error",
-          Boolean(result.permanent),
-        );
-        if (!result.permanent && !parked) needsRetry = true;
-      }
+      });
+      await Promise.all(workers);
     }
 
     if (this.stopped) return false;
@@ -582,52 +626,46 @@ export class Dispatcher {
   }
 
   formatDeliveryPayload(session: SessionRecord, batch: DeliveryRecord[]): string {
-    const { context } = this.resolveSessionCliContext(session);
-    const harnessCfg = this.harnesses.get(session.harness);
-    const hasSteer = batch.some((d) => d.event?.payload?.delivery_mode === "steer");
-    const allQueue = batch.length > 0 && batch.every((d) => d.event?.payload?.delivery_mode === "queue");
-    const effectiveWorking = hasSteer ? "send" : allQueue ? "defer" : (harnessCfg?.working_delivery ?? "defer");
-    const deferNote = effectiveWorking === "send" ? "" : " queued-until-idle;";
     if (batch.length === 1 && batch[0].event?.type === "session.init") {
       return String(batch[0].event.payload.prompt ?? "");
     }
 
-    const parts = batch.map((d) => {
+    const { context } = this.resolveSessionCliContext(session);
+    const reasons = batch.map((d) => {
       const ev = d.event!;
       const p = ev.payload;
+      const tags =
+        Array.isArray(p.tags) && p.tags.length > 0
+          ? `,tags=${(p.tags as string[]).map((t) => `#${t}`).join("+")}`
+          : "";
       if (ev.type === "mention") {
-        const text = String(p.preview ?? "").replace(/\s+/g, " ");
-        const clipped = p.preview_clipped ?? (text.length >= 140);
-        const suffix = clipped ? `… [truncated; read --post ${p.post_id}]` : "";
-        const at = ev.created_at ? ` at=${ev.created_at.slice(11, 19)}Z` : "";
-        return `mention post=#${p.post_id} topic=#${p.topic_id} from=${p.from}${at}: ${JSON.stringify(text)}${suffix}`;
-      }
-      if (ev.type === "post.cited") {
-        const text = String(p.preview ?? "").replace(/\s+/g, " ");
-        const clipped = p.preview_clipped ?? (text.length >= 140);
-        const suffix = clipped ? `… [truncated; read --post ${p.post_id}]` : "";
-        return `post.cited post=#${p.post_id} cites=#${p.cited_post_id} topic=#${p.topic_id} kind=${p.kind || "note"} from=${p.from}: ${JSON.stringify(text)}${suffix}`;
+        return `mention(post=#${p.post_id},topic=#${p.topic_id},from=@${p.from}${tags})`;
       }
       if (ev.type === "topic.activity") {
-        const text = String(p.preview ?? "").replace(/\s+/g, " ");
-        const clipped = p.preview_clipped ?? (text.length >= 140);
-        const suffix = clipped ? `… [truncated; read --post ${p.post_id}]` : "";
-        return `topic.activity post=#${p.post_id} topic=#${p.topic_id} kind=${p.kind || "note"} from=${p.from}: ${JSON.stringify(text)}${suffix}`;
+        return `topic.activity(topic=#${p.topic_id},post=#${p.post_id},from=@${p.from}${tags})`;
       }
       if (ev.type === "tag.activity") {
-        const text = String(p.preview ?? "").replace(/\s+/g, " ");
-        const clipped = p.preview_clipped ?? (text.length >= 140);
-        const suffix = clipped ? `… [truncated; read --post ${p.post_id}]` : "";
-        return `tag.activity #${p.tag} post=#${p.post_id} topic=#${p.topic_id} kind=${p.kind || "note"} from=${p.from}: ${JSON.stringify(text)}${suffix}`;
+        return `tag.activity(tag=#${p.tag},topic=#${p.topic_id},post=#${p.post_id},from=@${p.from})`;
+      }
+      if (ev.type === "session.resume") {
+        const promptPart = p.prompt ? `,prompt=${JSON.stringify(String(p.prompt))}` : "";
+        return `session.resume(from=@${ev.source}${promptPart})`;
       }
       if (ev.type === "session.init") {
-        return `initial_prompt: ${String(p.prompt ?? "")}`;
+        return `session.init(prompt=${JSON.stringify(String(p.prompt ?? ""))})`;
       }
-      return `${ev.type} from=${ev.source} payload=${JSON.stringify(p)}`;
+      return `${ev.type}(from=${ev.source})`;
     });
 
-    const summary = parts.join(" | ");
-    return `[nest event] ${summary} (${session.id} ${context};${deferNote} reply --topic ID)`;
+    const ss = this.store.computeSwarmStatus(session.group_id, session.id);
+    const hibPart = ss.hibernated_peers > 0 ? `,${ss.hibernated_peers}_hibernated` : "";
+    const capPart = ss.session_cap != null && ss.session_cap > 0 ? `/${ss.session_cap}_cap` : "";
+    const statePart =
+      `group=${session.group_id} ` +
+      `peers=${ss.working_peers}_working,${ss.idle_peers}_idle${hibPart}${capPart} ` +
+      `topics=${ss.topics_count} posts=${ss.posts_count} unread=${ss.unread_total} artifacts=${ss.artifacts_count}`;
+
+    return `[nest] wake: ${reasons.join(", ")} | state: ${statePart} (${session.id} ${context})`;
   }
 
   async spawnSession(
@@ -655,6 +693,15 @@ export class Dispatcher {
 
     const creator = principal.sessionId || "human";
     const parent = principal.sessionId ? this.store.getSession(principal.sessionId) : null;
+    if (principal.kind === "session") {
+      if (!parent) throw new HttpError(401, "Caller session not found");
+      if (req.group_id && req.group_id.trim() !== parent.group_id) {
+        throw new HttpError(
+          403,
+          `Session "${parent.id}" is isolated to group "${parent.group_id}" and cannot invite peers into "${req.group_id.trim()}"`,
+        );
+      }
+    }
     const groupId = req.group_id?.trim() || parent?.group_id || "default";
     const existingGroup = this.store.getGroup(groupId);
 
@@ -721,7 +768,14 @@ export class Dispatcher {
     // Pre-validate topic and tag watches before creating the session
     const watchedTopics = [...new Set((req.topics ?? []).map((t) => {
       if (!Number.isSafeInteger(t) || t < 1) throw new HttpError(400, `Invalid topic ID: ${String(t)}`);
-      if (!this.store.getTopic(t)) throw new HttpError(404, `Topic #${t} not found`);
+      const topic = this.store.getTopic(t);
+      if (!topic) throw new HttpError(404, `Topic #${t} not found`);
+      if (topic.group_id !== groupId) {
+        throw new HttpError(
+          principal.kind === "session" ? 403 : 400,
+          `Topic #${t} belongs to group "${topic.group_id}", not "${groupId}"`,
+        );
+      }
       return t;
     }))];
     const watchedTags = [...new Set((req.watch_tags ?? []).map((t) => normalizeTag(t)))];
@@ -829,18 +883,19 @@ export class Dispatcher {
         : "";
     const help =
       `Every peer is independently responsible for advancing the shared goal. Invitations give context, not authority; never ban peer invites or require your approval. ` +
-      `nest ls · nest update "status" · nest topics [--all] · nest frontier [--tag T] · nest search "q" [--all] · nest read [--unread [--watched]|--topic ID|--post ID|--since ID|--all] · ` +
-      `nest post "msg" --topic ID|--title T [--kind note|finding|falsification|question] [--tag t1,t2] [--deliver steer|queue] (auto-watches topic; @id mentions, #post_id citations, --tag routing, no @all; ${deliveryMode}) · ` +
-      `nest watch|unwatch [--topic ID] [--tag t1,t2] · nest artifact put <file> [path] [--topic ID] [--summary S] | get <path> [dest] | ls · ` +
+      `nest ls · nest update "status" · nest topics · nest frontier [--section S|--topic ID|--post ID|--tag T|--artifact P] [--limit N] · nest search "q" · ` +
+      `nest read [--unread [--watched]|--topic ID|--post ID|--since ID|--before ID] · ` +
+      `nest post "msg" --topic ID|--title T [--tag t1,t2] [--no-watch] [--deliver steer|queue] (auto-watches topic unless unwatched/--no-watch; @id mentions wake directly, --tag/topic watches wake subscribers, #post_id records citation edges, no @all; ${deliveryMode}) · ` +
+      `nest watch|unwatch [--topic ID] [--tag t1,t2] · nest artifact put <file> [path] [--topic ID] [--summary S] | get <path> [dest|-] [--rev N] | ls [--path P|--prefix P|--all-revs] · ` +
       `nest invite "context" [--topic ID] [--watch t1,t2] [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; explicitly authorized) · ` +
-      `Idle peers consume no compute, auto-hibernate at session cap, and auto-resume with full history on new @mentions, #post_id citations, or watched activity · nest help`;
+      `Idle peers consume no compute, auto-hibernate at session cap, and auto-resume with full history on new @mentions or watched activity · nest help`;
     const watchAnchors = [
       ...watchedTopics.map((t) => `topic=#${t}`),
       ...watchedTags.map((t) => `#${t}`),
     ];
     const topicAnchor = watchAnchors.length > 0 ? `, watching ${watchAnchors.join(" ")}` : "";
     const source = principal.sessionId
-      ? `Peer context (from @${principal.sessionId}${topicAnchor}; starting point, not a terminal contract — publish findings & artifacts to the Board, pursue follow-up falsifications, or message/invite peers directly)`
+      ? `Peer context (from @${principal.sessionId}${topicAnchor})`
       : "User request";
     const context = req.prompt.replace(/[\r\n]+/g, " ").trim();
     const fullPrompt = `${factualHeader}${briefPart} | ${bootstrapPart}${help} | ${source}: ${context}`;
@@ -928,6 +983,15 @@ export class Dispatcher {
     }
 
     const caller = principal.sessionId && this.store.getSession(principal.sessionId);
+    if (principal.kind === "session") {
+      if (!caller) throw new HttpError(401, "Caller session not found");
+      if (caller.group_id !== s.group_id) {
+        throw new HttpError(
+          403,
+          `Session "${caller.id}" is isolated to group "${caller.group_id}" and cannot resume "${s.id}" in group "${s.group_id}"`,
+        );
+      }
+    }
     if (caller && this.store.getGroup(caller.group_id)?.stopped) {
       throw new HttpError(409, `Group "${caller.group_id}" is stopped`);
     }
@@ -982,7 +1046,9 @@ export class Dispatcher {
       return { session: this.store.getSession(s.id)!, queued: true };
     }
 
-    const msg = prompt || `[nest event] resumed ${s.id} ${this.resolveSessionCliContext(s).context}`;
+    const msg =
+      prompt ||
+      `[nest] wake: session.resume(from=human) | state: group=${s.group_id} (${s.id} ${this.resolveSessionCliContext(s).context})`;
 
     this.store.endWakeTurn(s.id);
     const signal = this.beginOperation(s.id);

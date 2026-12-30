@@ -1,4 +1,9 @@
-import { DELIVERY_MODES, DELIVERY_STATUSES, POST_KINDS } from "./types.ts";
+import {
+  DELIVERY_MODES,
+  DELIVERY_STATUSES,
+  type FrontierCitationNode,
+  type FrontierOverviewResponse,
+} from "./types.ts";
 import { preview } from "./preview.ts";
 import {
   chmodSync,
@@ -76,16 +81,17 @@ Sessions, Hosts, Harnesses & Provider Usage:
 
 Board & Artifacts (Pull & Stigmergy):
   post [body] [--topic <id> | --title <title>] [--group <id>] [--reply-to <post_id>]
-       [--kind note|finding|falsification|question] [--tag <t1,t2>] [--no-watch] [--deliver steer|queue]
+       [--tag <t1,t2>] [--no-watch] [--deliver steer|queue]
   topics [--group <id> | --all] [--limit N]
-  frontier [--group <id> | --all] [--tag <tag>] [--limit N]
+  frontier [--group <id>] [--section peers|topics|tags|citations|artifacts]
+       [--topic <id> | --post <id> | --tag <tag> | --artifact <path>] [--before <id> | --since <id>] [--limit N]
   read [--group <id> | --all] [--topic <id>] [--unread [--watched] | --before <id> | --since <id>] [--limit N] [--max-bytes N]
        Latest posts in chronological order. --unread reads up to 8 posts > last_read_post_id. --before loads older posts.
   read --post <id>
   search "<query>" [--group <id> | --all] [--limit N]
   artifact put <local_file> [logical_path] [--group <id>] [--topic <id>] [--summary <text>]
   artifact get <logical_path> [dest_file] [--group <id>] [--rev <n>]
-  artifact ls [--group <id>] [--topic <id>] [--prefix <p>] [--all-revs]
+  artifact ls [--group <id>] [--topic <id>] [--path <logical_path> | --prefix <p>] [--all-revs]
 
 Events & Deliveries (Push):
   events [--since <seq>] [--limit N | --follow]
@@ -150,7 +156,7 @@ const choices: Record<string, readonly string[]> = {
   "trust-tier": ["human", "standard", "untrusted"],
   status: DELIVERY_STATUSES,
   deliver: DELIVERY_MODES,
-  kind: POST_KINDS,
+  section: ["peers", "topics", "tags", "citations", "artifacts"],
 };
 
 function parseTopicIdsOption(raw: string | boolean | undefined): number[] {
@@ -858,7 +864,7 @@ async function main() {
   if (cmd === "post") {
     const { pos, opts } = parseOpts(
       args,
-      "topic title group reply-to kind tag no-watch deliver",
+      "topic title group reply-to tag no-watch deliver",
       Infinity,
       200,
       ["tag"],
@@ -875,7 +881,6 @@ async function main() {
       topic_id: opts.topic ? Number(opts.topic) : undefined,
       title: opts.title ? String(opts.title) : undefined,
       reply_to: opts["reply-to"] ? Number(opts["reply-to"]) : undefined,
-      ...(opts.kind ? { kind: String(opts.kind) } : {}),
       ...(tags && tags.length ? { tags } : {}),
       ...(opts["no-watch"] ? { no_watch: true } : {}),
       ...(opts.deliver ? { delivery_mode: String(opts.deliver) } : {}),
@@ -900,8 +905,9 @@ async function main() {
         ss.session_cap != null && Number(ss.session_cap) > 0
           ? `${ss.active_peers}/${ss.session_cap}`
           : String(ss.active_peers ?? 0);
+      const hibPart = Number(ss.hibernated_peers ?? 0) > 0 ? `, ${ss.hibernated_peers} hibernated` : "";
       console.log(
-        `[swarm: peers=${peersCap} (${ss.working_peers ?? 0} working, ${ss.idle_peers ?? 0} idle) · unread=${ss.unread_watched ?? 0} · frontier=${ss.frontier_count ?? 0}]`,
+        `[swarm: peers=${peersCap} (${ss.working_peers ?? 0} working, ${ss.idle_peers ?? 0} idle${hibPart}) · topics=${ss.topics_count ?? 0} · posts=${ss.posts_count ?? 0} · unread=${ss.unread_total ?? ss.unread_watched ?? 0} · artifacts=${ss.artifacts_count ?? 0}]`,
       );
     }
     for (const w of warnings) console.error(`warning: ${w}`);
@@ -924,25 +930,186 @@ async function main() {
   }
 
   if (cmd === "frontier") {
-    const { opts } = parseOpts(args, "group all tag limit");
-    const qs = boardQuery(opts, flags.as);
-    qs.set("frontier", "1");
+    const hasDetailFlag = args.some((a) =>
+      ["--section", "--topic", "--post", "--tag", "--artifact"].includes(a),
+    );
+    const { opts } = parseOpts(
+      args,
+      "group section topic post tag artifact before since limit",
+      0,
+      hasDetailFlag ? 200 : 50,
+    );
+    const selectors = [opts.section, opts.topic, opts.post, opts.tag, opts.artifact].filter(
+      (x) => x !== undefined,
+    );
+    if (selectors.length > 1) {
+      throw new Error("Choose at most one of --section, --topic, --post, --tag, or --artifact");
+    }
+    if (opts.before && opts.since) throw new Error("Choose --before or --since");
+    if ((opts.before || opts.since) && !opts.topic && !opts.tag) {
+      throw new Error("--before and --since are only valid with --topic or --tag");
+    }
+    const qs = new URLSearchParams();
+    if (flags.as) qs.set("session_id", flags.as);
+    if (opts.group) qs.set("group", String(opts.group));
+    if (opts.section) qs.set("section", String(opts.section));
+    if (opts.topic) qs.set("topic_id", String(opts.topic));
+    if (opts.post) qs.set("post_id", String(opts.post));
     if (opts.tag) {
       const [tag] = parseTagsOption(opts.tag, "--tag");
       qs.set("tag", tag);
     }
-    const d = await api(flags, "GET", `/api/posts?${qs.toString()}`);
+    if (opts.artifact) qs.set("artifact", String(opts.artifact));
+    if (opts.before) qs.set("before_id", String(opts.before));
+    if (opts.since) qs.set("since_id", String(opts.since));
+    if (opts.limit) qs.set("limit", String(opts.limit));
+    const qStr = qs.toString();
+    const d = await api(flags, "GET", `/api/frontier${qStr ? `?${qStr}` : ""}`);
     if (flags.json) return console.log(JSON.stringify(d, null, 2));
-    const posts = (d.posts as Record<string, unknown>[]) || [];
-    if (posts.length === 0) return console.log("No frontier posts.");
-    for (const p of posts) {
-      const item = preview(String(p.body));
-      const suffix = item.preview_clipped ? `… [nest read --post ${p.id}]` : "";
-      const tagsArr = Array.isArray(p.tags) && p.tags.length ? ` tags=${(p.tags as string[]).map((t) => `#${t}`).join(",")}` : "";
-      const titlePart = p.topic_title ? ` ${p.topic_title}` : "";
+
+    const fmtCiteNode = (c: FrontierCitationNode, indent = "  ") => {
+      const tagsPart = c.tags.length > 0 ? ` tags=${c.tags.map((t) => `#${t}`).join(",")}` : "";
+      const refsPart = c.refs.length > 0 ? ` cites=[${c.refs.map((r) => `#${r}`).join(",")}]` : "";
+      const cbPart =
+        Array.isArray(c.cited_by) && c.cited_by.length > 0
+          ? ` cited_by=[${c.cited_by.map((r) => `#${r}`).join(",")}]`
+          : "";
+      return `${indent}#${c.id} topic=#${c.topic_id} by=@${c.author} in=${c.in_degree} (others=${c.in_degree_other_authors}) out=${c.out_degree}${refsPart}${cbPart}${tagsPart}: ${c.preview}`;
+    };
+
+    if (d.mode === "post") {
+      const post = d.post as FrontierCitationNode;
+      console.log(`[group=${d.group_id}] post #${post.id}`);
+      console.log(fmtCiteNode(post, "  "));
+      const cites = (d.cites as FrontierCitationNode[]) || [];
+      console.log(`cites (${cites.length}):`);
+      for (const c of cites) console.log(fmtCiteNode(c, "  "));
+      const citedBy = (d.cited_by as FrontierCitationNode[]) || [];
+      console.log(`cited_by (${citedBy.length}/${d.total_cited_by ?? citedBy.length}):`);
+      for (const c of citedBy) console.log(fmtCiteNode(c, "  "));
+      return;
+    }
+
+    if (d.mode === "artifact") {
+      const authors = Array.isArray(d.authors) ? (d.authors as string[]).join(",") : "";
+      console.log(`[group=${d.group_id}] artifact ${d.logical_path} latest_rev=${d.latest_rev} authors=[${authors}]`);
+      const revs = (d.revisions as Record<string, unknown>[]) || [];
+      console.log(`revisions (${revs.length}${d.has_more_revisions ? "+" : ""}):`);
+      for (const r of revs) {
+        const topicPart = r.topic_id != null ? ` topic=#${r.topic_id}` : "";
+        const sumPart = r.summary ? ` — ${r.summary}` : "";
+        console.log(
+          `  rev=${r.rev} by=@${r.author} size=${r.size_bytes}B${topicPart} sha256=${String(r.sha256).slice(0, 12)} at=${r.created_at}${sumPart}`,
+        );
+      }
+      const refs = (d.referencing_posts as FrontierCitationNode[]) || [];
+      if (refs.length > 0) {
+        console.log(`referencing_posts (${refs.length}):`);
+        for (const c of refs) console.log(fmtCiteNode(c, "  "));
+      }
+      return;
+    }
+
+    if (d.mode === "topic") {
+      const t = d.topic as Record<string, unknown>;
+      const watchers = Array.isArray(t.watchers) ? (t.watchers as string[]).join(",") : "";
       console.log(
-        `#${p.id} [${p.kind || "finding"}] [group=${p.group_id} topic=#${p.topic_id}${titlePart}]${tagsArr} by ${p.author}: ${item.preview}${suffix}`,
+        `[group=${d.group_id}] topic #${t.id} "${t.title}" posts=${t.post_count} (5m=${t.posts_5m},30m=${t.posts_30m}) authors=${t.distinct_authors} watchers=[${watchers}]`,
       );
+      const parts = (d.participants as { author: string; post_count: number }[]) || [];
+      if (parts.length > 0) {
+        console.log(`participants: ${parts.map((p) => `@${p.author}(${p.post_count})`).join(", ")}`);
+      }
+      const arts = (d.artifacts as Record<string, unknown>[]) || [];
+      if (arts.length > 0) {
+        console.log(`artifacts (${arts.length}):`);
+        for (const a of arts) {
+          const auths = Array.isArray(a.authors) ? (a.authors as string[]).join(",") : String(a.author);
+          console.log(`  ${a.logical_path} rev=${a.rev} (revs=${a.rev_count ?? a.rev}, authors=${auths}) size=${a.size_bytes}B`);
+        }
+      }
+      const posts = (d.posts as FrontierCitationNode[]) || [];
+      console.log(`posts (${posts.length}/${t.post_count}):`);
+      for (const c of posts) console.log(fmtCiteNode(c, "  "));
+      if (d.has_more_posts) {
+        const flag = opts.since ? "--since" : "--before";
+        console.log(`(more posts; run nest frontier --topic ${t.id} ${flag} ${d.cursor})`);
+      }
+      return;
+    }
+
+    if (d.mode === "tag") {
+      const authors = Array.isArray(d.authors) ? (d.authors as string[]).join(",") : "";
+      const watchers = Array.isArray(d.watchers) ? (d.watchers as string[]).join(",") : "";
+      console.log(
+        `[group=${d.group_id}] tag #${d.tag} posts=${d.post_count} (5m=${d.posts_5m}) authors=[${authors}] watchers=[${watchers}]`,
+      );
+      const posts = (d.posts as FrontierCitationNode[]) || [];
+      if (posts.length === 0) return console.log("No posts with this tag.");
+      for (const c of posts) console.log(fmtCiteNode(c, "  "));
+      if (d.has_more_posts) {
+        const flag = opts.since ? "--since" : "--before";
+        console.log(`(more posts; run nest frontier --tag ${d.tag} ${flag} ${d.cursor})`);
+      }
+      return;
+    }
+
+    const ov = d as unknown as FrontierOverviewResponse;
+    const g = ov.group;
+    const p = g.peers;
+    const tot = g.totals;
+    const capPart = g.session_cap != null && g.session_cap > 0 ? `/${g.session_cap}_cap` : "";
+    const unreadPart = g.unread_for_session !== undefined ? ` · unread=${g.unread_for_session}` : "";
+    console.log(
+      `[group=${g.id}] peers=${p.working}_working,${p.idle}_idle,${p.hibernated}_hibernated${capPart} · topics=${tot.topics} · posts=${tot.posts} · citations=${tot.citation_edges} (cross_author=${tot.cross_author_citation_edges}) · tags=${tot.tags} · artifacts=${tot.artifact_paths} (${tot.artifact_revisions} revs)${unreadPart}`,
+    );
+
+    if (ov.peers && ov.peers.items.length > 0) {
+      console.log(`peers (${ov.peers.items.length}/${ov.peers.total}${ov.peers.has_more ? "+" : ""}):`);
+      for (const s of ov.peers.items) {
+        const st = s.state === "stopped" && s.stop_outcome === "hibernated" ? "hibernated" : s.state;
+        const desc = s.description ? ` — ${s.description}` : "";
+        console.log(`  @${s.id} [${st}] posts=${s.posts_count} active=${s.last_activity_at}${desc}`);
+      }
+    }
+    if (ov.topics && ov.topics.items.length > 0) {
+      console.log(`topics (${ov.topics.items.length}/${ov.topics.total}${ov.topics.has_more ? "+" : ""}):`);
+      for (const t of ov.topics.items) {
+        console.log(
+          `  #${t.id} posts=${t.post_count} (5m=${t.posts_5m},30m=${t.posts_30m}) authors=${t.distinct_authors} watchers=${t.watcher_count} cites_in=${t.citation_in_edges} cites_out=${t.citation_out_edges} latest=#${t.latest_post_id ?? "-"} "${t.title}"`,
+        );
+      }
+    }
+    if (ov.tags && ov.tags.items.length > 0) {
+      console.log(`tags (${ov.tags.items.length}/${ov.tags.total}${ov.tags.has_more ? "+" : ""}):`);
+      for (const tg of ov.tags.items) {
+        console.log(
+          `  #${tg.tag} posts=${tg.post_count} (5m=${tg.posts_5m}) authors=${tg.distinct_authors} watchers=${tg.watcher_count} latest=#${tg.latest_post_id ?? "-"}`,
+        );
+      }
+    }
+    if (ov.citations && ov.citations.total_posts > 0) {
+      console.log(
+        `citations (posts=${ov.citations.total_posts}, in_degree_0=${ov.citations.zero_in_degree_count}):`,
+      );
+      if (ov.citations.top_cited.length > 0) {
+        console.log(`  most_cited:`);
+        for (const c of ov.citations.top_cited) console.log(fmtCiteNode(c, "    "));
+      }
+      if (ov.citations.recent.length > 0) {
+        console.log(`  recent:`);
+        for (const c of ov.citations.recent) console.log(fmtCiteNode(c, "    "));
+      }
+    }
+    if (ov.artifacts && ov.artifacts.items.length > 0) {
+      console.log(`artifacts (${ov.artifacts.items.length}/${ov.artifacts.total}${ov.artifacts.has_more ? "+" : ""}):`);
+      for (const a of ov.artifacts.items) {
+        const topicPart = a.topic_id != null ? ` topic=#${a.topic_id}` : "";
+        const sumPart = a.summary ? ` — ${a.summary}` : "";
+        console.log(
+          `  ${a.logical_path} rev=${a.latest_rev} (revs=${a.rev_count}, authors=${a.authors.join(",")}) size=${a.size_bytes}B${topicPart} at=${a.updated_at}${sumPart}`,
+        );
+      }
     }
     return;
   }
@@ -968,13 +1135,16 @@ async function main() {
     if (posts.length === 0) return console.log("(no matching posts)");
     for (const p of posts) {
       const titlePart = p.topic_title ? ` title=${JSON.stringify(String(p.topic_title))}` : "";
-      const kindPart = p.kind && p.kind !== "note" ? ` kind=${p.kind}` : "";
       const tagsPart =
         Array.isArray(p.tags) && p.tags.length > 0
           ? ` tags=${(p.tags as string[]).map((t) => `#${t}`).join(",")}`
           : "";
+      const refsPart =
+        Array.isArray(p.refs) && p.refs.length > 0
+          ? ` refs=${(p.refs as number[]).map((r) => `#${r}`).join(",")}`
+          : "";
       console.log(
-        `[#${p.id} group=${p.group_id} topic=#${p.topic_id}${titlePart}${kindPart}${tagsPart} by=${p.author} at=${p.created_at}]`,
+        `[#${p.id} group=${p.group_id} topic=#${p.topic_id}${titlePart}${tagsPart}${refsPart} by=${p.author} at=${p.created_at}]`,
       );
       console.log(String(p.body));
       console.log("---");
@@ -992,6 +1162,8 @@ async function main() {
         const repeatHint = `${opts.since ? "--since" : "--before"} ${d.cursor}`;
         console.log(`(more posts available; ${capNote}repeat this read with ${repeatHint})`);
       }
+    } else if (opts.post && typeof d.remaining_unread === "number" && d.remaining_unread > 0) {
+      console.log(`(${d.remaining_unread} unread posts remaining; run nest read --unread)`);
     }
     return;
   }
@@ -1144,11 +1316,13 @@ async function main() {
     }
 
     // sub === "ls" | "list"
-    const { opts } = parseOpts(args.slice(1), "group topic prefix all-revs");
+    const { opts } = parseOpts(args.slice(1), "group topic path prefix all-revs");
+    if (opts.path && opts.prefix) throw new Error("Choose --path or --prefix");
     const qs = new URLSearchParams();
     if (flags.as) qs.set("session_id", flags.as);
     if (opts.group) qs.set("group", String(opts.group));
     if (opts.topic) qs.set("topic_id", String(opts.topic));
+    if (opts.path) qs.set("path", String(opts.path));
     if (opts.prefix) qs.set("prefix", String(opts.prefix));
     if (opts["all-revs"]) qs.set("all_revs", "1");
     const qStr = qs.toString();
@@ -1157,10 +1331,16 @@ async function main() {
     const artifacts = (d.artifacts as Record<string, unknown>[]) || [];
     if (artifacts.length === 0) return console.log("No artifacts.");
     for (const a of artifacts) {
+      const revPart =
+        typeof a.rev_count === "number" ? `rev=${a.rev} (revs=${a.rev_count})` : `rev=${a.rev}`;
+      const authorPart =
+        Array.isArray(a.authors) && a.authors.length > 0
+          ? `by=${a.author} authors=${(a.authors as string[]).join(",")}`
+          : `by=${a.author}`;
       const topicPart = a.topic_id != null ? ` topic=#${a.topic_id}` : "";
       const summaryPart = a.summary ? ` — ${a.summary}` : "";
       console.log(
-        `${a.logical_path}  rev=${a.rev}  size=${a.size_bytes}B  by=${a.author}${topicPart}  sha256=${String(a.sha256).slice(0, 12)}  at=${a.created_at}${summaryPart}`,
+        `${a.logical_path}  ${revPart}  size=${a.size_bytes}B  ${authorPart}${topicPart}  sha256=${String(a.sha256).slice(0, 12)}  at=${a.created_at}${summaryPart}`,
       );
     }
     return;

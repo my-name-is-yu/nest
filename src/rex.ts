@@ -28,6 +28,7 @@ export interface RexExecResult {
 
 export interface RexRunner {
   execSync(args: string[], opts?: { timeout?: number; input?: string }): RexExecResult;
+  execAsync?(args: string[], opts?: { timeout?: number; input?: string }): Promise<RexExecResult>;
   spawnEvents(args: string[]): ChildProcess;
 }
 
@@ -96,6 +97,57 @@ const defaultRunner: RexRunner = {
       error: res.error?.message,
     };
   },
+  execAsync(args, opts) {
+    return new Promise<RexExecResult>((resolve) => {
+      const timeoutMs = opts?.timeout ?? 10000;
+      let settled = false;
+      let timedOut = false;
+      let killTimer: ReturnType<typeof setTimeout> | null = null;
+      const outChunks: Buffer[] = [];
+      const errChunks: Buffer[] = [];
+
+      const child = spawn("rex", args, { stdio: ["pipe", "pipe", "pipe"] });
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill("SIGTERM");
+        } catch {}
+        killTimer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+        }, 500);
+      }, timeoutMs);
+
+      const finish = (status: number, error?: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (killTimer) clearTimeout(killTimer);
+        resolve({
+          status,
+          stdout: Buffer.concat(outChunks).toString("utf8"),
+          stderr: Buffer.concat(errChunks).toString("utf8"),
+          ...(timedOut ? { timedOut: true } : {}),
+          ...(error ? { error } : {}),
+        });
+      };
+
+      child.stdout?.on("data", (c: Buffer) => outChunks.push(Buffer.from(c)));
+      child.stderr?.on("data", (c: Buffer) => errChunks.push(Buffer.from(c)));
+      child.on("error", (err) => finish(1, err.message));
+      child.on("close", (code) => finish(timedOut ? 1 : (code ?? 1)));
+
+      if (child.stdin) {
+        child.stdin.on("error", () => {});
+        if (opts?.input !== undefined) {
+          child.stdin.end(opts.input, "utf8");
+        } else {
+          child.stdin.end();
+        }
+      }
+    });
+  },
   spawnEvents(args) {
     return spawn("rex", args, { stdio: ["ignore", "pipe", "pipe"] });
   },
@@ -161,14 +213,27 @@ function readTailUtf8(filePath: string, maxBytes = 131072): string | null {
 }
 
 export class RexRuntime {
-  public cloudIdleDebounceMs = 4500;
+  public cloudIdleDebounceMs = 8000;
+  public cloudPostIdleSettleMs = 3000;
   private available = false;
   private globalEventsProcs = new Map<string, ChildProcess>();
   private sessionWatchers = new Map<string, ChildProcess>();
   private reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private lastSentAt = new Map<string, number>();
   private lastDeliverSubmitAt = new Map<string, number>();
+  private lastNonLocalIdleAt = new Map<string, number>();
+  private postIdleSettleTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private idleDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private pendingCloudConfirm = new Map<
+    string,
+    {
+      sessionId: string;
+      groupId: string;
+      ids: number[];
+      preEpoch: number;
+      preUpdatedAt: string | null;
+    }
+  >();
   private unconfirmedWakeBlocks = new Set<string>();
   private blockStatusEpoch = new Map<string, number>();
   private pendingCloudHistory = new Map<
@@ -236,6 +301,26 @@ export class RexRuntime {
         stderr: `Host "${hostName}" is not registered (refusing fallback to local)`,
         error: "unregistered_host",
       };
+    }
+    return this.runner.execSync(resolved, opts);
+  }
+
+  private async execHostAsync(
+    hostName: string,
+    args: string[],
+    opts?: { timeout?: number; input?: string },
+  ): Promise<RexExecResult> {
+    const resolved = this.hostArgs(hostName, args);
+    if (!resolved) {
+      return {
+        status: 1,
+        stdout: "",
+        stderr: `Host "${hostName}" is not registered (refusing fallback to local)`,
+        error: "unregistered_host",
+      };
+    }
+    if (this.runner.execAsync) {
+      return await this.runner.execAsync(resolved, opts);
     }
     return this.runner.execSync(resolved, opts);
   }
@@ -323,6 +408,43 @@ export class RexRuntime {
     }
   }
 
+  private clearPostIdleSettle(blockId: string): void {
+    const existing = this.postIdleSettleTimers.get(blockId);
+    if (existing) {
+      clearTimeout(existing);
+      this.postIdleSettleTimers.delete(blockId);
+    }
+  }
+
+  private schedulePostIdleSettle(blockId: string, delayMs: number): void {
+    if (this.stopped || this.postIdleSettleTimers.has(blockId)) return;
+    const timer = setTimeout(() => {
+      this.postIdleSettleTimers.delete(blockId);
+      if (!this.stopped) this.cb.onActivityReady();
+    }, Math.max(10, delayMs));
+    this.postIdleSettleTimers.set(blockId, timer);
+  }
+
+  private confirmPendingCloudDelivery(blockId: string): void {
+    const pending = this.pendingCloudConfirm.get(blockId);
+    if (!pending) return;
+    this.pendingCloudConfirm.delete(blockId);
+    this.store.completeDeliveries(pending.ids, pending.groupId);
+  }
+
+  private releasePendingCloudDeliveryOnStop(blockId: string | null | undefined, reason: string): void {
+    if (!blockId) return;
+    const pending = this.pendingCloudConfirm.get(blockId);
+    if (!pending) return;
+    this.pendingCloudConfirm.delete(blockId);
+    const grp = this.store.getGroup(pending.groupId);
+    if (grp?.stopped) {
+      this.store.cancelDeliveries(pending.ids, reason);
+    } else {
+      this.store.requeueOrFailDeliveries(pending.ids, reason, false);
+    }
+  }
+
   private isNonLocalSession(session: SessionRecord): boolean {
     const envCfg = this.environments.resolve(session.environment);
     return Boolean(envCfg && envCfg.kind !== "local");
@@ -339,47 +461,91 @@ export class RexRuntime {
     const timer = setTimeout(() => {
       this.idleDebounceTimers.delete(blockId);
       if (this.stopped) return;
-      const cur = this.store.getSession(sessionId);
-      if (!cur || cur.rex_block_id !== blockId || cur.state !== "working") return;
-      const proc = this.getBlockProcess(rexSessionId, blockId, hostName);
-      if (proc.status === "exited" || proc.status === "not_found") {
-        this.recordExit(cur);
-        return;
-      }
-      const st = this.getBlockProgramStatus(rexSessionId, blockId, hostName);
-      if (st.state === "idle") {
-        const quotaReason = this.terminalQuota(cur, st.rawState, st.msg, st.kind);
-        if (quotaReason) {
-          this.cb.onStateChange(cur.id, "blocked", "rex_osc7501", {
-            blockedKind: "quota",
-            stateReason: quotaReason,
-          });
-          this.cb.onSessionBlocked(cur.id, quotaReason, "quota");
-        } else {
-          const errReason =
-            st.rawState === "error" || st.rawState === "failed" ? st.msg || st.rawState : null;
-          this.cb.onStateChange(cur.id, "idle", "rex_osc7501", {
-            blockedKind: null,
-            stateReason: errReason,
-          });
+      void (async () => {
+        const cur = this.store.getSession(sessionId);
+        if (!cur || cur.rex_block_id !== blockId || cur.state !== "working") return;
+        const proc = await this.getBlockProcessAsync(rexSessionId, blockId, hostName);
+        if (this.stopped) return;
+        if (proc.status === "exited" || proc.status === "not_found") {
+          this.recordExit(cur);
+          return;
         }
-        if (this.pendingCloudHistory.has(cur.id)) {
-          void this.tryCaptureCodexCloudNativeId(cur.id);
+        const st = await this.getBlockProgramStatusAsync(rexSessionId, blockId, hostName);
+        if (this.stopped) return;
+        if (st.state === "working") {
+          this.confirmPendingCloudDelivery(blockId);
+          return;
         }
-        this.cb.onActivityReady();
-      } else if (st.state === "blocked") {
-        const cfg = this.harnesses.get(cur.harness);
-        const kind = this.classifyBlockedKind(st.kind, st.msg, cfg);
-        const reason = st.msg || st.kind || "blocked";
-        this.cb.onStateChange(cur.id, "blocked", "rex_osc7501", {
-          blockedKind: kind,
-          stateReason: reason,
-        });
-        this.cb.onSessionBlocked(cur.id, reason, kind);
-        if (kind !== "permission" && kind !== "question" && kind !== "auth") {
+        if (st.state === "idle") {
+          const pending = this.pendingCloudConfirm.get(blockId);
+          if (pending) {
+            const curEpoch = this.blockStatusEpoch.get(blockId) ?? 0;
+            const turnAccepted =
+              st.rawState === "error" ||
+              st.rawState === "failed" ||
+              (pending.preUpdatedAt !== null
+                ? st.updatedAt !== null && st.updatedAt !== pending.preUpdatedAt
+                : curEpoch > pending.preEpoch);
+            if (!turnAccepted) {
+              this.pendingCloudConfirm.delete(blockId);
+              await this.execHostAsync(
+                hostName,
+                ["send-key", "-s", rexSessionId, "-b", blockId, "ctrl+u"],
+                { timeout: 3000 },
+              );
+              this.store.requeueOrFailDeliveries(
+                pending.ids,
+                "Cloud TUI did not accept submit within debounce window; cleared prompt and requeued",
+                false,
+              );
+              this.lastNonLocalIdleAt.delete(blockId);
+              this.cb.onStateChange(cur.id, "idle", "rex_osc7501", {
+                blockedKind: null,
+                stateReason: null,
+              });
+              this.cb.onActivityReady();
+              return;
+            }
+            this.confirmPendingCloudDelivery(blockId);
+          }
+
+          const quotaReason = this.terminalQuota(cur, st.rawState, st.msg, st.kind);
+          if (quotaReason) {
+            this.cb.onStateChange(cur.id, "blocked", "rex_osc7501", {
+              blockedKind: "quota",
+              stateReason: quotaReason,
+            });
+            this.cb.onSessionBlocked(cur.id, quotaReason, "quota");
+          } else {
+            const errReason =
+              st.rawState === "error" || st.rawState === "failed" ? st.msg || st.rawState : null;
+            if (this.isNonLocalSession(cur)) {
+              this.lastNonLocalIdleAt.set(blockId, Date.now());
+            }
+            this.cb.onStateChange(cur.id, "idle", "rex_osc7501", {
+              blockedKind: null,
+              stateReason: errReason,
+            });
+          }
+          if (this.pendingCloudHistory.has(cur.id)) {
+            void this.tryCaptureCodexCloudNativeId(cur.id);
+          }
           this.cb.onActivityReady();
+        } else if (st.state === "blocked") {
+          this.confirmPendingCloudDelivery(blockId);
+          const cfg = this.harnesses.get(cur.harness);
+          const kind = this.classifyBlockedKind(st.kind, st.msg, cfg);
+          const reason = st.msg || st.kind || "blocked";
+          this.cb.onStateChange(cur.id, "blocked", "rex_osc7501", {
+            blockedKind: kind,
+            stateReason: reason,
+          });
+          this.cb.onSessionBlocked(cur.id, reason, kind);
+          if (kind !== "permission" && kind !== "question" && kind !== "auth") {
+            this.cb.onActivityReady();
+          }
         }
-      }
+      })();
     }, Math.max(10, delayMs));
     this.idleDebounceTimers.set(blockId, timer);
   }
@@ -388,7 +554,11 @@ export class RexRuntime {
     this.stopped = true;
     for (const [, t] of this.idleDebounceTimers) clearTimeout(t);
     this.idleDebounceTimers.clear();
+    for (const [, t] of this.postIdleSettleTimers) clearTimeout(t);
+    this.postIdleSettleTimers.clear();
     this.lastDeliverSubmitAt.clear();
+    this.lastNonLocalIdleAt.clear();
+    this.pendingCloudConfirm.clear();
     for (const t of this.cloudCaptureTimers) clearTimeout(t);
     this.cloudCaptureTimers.clear();
     this.pendingCloudHistory.clear();
@@ -713,6 +883,7 @@ export class RexRuntime {
           }
           if (mapped === "blocked") {
             this.clearIdleDebounce(blockId);
+            this.confirmPendingCloudDelivery(blockId);
             const kind = this.classifyBlockedKind(recKind, recMsg, cfg);
             const reason = recMsg || recKind || "blocked";
             this.cb.onStateChange(session.id, "blocked", "rex_osc7501", {
@@ -729,6 +900,7 @@ export class RexRuntime {
             const quotaReason = this.terminalQuota(session, rawSt, recMsg, recKind);
             if (quotaReason) {
               this.clearIdleDebounce(blockId);
+              this.confirmPendingCloudDelivery(blockId);
               this.cb.onStateChange(session.id, "blocked", "rex_osc7501", {
                 blockedKind: "quota",
                 stateReason: quotaReason,
@@ -736,6 +908,7 @@ export class RexRuntime {
               this.cb.onSessionBlocked(session.id, quotaReason, "quota");
               this.cb.onActivityReady();
             } else {
+              const isNonLocal = this.isNonLocalSession(session);
               const submitAt = this.lastDeliverSubmitAt.get(blockId) ?? 0;
               const elapsedSinceSubmit = Date.now() - submitAt;
               if (
@@ -746,7 +919,7 @@ export class RexRuntime {
                 this.cloudIdleDebounceMs > 0 &&
                 elapsedSinceSubmit >= 0 &&
                 elapsedSinceSubmit < this.cloudIdleDebounceMs &&
-                this.isNonLocalSession(session)
+                isNonLocal
               ) {
                 this.scheduleCloudIdleRecheck(
                   session.id,
@@ -758,6 +931,10 @@ export class RexRuntime {
                 return;
               }
               this.clearIdleDebounce(blockId);
+              this.confirmPendingCloudDelivery(blockId);
+              if (isNonLocal && prev === "working") {
+                this.lastNonLocalIdleAt.set(blockId, Date.now());
+              }
               const errReason =
                 rawSt === "error" || rawSt === "failed" ? recMsg || rawSt : null;
               this.cb.onStateChange(session.id, "idle", "rex_osc7501", {
@@ -771,6 +948,7 @@ export class RexRuntime {
             }
           } else {
             this.clearIdleDebounce(blockId);
+            this.confirmPendingCloudDelivery(blockId);
             this.cb.onStateChange(session.id, mapped, "rex_osc7501", {
               blockedKind: null,
               stateReason: null,
@@ -783,12 +961,21 @@ export class RexRuntime {
 
     if (innerType === "block_closed" || eventKind.includes("child_exited") || eventKind.includes("exited") || "exit_code" in eventData) {
       this.clearIdleDebounce(blockId);
+      this.clearPostIdleSettle(blockId);
       this.lastDeliverSubmitAt.delete(blockId);
+      this.lastNonLocalIdleAt.delete(blockId);
       this.recordExit(session, eventData.exit_code);
     }
   }
 
   private recordExit(session: SessionRecord, exitCode: unknown = null): void {
+    if (session.rex_block_id) {
+      this.clearPostIdleSettle(session.rex_block_id);
+      this.releasePendingCloudDeliveryOnStop(
+        session.rex_block_id,
+        "Rex block exited before Cloud turn confirmation",
+      );
+    }
     if (session.state === "retired" || session.state === "stopped") return;
     const envCfg = this.environments.resolve(session.environment);
     const isNonLocalEnv = Boolean(envCfg && envCfg.kind !== "local");
@@ -910,10 +1097,9 @@ export class RexRuntime {
     }
   }
 
-  getBlockProgramStatus(
-    rexSessionId: string,
-    rexBlockId: string,
-    hostName = "local",
+  private parseBlockProgramStatusResult(
+    r: RexExecResult,
+    hostName: string,
   ): {
     status: "ok" | "not_found" | "error";
     exists: boolean;
@@ -925,11 +1111,6 @@ export class RexRuntime {
     updatedAt: string | null;
     error?: string;
   } {
-    const r = this.execHost(
-      hostName,
-      ["block", "call", "-s", rexSessionId, "-b", rexBlockId, "program_status", "{}"],
-      { timeout: 5000 },
-    );
     if (r.status !== 0) {
       if (this.isNotFoundError(r)) {
         return {
@@ -1016,12 +1197,33 @@ export class RexRuntime {
     }
   }
 
-  getBlockProcess(rexSessionId: string, rexBlockId: string, hostName = "local"): RexBlockProcessInfo {
+  getBlockProgramStatus(
+    rexSessionId: string,
+    rexBlockId: string,
+    hostName = "local",
+  ) {
     const r = this.execHost(
       hostName,
-      ["block", "call", "-s", rexSessionId, "-b", rexBlockId, "process", "{}"],
+      ["block", "call", "-s", rexSessionId, "-b", rexBlockId, "program_status", "{}"],
       { timeout: 5000 },
     );
+    return this.parseBlockProgramStatusResult(r, hostName);
+  }
+
+  private async getBlockProgramStatusAsync(
+    rexSessionId: string,
+    rexBlockId: string,
+    hostName = "local",
+  ) {
+    const r = await this.execHostAsync(
+      hostName,
+      ["block", "call", "-s", rexSessionId, "-b", rexBlockId, "program_status", "{}"],
+      { timeout: 5000 },
+    );
+    return this.parseBlockProgramStatusResult(r, hostName);
+  }
+
+  private parseBlockProcessResult(r: RexExecResult, hostName: string): RexBlockProcessInfo {
     if (r.status !== 0) {
       if (this.isNotFoundError(r)) {
         return { status: "not_found", exists: false, alive: false, fgName: null, cwd: "" };
@@ -1077,8 +1279,44 @@ export class RexRuntime {
     }
   }
 
+  getBlockProcess(rexSessionId: string, rexBlockId: string, hostName = "local"): RexBlockProcessInfo {
+    const r = this.execHost(
+      hostName,
+      ["block", "call", "-s", rexSessionId, "-b", rexBlockId, "process", "{}"],
+      { timeout: 5000 },
+    );
+    return this.parseBlockProcessResult(r, hostName);
+  }
+
+  private async getBlockProcessAsync(
+    rexSessionId: string,
+    rexBlockId: string,
+    hostName = "local",
+  ): Promise<RexBlockProcessInfo> {
+    const r = await this.execHostAsync(
+      hostName,
+      ["block", "call", "-s", rexSessionId, "-b", rexBlockId, "process", "{}"],
+      { timeout: 5000 },
+    );
+    return this.parseBlockProcessResult(r, hostName);
+  }
+
   captureTail(rexSessionId: string, rexBlockId: string, maxLines = 25, hostName = "local"): string {
     const r = this.execHost(hostName, ["capture", "-s", rexSessionId, "-b", rexBlockId], {
+      timeout: 5000,
+    });
+    if (r.status !== 0 || !r.stdout) return "";
+    const lines = r.stdout.split(/\r?\n/);
+    return lines.slice(-maxLines).join("\n");
+  }
+
+  private async captureTailAsync(
+    rexSessionId: string,
+    rexBlockId: string,
+    maxLines = 25,
+    hostName = "local",
+  ): Promise<string> {
+    const r = await this.execHostAsync(hostName, ["capture", "-s", rexSessionId, "-b", rexBlockId], {
       timeout: 5000,
     });
     if (r.status !== 0 || !r.stdout) return "";
@@ -1151,7 +1389,7 @@ export class RexRuntime {
       throw new Error("Cannot safely paste long Codex prompt");
     }
     // Pipe via stdin so prompts with leading dashes or long text never collide with CLI flags
-    const sRes = this.execHost(hostName, ["send", "-s", rexSessionId, "-b", rexBlockId], {
+    const sRes = await this.execHostAsync(hostName, ["send", "-s", rexSessionId, "-b", rexBlockId], {
       timeout: 5000,
       input: framed ? "\x1b[200~" + singleLine + "\x1b[201~" : singleLine,
     });
@@ -1169,7 +1407,7 @@ export class RexRuntime {
     // transitions cleanly to idle without getting overwritten afterward.
     opts?.onBeforeSubmit?.();
 
-    const keyRes = this.execHost(
+    const keyRes = await this.execHostAsync(
       hostName,
       ["send-key", "-s", rexSessionId, "-b", rexBlockId, submitKey],
       { timeout: 5000 },
@@ -1192,7 +1430,7 @@ export class RexRuntime {
     await Bun.sleep(this.verifySubmitDelayMs);
     opts?.signal?.throwIfAborted();
     const curEpoch = this.blockStatusEpoch.get(rexBlockId) ?? 0;
-    const postSt = this.getBlockProgramStatus(rexSessionId, rexBlockId, hostName);
+    const postSt = await this.getBlockProgramStatusAsync(rexSessionId, rexBlockId, hostName);
     const statusMoved =
       postSt.rawState === "error" || postSt.rawState === "failed" ||
       curEpoch > preEpoch ||
@@ -1201,7 +1439,7 @@ export class RexRuntime {
       postSt.rawState === "blocked";
 
     if (!framed && !statusMoved && (postSt.rawState === "idle" || postSt.rawState === "done")) {
-      const retryRes = this.execHost(
+      const retryRes = await this.execHostAsync(
         hostName,
         ["send-key", "-s", rexSessionId, "-b", rexBlockId, submitKey],
         { timeout: 5000 },
@@ -1703,8 +1941,13 @@ export class RexRuntime {
   }
 
   async deliver(
-    session: SessionRecord, line: string, retryQuota = false, signal?: AbortSignal, explicitResume = false,
+    session: SessionRecord,
+    line: string,
+    retryQuota = false,
+    signal?: AbortSignal,
+    explicitResume = false,
     workingDeliveryOverride?: "send" | "defer",
+    deliveryIds?: number[],
   ): Promise<DeliverResult> {
     if (session.state === "blocked" && session.blocked_kind === "quota" && !retryQuota) {
       return { status: "deferred", reason: "Waiting for quota recovery" };
@@ -1733,7 +1976,7 @@ export class RexRuntime {
 
     const hasIds = Boolean(session.rex_session_id && session.rex_block_id);
     const proc: RexBlockProcessInfo = hasIds
-      ? this.getBlockProcess(session.rex_session_id!, session.rex_block_id!, hostName)
+      ? await this.getBlockProcessAsync(session.rex_session_id!, session.rex_block_id!, hostName)
       : { status: "not_found", exists: false, alive: false, fgName: null, cwd: "" };
 
     if (hasIds && proc.status === "error") {
@@ -1809,7 +2052,30 @@ export class RexRuntime {
     const rbid = session.rex_block_id!;
     this.watchSession(rsid, hostName);
 
-    const st = this.getBlockProgramStatus(rsid, rbid, hostName);
+    if (this.pendingCloudConfirm.has(rbid)) {
+      return {
+        status: "deferred",
+        reason: "Awaiting Cloud turn confirmation for prior delivery",
+      };
+    }
+
+    const isNonLocal = this.isNonLocalSession(session);
+    if (isNonLocal && !explicitResume && this.cloudPostIdleSettleMs > 0) {
+      const idleAt = this.lastNonLocalIdleAt.get(rbid) ?? 0;
+      if (idleAt > 0) {
+        const sinceIdle = Date.now() - idleAt;
+        if (sinceIdle >= 0 && sinceIdle < this.cloudPostIdleSettleMs) {
+          const waitMs = this.cloudPostIdleSettleMs - sinceIdle;
+          this.schedulePostIdleSettle(rbid, waitMs);
+          return {
+            status: "deferred",
+            reason: `Waiting ${waitMs}ms for Cloud post-idle TUI settle`,
+          };
+        }
+      }
+    }
+
+    const st = await this.getBlockProgramStatusAsync(rsid, rbid, hostName);
 
     if (st.rawState === "blocked") {
       const kind = this.classifyBlockedKind(st.kind, st.msg, cfg);
@@ -1840,7 +2106,7 @@ export class RexRuntime {
       };
     }
 
-    const tail = this.captureTail(rsid, rbid, 25, hostName);
+    const tail = await this.captureTailAsync(rsid, rbid, 25, hostName);
     const blockedPat = this.matchBlockedPattern(tail, cfg);
     if (blockedPat) {
       const reason = `Screen matched blocked prompt (${blockedPat})`;
@@ -1878,7 +2144,6 @@ export class RexRuntime {
 
     const submitKey = cfg?.submit_key || "enter";
     const usesOsc = Boolean(st.rawState);
-    const isNonLocal = this.isNonLocalSession(session);
     const preEpoch = this.blockStatusEpoch.get(rbid) ?? 0;
     const prevState = session.state;
     const prevBlockedKind = session.blocked_kind;
@@ -1934,6 +2199,35 @@ export class RexRuntime {
     if (usesOsc) {
       const eventSawChange = (this.blockStatusEpoch.get(rbid) ?? 0) > preEpoch;
       if (
+        isNonLocal &&
+        this.verifySubmitDelayMs > 0 &&
+        this.cloudIdleDebounceMs > 0 &&
+        !eventSawChange &&
+        !sRes.statusMoved
+      ) {
+        const elapsed = Date.now() - (this.lastDeliverSubmitAt.get(rbid) ?? Date.now());
+        if (deliveryIds && deliveryIds.length > 0) {
+          this.pendingCloudConfirm.set(rbid, {
+            sessionId: session.id,
+            groupId: session.group_id,
+            ids: [...deliveryIds],
+            preEpoch,
+            preUpdatedAt: st.updatedAt,
+          });
+        }
+        this.scheduleCloudIdleRecheck(
+          session.id,
+          rsid,
+          rbid,
+          hostName,
+          this.cloudIdleDebounceMs - elapsed,
+        );
+        if (deliveryIds && deliveryIds.length > 0) {
+          return { status: "delivered", pendingConfirm: true };
+        }
+        return { status: "delivered" };
+      }
+      if (
         !eventSawChange &&
         sRes.statusMoved &&
         sRes.postStatus?.state === "idle" &&
@@ -1954,6 +2248,7 @@ export class RexRuntime {
             this.cloudIdleDebounceMs - elapsed,
           );
         } else {
+          if (isNonLocal) this.lastNonLocalIdleAt.set(rbid, Date.now());
           this.cb.onStateChange(session.id, "idle", "rex_osc7501", {
             blockedKind: null,
             stateReason: null,
@@ -2029,6 +2324,12 @@ export class RexRuntime {
     if (!session.rex_session_id || !session.rex_block_id) {
       return this.preservedOutcomeWithoutBlock(session, isNonLocalEnv);
     }
+    this.clearPostIdleSettle(session.rex_block_id);
+    this.clearIdleDebounce(session.rex_block_id);
+    this.releasePendingCloudDeliveryOnStop(
+      session.rex_block_id,
+      "Session stopped before Cloud turn confirmation",
+    );
     if (!this.available) {
       return { ok: false, outcome: "stop_failed", error: "Rex server is not available" };
     }

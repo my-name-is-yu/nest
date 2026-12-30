@@ -236,6 +236,7 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     expect(names).toContain("nest_register_session");
     expect(names).toContain("nest_post");
     expect(names).toContain("nest_read_posts");
+    expect(names).toContain("nest_frontier");
     expect(names).toContain("nest_search_posts");
     expect(names).not.toContain("nest_spawn_session");
     expect(names).toContain("nest_invite_session");
@@ -247,7 +248,7 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     expect(names).toContain("nest_get_artifact");
     expect(names).toContain("nest_put_artifact");
 
-    expect(names).toHaveLength(22);
+    expect(names).toHaveLength(23);
     for (const name of ["nest_list_subscriptions", "nest_subscribe", "nest_unsubscribe", "nest_emit_event",
       "nest_list_locks", "nest_acquire_lock", "nest_release_lock"]) {
       expect(names).not.toContain(name);
@@ -269,6 +270,7 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
       "nest_get_session",
       "nest_list_topics",
       "nest_read_posts",
+      "nest_frontier",
       "nest_search_posts",
       "nest_list_hosts",
       "nest_list_environments",
@@ -413,7 +415,7 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     expect(postA.structured?.delivered_to).toEqual(["worker-alpha"]);
 
     await env.dispatcher.drainOnce();
-    expect(env.delivered.some((d) => d.sessionId === "worker-alpha" && d.message.includes(`from=${convAId}`))).toBe(true);
+    expect(env.delivered.some((d) => d.sessionId === "worker-alpha" && d.message.includes(`from=@${convAId}`))).toBe(true);
 
     // Conv A session properties: passive, transport=none, standard trust_tier, hashed native_id
     const sessA = env.store.getSession(convAId)!;
@@ -667,25 +669,33 @@ describe("Nest MCP Server & Secure MCP Tunnel Integration", () => {
     const got = await callTool(env, "nest_get_session", { id: "chat-extra" }, meta);
     expect(got.isError).toBe(false);
     expect((got.structured?.session as Record<string, unknown>).state).toBe("working");
-    const post1 = await callTool(env, "nest_post", { title: "Topic One", body: "hello" }, meta);
+    const post1 = await callTool(env, "nest_post", { title: "Topic One", body: "hello", tags: ["arch"] }, meta);
     expect(post1.isError).toBe(false);
     const topicsRes = await callTool(env, "nest_list_topics", { limit: 10 }, meta);
     expect((topicsRes.structured?.topics as unknown[]).length).toBe(1);
-    const external = await callTool(env, "nest_post", { group_id: "design", body: "wireframe" }, meta);
-    expect(external.isError).toBe(false);
-    expect((await callTool(env, "nest_list_topics", {}, meta)).structured?.topics).toHaveLength(1);
-    expect((await callTool(env, "nest_list_topics", { all: true }, meta)).structured?.topics).toHaveLength(2);
-    expect((await callTool(env, "nest_read_posts", { group_id: "design" }, meta)).structured?.posts)
-      .toMatchObject([{ group_id: "design", body: "wireframe", author: "chat-extra" }]);
+    const frontierRes = await callTool(env, "nest_frontier", { limit: 5 }, meta);
+    expect(frontierRes.isError).toBe(false);
+    expect((frontierRes.structured?.group as Record<string, unknown>).id).toBe("default");
+
+    // Registered session in "default" is isolated from "design" / all=true, while unregistered read-only MCP caller can inspect all groups
+    expect((await callTool(env, "nest_post", { group_id: "design", body: "wireframe" }, meta)).isError).toBe(true);
+    const designSeed = env.store.createPost({ author: "human", author_trust_tier: "human", group_id: "design", body: "wireframe" });
+    expect((await callTool(env, "nest_list_topics", { all: true }, meta)).isError).toBe(true);
+    expect((await callTool(env, "nest_read_posts", { group_id: "design" }, meta)).isError).toBe(true);
+    const unregMeta = { "openai/session": "chatgpt-readonly-viewer" };
+    expect((await callTool(env, "nest_list_topics", { all: true }, unregMeta)).structured?.topics).toHaveLength(2);
+    expect((await callTool(env, "nest_read_posts", { group_id: "design" }, unregMeta)).structured?.posts)
+      .toMatchObject([{ group_id: "design", body: "wireframe", author: "human" }]);
     expect((await callTool(env, "nest_search_posts", { query: "wireframe" }, meta)).structured?.posts).toEqual([]);
-    expect((await callTool(env, "nest_search_posts", { all: true, query: "wireframe" }, meta)).structured?.posts).toHaveLength(1);
-    expect((await callTool(env, "nest_read_posts", { all: true, group_id: "design" }, meta)).isError).toBe(true);
+    expect((await callTool(env, "nest_search_posts", { all: true, query: "wireframe" }, unregMeta)).structured?.posts).toHaveLength(1);
+    expect((await callTool(env, "nest_read_posts", { all: true, group_id: "design" }, unregMeta)).isError).toBe(true);
     const grpOne = await callTool(env, "nest_list_groups", { group_id: "default" }, meta);
     expect((grpOne.structured?.group as Record<string, unknown>).id).toBe("default");
-    const post_id = (external.structured?.post as { id: number }).id;
+    const post_id = (post1.structured?.post as { id: number }).id;
     const exact = await callTool(env, "nest_read_posts", { post_id }, meta);
-    expect(exact.structured).toMatchObject({ posts: [external.structured?.post], has_more: false });
-    const missing = await callTool(env, "nest_read_posts", { post_id: post_id + 1 }, meta);
+    expect(exact.structured).toMatchObject({ posts: [post1.structured?.post], has_more: false });
+    expect((await callTool(env, "nest_read_posts", { post_id: designSeed.post.id }, meta)).isError).toBe(true);
+    const missing = await callTool(env, "nest_read_posts", { post_id: designSeed.post.id + 1 }, meta);
     expect(missing.isError).toBe(true);
     expect(JSON.parse(missing.contentText).status).toBe(404);
     for (const args of [{ post_id, limit: 1 }, { post_id, topic_id: 1 }, { post_id: 0 }, { unread: true },

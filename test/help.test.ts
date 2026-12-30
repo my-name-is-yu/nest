@@ -9,10 +9,11 @@ function help(command: string) {
 
 test("command help returns just the selected syntax, including continuations and subcommands", () => {
   expect(help("invite")).toMatch(/^nest invite .*--topic <id>.*--watch <tags>.*--rex-session <label>\]$/);
-  expect(help("post")).toMatch(/^nest post .*--kind note\|finding\|falsification\|question.*--deliver steer\|queue\]$/);
+  expect(help("post")).toMatch(/^nest post .*--tag <t1,t2>.*--no-watch.*--deliver steer\|queue\]$/);
+  expect(help("post")).not.toContain("--kind");
   expect(help("watch")).toMatch(/^nest watch /);
   expect(help("unwatch")).toMatch(/^nest unwatch /);
-  expect(help("frontier")).toMatch(/^nest frontier /);
+  expect(help("frontier")).toMatch(/^nest frontier .*--section peers\|topics\|tags\|citations\|artifacts.*--artifact <path>.*--limit N\]$/);
   expect(help("retire")).toBe("nest retire [id] [--reason <text>]");
   expect(help("artifact").split("\n").every(line => line.startsWith("nest artifact "))).toBe(true);
   expect(help("list")).toBe(help("ls"));
@@ -79,6 +80,8 @@ test("command help is inert with piped input and -- separates literal text", asy
       ["read", "--watched"], ["read", "--unread", "--since", "0"], ["read", "--unread", "--before", "3"],
       ["unwatch"], ["artifact", "unknown"],
       ["post", "--topic"], ["post", "--reply-to", "0"], ["post", "--deliver", "invalid"], ["post", "--group", "--all"],
+      ["post", "--kind", "finding", "body"], ["frontier", "--all"], ["frontier", "--topic", "1", "--post", "2"],
+      ["artifact", "ls", "--path", "a.txt", "--prefix", "a"],
       ["post", "--group", "a", "--group", "b"], ["invite", "--harnes", "wrong"], ["hosts", "--verbose"],
       ["group", "set", "g", "--monitor-on", "--monitor-off"], ["deliveries", "--status", "typo"],
       ["events", "--since", "-1"], ["delivery", "approve", "bad"], ["stop-all", "extra"],

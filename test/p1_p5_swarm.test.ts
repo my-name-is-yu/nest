@@ -344,12 +344,14 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     const objIdx = childPrompt.indexOf("Shared objective: Prove O(n log n) convergence.");
     const bootIdx = childPrompt.indexOf("Bootstrap: curl -fsSL 'https://host.ts.net:8445/cl38-nest/cli/bootstrap?url=https%3A%2F%2Fhost.ts.net%3A8445%2Fcl38-nest' | sh -s -- nest_claim_");
     const helpIdx = childPrompt.indexOf("Every peer is independently responsible for advancing the shared goal.");
-    const peerCtxIdx = childPrompt.indexOf("Peer context (from @lead-low, watching topic=#1 #hyp1 #perf; starting point, not a terminal contract");
+    const peerCtxIdx = childPrompt.indexOf("Peer context (from @lead-low, watching topic=#1 #hyp1 #perf): Falsify claim A");
     expect(objIdx).toBeGreaterThan(0);
     expect(bootIdx).toBeGreaterThan(objIdx);
     expect(helpIdx).toBeGreaterThan(bootIdx);
     expect(peerCtxIdx).toBeGreaterThan(helpIdx);
     expect(childPrompt.toLowerCase()).not.toContain("before closing");
+    expect(childPrompt).not.toContain("--kind");
+    expect(childPrompt).not.toContain("[--all]");
 
     // Verify auto-subscribed watches on invited peer
     const watchesRes = await env.apiReq("GET", "/api/sessions/cloud-peer-1/watches", String(childRes.json.token));
@@ -501,7 +503,7 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
       });
     }
 
-    // 1. Both `nest ls` and `nest --as cloud-node ls` work cleanly under Node.js (group-scoped by default!)
+    // 1. Both `nest ls` and `nest --as cloud-node ls` work cleanly under Node.js (strictly group-isolated!)
     await env.apiReq("POST", "/api/sessions/invite", env.adminToken, {
       id: "unrelated-other-group",
       group_id: "other-grp",
@@ -514,16 +516,25 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     expect(ls1.stdout).toContain("local-watcher");
     expect(ls1.stdout).not.toContain("unrelated-other-group");
 
-    const lsDupAs = await runCloudNest(["--as", "cloud-node", "ls", "--all-groups"]);
-    expect(lsDupAs.status).toBe(0);
-    expect(lsDupAs.stdout).toContain("unrelated-other-group");
+    // Session token attempting `--all-groups` is rejected with 403 (exit code 1)
+    const lsCross = await runCloudNest(["--as", "cloud-node", "ls", "--all-groups"]);
+    expect(lsCross.status).toBe(1);
+    expect(lsCross.stderr).toContain("isolated to their own group");
 
-    // 2. local-watcher creates a topic; cloud-node posts a finding via Node CLI & sees [swarm: ...] telemetry footer
+    // 2. `--kind` is abolished (400 on API, exit 1 on CLI); posts unify on `--tag`
+    expect(
+      (
+        await env.apiReq("POST", "/api/posts", watcherToken, {
+          title: "Rejected Kind",
+          body: "Legacy kind rejected",
+          kind: "question",
+        })
+      ).status,
+    ).toBe(400);
     const rootPost = await env.apiReq("POST", "/api/posts", watcherToken, {
       title: "Convergence Experiments",
       body: "Baseline run ready",
       tags: ["scaling"],
-      kind: "question",
     });
     const topicId = (rootPost.json.topic as { id: number }).id;
 
@@ -600,18 +611,24 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     const mirroredBytes = readFileSync(join(mirrorDir, "runs/exp1/ablation.bin"));
     expect(Buffer.compare(mirroredBytes, binPayload2)).toBe(0);
 
-    // Verify topic watcher (local-watcher, who created topicId!) was woken by rev 1's kind="artifact" post!
+    // Verify topic watcher (local-watcher, who created topicId!) was woken with neutral preview-free notification!
     await env.dispatcher.drainOnce();
     expect(
       env.delivered.some(
-        (d) => d.sessionId === "local-watcher" && d.message.includes("topic.activity") && d.message.includes("[artifact] runs/exp1/ablation.bin"),
+        (d) =>
+          d.sessionId === "local-watcher" &&
+          d.message.includes("topic.activity(topic=#") &&
+          !d.message.includes("runs/exp1/ablation.bin"),
       ),
     ).toBe(true);
 
-    // Verify `nest artifact ls` and `nest artifact get` (both latest rev=2 and historical --rev 1) under Node.js!
+    // Verify `nest artifact ls` (with rev_count, authors, and --path filter) and `nest artifact get` under Node.js!
     const artLs = await runCloudNest(["artifact", "ls", "--prefix", "runs/"]);
     expect(artLs.status).toBe(0);
-    expect(artLs.stdout).toContain("runs/exp1/ablation.bin  rev=2  size=8B");
+    expect(artLs.stdout).toContain("runs/exp1/ablation.bin  rev=2 (revs=2)  size=8B  by=cloud-node authors=cloud-node");
+    const artLsExact = await runCloudNest(["artifact", "ls", "--path", "runs/exp1/ablation.bin"]);
+    expect(artLsExact.status).toBe(0);
+    expect(artLsExact.stdout).toContain("revs=2");
 
     const dlLatest = join(containerTmp, "dl-latest.bin");
     const dlRev1 = join(containerTmp, "dl-rev1.bin");
@@ -620,30 +637,43 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     expect(Buffer.compare(readFileSync(dlLatest), binPayload2)).toBe(0);
     expect(Buffer.compare(readFileSync(dlRev1), binPayload1)).toBe(0);
 
-    // 4. `nest post` with --kind falsification + explicit --tag -> prints [swarm: ...] footer and surfaces in `nest frontier`!
+    // 4. `nest post` with explicit --tag (and #1 citation) -> prints factual [swarm: ...] footer and surfaces in two-level `nest frontier`!
+    expect((await runCloudNest(["post", "bad kind", "--topic", String(topicId), "--kind", "finding"])).status).toBe(1);
+    const rootPostId = (rootPost.json.post as { id: number }).id;
     const postOut = await runCloudNest([
       "post",
-      "Counterexample found on seed 2 with #hits per batch and a_i=#offers",
+      `Counterexample referencing #${rootPostId} on runs/exp1/ablation.bin with #hits per batch and a_i=#offers`,
       "--topic",
       String(topicId),
-      "--kind",
-      "falsification",
       "--tag",
       "scaling",
     ]);
     expect(postOut.status).toBe(0);
     expect(postOut.stdout).toContain("[swarm: peers=2 (");
-    expect(postOut.stdout).toContain("frontier=2]");
+    expect(postOut.stdout).toContain("topics=1 · posts=");
+    expect(postOut.stdout).toContain("artifacts=1]");
+    expect(postOut.stdout).not.toContain("frontier=");
 
-    const frontierOut = await runCloudNest(["frontier", "--tag", "scaling"]);
-    expect(frontierOut.status).toBe(0);
-    expect(frontierOut.stdout).toContain("[falsification]");
-    expect(frontierOut.stdout).toContain("Counterexample found on seed 2");
+    const frontierOverview = await runCloudNest(["frontier", "--limit", "5"]);
+    expect(frontierOverview.status).toBe(0);
+    expect(frontierOverview.stdout).toContain("[group=g-node]");
+    expect(frontierOverview.stdout).toContain("citations=1 (cross_author=1)");
+    expect(frontierOverview.stdout).toContain("runs/exp1/ablation.bin rev=2 (revs=2, authors=cloud-node)");
+
+    const frontierTag = await runCloudNest(["frontier", "--tag", "scaling"]);
+    expect(frontierTag.status).toBe(0);
+    expect(frontierTag.stdout).toContain("tag #scaling posts=2");
+    expect(frontierTag.stdout).toContain("Counterexample referencing");
+
+    const frontierArt = await runCloudNest(["frontier", "--artifact", "runs/exp1/ablation.bin"]);
+    expect(frontierArt.status).toBe(0);
+    expect(frontierArt.stdout).toContain("latest_rev=2 authors=[cloud-node]");
+    expect(frontierArt.stdout).toContain("referencing_posts (2):");
 
     // Prose `#hits` and `a_i=#offers` MUST NOT be extracted as inline tags!
     const hitsFrontier = await runCloudNest(["frontier", "--tag", "hits"]);
     expect(hitsFrontier.status).toBe(0);
-    expect(hitsFrontier.stdout).toContain("No frontier posts.");
+    expect(hitsFrontier.stdout).toContain("No posts with this tag.");
 
     // 5. `nest watch` & `nest unwatch` work via Node CLI; `next`, `wait`, and managed self-`retire` are rejected!
     expect((await runCloudNest(["watch", "--tag", "hyp1,hyp2"])).status).toBe(0);
@@ -697,7 +727,6 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     await env.apiReq("POST", "/api/posts", tA, {
       title: "Ablation 2",
       body: "Ablation 2 improved loss by 4% with #hits per batch and a_i=#offers",
-      kind: "finding",
     });
     env.store.updateSession("peer-a", { state: "idle" });
     await env.dispatcher.drainOnce();
@@ -746,7 +775,12 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
         },
       },
     });
-    Object.assign(disp.rex, { submitDelayMs: 0, verifySubmitDelayMs: 0, cloudIdleDebounceMs: 80 });
+    Object.assign(disp.rex, {
+      submitDelayMs: 0,
+      verifySubmitDelayMs: 0,
+      cloudIdleDebounceMs: 80,
+      cloudPostIdleSettleMs: 0,
+    });
     await disp.start();
     cleanupCallbacks.push(() => {
       disp.stop();
@@ -817,10 +851,10 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     expect(store.getSession("cloud-blip")?.state).toBe("idle");
   });
 
-  test("P3.2: O(n log n) Stigmergic Routing — deduplication, #post_id citation + handoff, unread-latched topic watches, and K = max(4, ceil(log2(N))) #tag cap", async () => {
+  test("P3.2: 2-Channel Stigmergic Routing — knowledge-graph #post_id citations (zero post.cited wake), mention/topic/tag deduplication, unified per-post K = max(3, ceil(log2(N))) cap, and persistent unwatch", async () => {
     const env = await setupFullEnv();
 
-    // Create 18 active Rex peers in group "stig" -> N_active = 18 -> K = max(4, ceil(log2(18))) = 5!
+    // Create 18 active Rex peers in group "stig" -> N_wakeable = 18 -> K = max(3, ceil(log2(18))) = 5!
     const tokens = new Map<string, string>();
     for (let i = 1; i <= 18; i++) {
       const id = `p${i}`;
@@ -844,7 +878,6 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     const root = await env.apiReq("POST", "/api/posts", tokens.get("p1")!, {
       title: "Theorem 1",
       body: "Claim: bound holds for all k",
-      kind: "finding",
     });
     const topicId = (root.json.topic as { id: number }).id;
     const rootPostId = (root.json.post as { id: number }).id;
@@ -871,33 +904,78 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     });
     expect(reply3.json.delivered_to).toContain("p1");
 
-    // 3. Cite #rootPostId from a brand-new topic AND carry watched tag `t1` -> deduplicated so p1 gets woken AT MOST ONCE!
+    // 3. Citations (#post_id) are knowledge-graph edges ONLY (zero post.cited wakeups!):
     await env.apiReq("GET", "/api/posts?unread=1", tokens.get("p1")!);
-    const citePost = await env.apiReq("POST", "/api/posts", tokens.get("p5")!, {
-      title: "Follow-up on Theorem 1",
-      body: `Extending #${rootPostId} with new lemma`,
+    const pureCite = await env.apiReq("POST", "/api/posts", tokens.get("p5")!, {
+      title: "Citation Without Tag or Mention",
+      body: `Extending #${rootPostId} in an unwatched topic`,
+    });
+    expect(pureCite.json.delivered_to).toEqual([]);
+    expect((pureCite.json.post as { refs: number[] }).refs).toEqual([rootPostId]);
+    expect(env.store.listEvents(0, 500).filter((e) => e.type === "post.cited")).toHaveLength(0);
+    const frontierPost = await env.apiReq("GET", `/api/frontier?post_id=${rootPostId}`, tokens.get("p1")!);
+    expect(frontierPost.status).toBe(200);
+    expect((frontierPost.json.post as { in_degree: number; in_degree_other_authors: number })).toMatchObject({
+      in_degree: 1,
+      in_degree_other_authors: 1,
+    });
+
+    // 4. Mention + watched topic + watched tag on the SAME post deduplicates to 1 wakeup (mention) for p1 and latches p1's watches!
+    const dedupPost = await env.apiReq("POST", "/api/posts", tokens.get("p5")!, {
+      topic_id: topicId,
+      body: `@p1 check tagged update on #${rootPostId}`,
+      tags: ["t1", "t2"],
+    });
+    expect((dedupPost.json.delivered_to as string[]).filter((id) => id === "p1")).toEqual(["p1"]);
+    // Because p1's topic & t1/t2 watches were latched by that mention, a follow-up tagged post before p1 reads does not re-wake p1!
+    const afterMention = await env.apiReq("POST", "/api/posts", tokens.get("p5")!, {
+      topic_id: topicId,
+      body: "Follow-up while p1 still unread",
       tags: ["t1"],
     });
-    expect((citePost.json.delivered_to as string[]).filter((id: string) => id === "p1")).toEqual(["p1"]);
-    const citeEvents = env.store.listEvents(0, 500).filter((e) => e.type === "post.cited" && e.payload.to === "p1");
-    expect(citeEvents.length).toBe(1);
-    expect(citeEvents[0].payload.cited_post_id).toBe(rootPostId);
+    expect(afterMention.json.delivered_to).not.toContain("p1");
 
-    // 4. Logarithmic --tag cap: 12 peers (p6..p17) watch #kernel; mark p6..p9 working and p10..p17 idle.
-    // Active peers in "stig" = 18 -> K = max(4, ceil(log2(18))) = 5!
-    for (let i = 6; i <= 17; i++) {
-      await env.apiReq("POST", "/api/sessions/p" + i + "/watches", tokens.get(`p${i}`)!, { tags: ["kernel"] });
+    // 5. Persistent `unwatch --topic`: once p1 unwatches topicId, even after p1 posts to topicId again, p1 stays unwatched!
+    await env.apiReq("GET", "/api/posts?unread=1", tokens.get("p1")!);
+    const unw = await env.apiReq("DELETE", `/api/sessions/p1/watches?topic_id=${topicId}`, tokens.get("p1")!);
+    expect(unw.status).toBe(200);
+    await env.apiReq("POST", "/api/posts", tokens.get("p1")!, {
+      topic_id: topicId,
+      body: "Final note after unwatching this topic",
+    });
+    const afterUnwatchReply = await env.apiReq("POST", "/api/posts", tokens.get("p2")!, {
+      topic_id: topicId,
+      body: "Reply that must not wake unwatched p1",
+    });
+    expect(afterUnwatchReply.json.delivered_to).not.toContain("p1");
+
+    // 6. Unified per-post logarithmic cap across COMBINED topic + tag subscribers:
+    // Let p6..p9 watch topic `combTopic` (working), p10..p13 watch topic `combTopic` (idle), and p14..p17 watch tag `kernel` (idle).
+    // A single post to `combTopic` with `--tag kernel` has 12 total subscribers (8 topic + 4 tag),
+    // and TOTAL subscription recipients must be capped at K = max(3, ceil(log2(18))) = 5, all drawn from idle peers (p10..p17)!
+    const combRoot = await env.apiReq("POST", "/api/posts", tokens.get("p18")!, {
+      title: "Combined Cap Topic",
+      body: "Root",
+      no_watch: true,
+    });
+    const combTopicId = (combRoot.json.topic as { id: number }).id;
+    for (let i = 6; i <= 13; i++) {
+      await env.apiReq("POST", `/api/sessions/p${i}/watches`, tokens.get(`p${i}`)!, { topics: [combTopicId] });
       if (i <= 9) env.store.updateSession(`p${i}`, { state: "working" });
     }
-    const tagPost = await env.apiReq("POST", "/api/posts", tokens.get("p18")!, {
-      title: "Kernel Benchmark",
-      body: "New kernel profile ready",
+    for (let i = 14; i <= 17; i++) {
+      await env.apiReq("POST", `/api/sessions/p${i}/watches`, tokens.get(`p${i}`)!, { tags: ["kernel"] });
+    }
+    const combPost = await env.apiReq("POST", "/api/posts", tokens.get("p18")!, {
+      topic_id: combTopicId,
+      body: "New kernel profile in watched topic",
       tags: ["kernel"],
+      no_watch: true,
     });
-    const wokenByTag = tagPost.json.delivered_to as string[];
-    expect(wokenByTag).toHaveLength(5);
-    // All 5 woken watchers must come from the idle pool (p10..p17) rather than working (p6..p9)!
-    for (const id of wokenByTag) {
+    const wokenCombined = combPost.json.delivered_to as string[];
+    expect(wokenCombined).toHaveLength(5);
+    expect(new Set(wokenCombined).size).toBe(5);
+    for (const id of wokenCombined) {
       expect(["p10", "p11", "p12", "p13", "p14", "p15", "p16", "p17"]).toContain(id);
     }
   });
@@ -1265,10 +1343,235 @@ describe("P1–P5 Swarm Architecture & Node.js Portable CLI Integration", () => 
     expect(migrated.getSession("old-peer")?.last_read_post_id).toBe(0);
     expect(migrated.readPosts({ group_id: "default" }).posts[0]).toMatchObject({
       body: "Pre-upgrade post",
-      kind: "note",
       tags: [],
       refs: [],
     });
+    expect(migrated.readPosts({ group_id: "default" }).posts[0]).not.toHaveProperty("kind");
     expect(migrated.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+
+  test("Foundation Bugs 2, 3 & 4 + Scalable Two-Level Frontier: read --post unlatch/cursor, Cloud post-idle settle & ctrl+u unaccepted-submit requeue, parallel async drain, and bounded O(limit) frontier", async () => {
+    const env = await setupFullEnv();
+
+    // --- 1. Bug 2: `read --post` & `read --topic` cursor advancement + latch clearing ---
+    const rA = await env.apiReq("POST", "/api/sessions/invite", env.adminToken, {
+      id: "reader-a",
+      group_id: "g-bug2",
+      harness: "codex",
+      prompt: "start",
+    });
+    const tokA = String(rA.json.token);
+    const rB = await env.apiReq("POST", "/api/sessions/invite", env.adminToken, {
+      id: "writer-b",
+      group_id: "g-bug2",
+      harness: "codex",
+      prompt: "start",
+    });
+    const tokB = String(rB.json.token);
+
+    const p1 = await env.apiReq("POST", "/api/posts", tokA, { title: "Thread 1", body: "Root by A" });
+    const tid1 = (p1.json.topic as { id: number }).id;
+    // B replies twice: first reply latches A's topic watch; second reply doesn't re-wake A
+    const p2 = await env.apiReq("POST", "/api/posts", tokB, { topic_id: tid1, body: "B reply 1" });
+    const p3 = await env.apiReq("POST", "/api/posts", tokB, { topic_id: tid1, body: "B reply 2" });
+    const pid2 = (p2.json.post as { id: number }).id;
+    const pid3 = (p3.json.post as { id: number }).id;
+    expect(env.store.listSessionWatches("reader-a")[0].latched_post_id).toBe(pid2);
+
+    // Reading pid2 via `?post_id=pid2` advances A's cursor to pid2 (no skipped earlier peer posts!) and reports remaining_unread=1!
+    const readP2 = await env.apiReq("GET", `/api/posts?post_id=${pid2}`, tokA);
+    expect(readP2.status).toBe(200);
+    expect(readP2.json.remaining_unread).toBe(1);
+    expect(env.store.getSession("reader-a")?.last_read_post_id).toBe(pid2);
+
+    // Reading pid3 via `?post_id=pid3` advances A's cursor to pid3, clears topic watch latch, and reports remaining_unread=0!
+    const readP3 = await env.apiReq("GET", `/api/posts?post_id=${pid3}`, tokA);
+    expect(readP3.json.remaining_unread).toBe(0);
+    expect(env.store.getSession("reader-a")?.last_read_post_id).toBe(pid3);
+    expect(env.store.listSessionWatches("reader-a")[0].latched_post_id).toBeNull();
+
+    // --- 2. Two-Level Scalable `nest frontier` (bounded overview + detail drill-downs, zero evaluative labels) ---
+    for (let t = 1; t <= 10; t++) {
+      const tp = await env.apiReq("POST", "/api/posts", tokA, {
+        title: `Topic ${t}`,
+        body: `Seed post ${t}`,
+        tags: [`tag${(t % 6) + 1}`],
+      });
+      const tid = (tp.json.topic as { id: number }).id;
+      const rootPid = (tp.json.post as { id: number }).id;
+      for (let k = 1; k <= 3; k++) {
+        await env.apiReq("POST", "/api/posts", tokB, {
+          topic_id: tid,
+          body: `Followup ${k} citing #${rootPid} on data/table_${t}.csv`,
+          tags: [`tag${((t + k) % 6) + 1}`],
+        });
+      }
+      env.store.putArtifact({
+        group_id: "g-bug2",
+        logical_path: `data/table_${t}.csv`,
+        bytes: Buffer.from(`a,b\n${t},1\n`),
+        author: "reader-a",
+        author_trust_tier: "standard",
+        summary: `Table ${t} rev 1`,
+      });
+      if (t <= 3) {
+        env.store.putArtifact({
+          group_id: "g-bug2",
+          logical_path: `data/table_${t}.csv`,
+          bytes: Buffer.from(`a,b\n${t},2\n`),
+          author: "writer-b",
+          author_trust_tier: "standard",
+          summary: `Table ${t} rev 2`,
+        });
+      }
+    }
+
+    const ov = await env.apiReq("GET", "/api/frontier?limit=4", tokA);
+    expect(ov.status).toBe(200);
+    expect((ov.json.topics as { items: unknown[]; has_more: boolean }).items).toHaveLength(4);
+    expect((ov.json.topics as { has_more: boolean }).has_more).toBe(true);
+    expect((ov.json.tags as { items: unknown[]; has_more: boolean }).items).toHaveLength(4);
+    expect((ov.json.artifacts as { items: unknown[]; has_more: boolean }).items).toHaveLength(4);
+    expect((ov.json.citations as { recent: unknown[]; top_cited: unknown[] }).recent).toHaveLength(4);
+    expect((ov.json.citations as { top_cited: unknown[] }).top_cited).toHaveLength(4);
+    const ovStr = JSON.stringify(ov.json).toLowerCase();
+    for (const banned of ["unverified", "unresolved", "saturated", "important"]) {
+      expect(ovStr).not.toContain(banned);
+    }
+
+    const artDetail = await env.apiReq("GET", "/api/frontier?artifact=data/table_1.csv", tokA);
+    expect(artDetail.status).toBe(200);
+    expect(artDetail.json.authors).toEqual(["reader-a", "writer-b"]);
+    expect((artDetail.json.revisions as unknown[]).length).toBe(2);
+
+    // --- 3. Bug 3: Cloud post-idle settle deferral + unaccepted submit ctrl+u clear & requeue ---
+    const dir3 = mkdtempSync(join(tmpdir(), "nest-cloud-settle-"));
+    cleanupCallbacks.push(() => rmSync(dir3, { recursive: true, force: true }));
+    const paths3 = getNestPaths(dir3);
+    const store3 = new NestStore(paths3.dbPath, paths3.home);
+    let swallowEnter = false;
+    const sentKeysLog: { blockId: string; key: string }[] = [];
+
+    class SettleRexRunner extends MiniRexRunner {
+      override execSync(args: string[], opts?: { timeout?: number; input?: string }): RexExecResult {
+        if (args[0] === "send-key") {
+          const bid = args[args.indexOf("-b") + 1];
+          const key = args[args.length - 1];
+          sentKeysLog.push({ blockId: bid, key });
+          if (key === "enter" && swallowEnter) {
+            // Simulate Cloud TUI redraw swallowing Enter: oscState stays "done" and updatedAt does NOT move!
+            return { status: 0, stdout: "", stderr: "" };
+          }
+        }
+        return super.execSync(args, opts);
+      }
+      execAsync(args: string[], opts?: { timeout?: number; input?: string }): Promise<RexExecResult> {
+        return Promise.resolve(this.execSync(args, opts));
+      }
+    }
+
+    const runner3 = new SettleRexRunner();
+    const disp3 = new Dispatcher(store3, paths3, "http://127.0.0.1:0", "/usr/local/bin/nest", {
+      rexRunner: runner3,
+    });
+    Object.assign(disp3.rex, {
+      submitDelayMs: 0,
+      verifySubmitDelayMs: 15,
+      cloudIdleDebounceMs: 60,
+      cloudPostIdleSettleMs: 55,
+    });
+    await disp3.start();
+    cleanupCallbacks.push(() => {
+      disp3.stop();
+      store3.close();
+    });
+
+    const cloudPeer = await disp3.spawnSession(
+      { id: "cloud-s1", group_id: "g-settle", harness: "codex", environment: "cloud:env_s1", prompt: "init" },
+      { kind: "admin", trustTier: "human" },
+    );
+    const cSid = cloudPeer.session.rex_session_id!;
+    const cBid = cloudPeer.session.rex_block_id!;
+    await Bun.sleep(75);
+    // Emit working -> done transition so lastNonLocalIdleAt is recorded now!
+    runner3.blocks.get(cBid)!.oscState = "done";
+    runner3.blocks.get(cBid)!.updatedAt = "2026-12-30T05:00:01.000Z";
+    disp3.rex.handleRexEventLine(
+      JSON.stringify({
+        payload: {
+          session_id: cSid,
+          event: {
+            type: "block_event",
+            payload: { block_id: cBid, name: "program_status_changed", payload: { record: { state: "done" } } },
+          },
+        },
+      }),
+    );
+    expect(store3.getSession("cloud-s1")?.state).toBe("idle");
+
+    // Enqueue a mention 5ms after idle (< 55ms cloudPostIdleSettleMs) -> first drain MUST defer!
+    store3.createPost({ author: "human", author_trust_tier: "human", group_id: "g-settle", body: "@cloud-s1 check 1" });
+    await disp3.drainOnce();
+    expect(store3.listDeliveries({ target_session: "cloud-s1" })[0].status).toBe("pending");
+    expect(store3.listDeliveries({ target_session: "cloud-s1" })[0].last_error).toContain("post-idle TUI settle");
+
+    // Now simulate TUI swallowing Enter when the settle timer fires; delivery must stay 'delivering' (pendingConfirm),
+    // then after 60ms debounce with zero OSC movement, send `ctrl+u` and requeue back to `pending`, then succeed once swallowEnter=false!
+    swallowEnter = true;
+    await Bun.sleep(65); // settle window elapses -> auto-drains with swallowEnter=true
+    await disp3.drainOnce();
+    expect(store3.listDeliveries({ target_session: "cloud-s1" })[0].status).toBe("delivering");
+
+    swallowEnter = false;
+    await Bun.sleep(90); // debounce recheck fires -> sees 0 OSC movement -> sends ctrl+u, requeues to pending, and triggers drain!
+    await disp3.drainOnce();
+    await Bun.sleep(30);
+    expect(sentKeysLog.some((k) => k.blockId === cBid && k.key === "ctrl+u")).toBe(true);
+    expect(store3.listDeliveries({ target_session: "cloud-s1" })[0].status).toBe("delivered");
+
+    // --- 4. Bug 4: Async bounded-concurrency drain across 6 sessions ---
+    const dir4 = mkdtempSync(join(tmpdir(), "nest-parallel-drain-"));
+    cleanupCallbacks.push(() => rmSync(dir4, { recursive: true, force: true }));
+    const paths4 = getNestPaths(dir4);
+    const store4 = new NestStore(paths4.dbPath, paths4.home);
+    let activeDeliveries = 0;
+    let peakConcurrentDeliveries = 0;
+    const disp4 = new Dispatcher(store4, paths4, "http://127.0.0.1:0", "/usr/local/bin/nest", {
+      enableRex: false,
+      customHandler: {
+        spawn: async () => ({ state: "idle" }),
+        deliver: async () => {
+          activeDeliveries++;
+          if (activeDeliveries > peakConcurrentDeliveries) peakConcurrentDeliveries = activeDeliveries;
+          await Bun.sleep(50);
+          activeDeliveries--;
+          return { status: "delivered" };
+        },
+      },
+    });
+    await disp4.start();
+    cleanupCallbacks.push(() => {
+      disp4.stop();
+      store4.close();
+    });
+
+    for (let i = 1; i <= 6; i++) {
+      await disp4.spawnSession(
+        { id: `par-${i}`, group_id: "g-par", harness: "codex", prompt: "ready" },
+        { kind: "admin", trustTier: "human" },
+      );
+    }
+    peakConcurrentDeliveries = 0;
+    store4.createPost({
+      author: "human",
+      author_trust_tier: "human",
+      group_id: "g-par",
+      body: "@par-1 @par-2 @par-3 @par-4 @par-5 @par-6 go parallel",
+    });
+    const t0 = Date.now();
+    await disp4.drainOnce();
+    const elapsedMs = Date.now() - t0;
+    expect(peakConcurrentDeliveries).toBe(6);
+    expect(elapsedMs).toBeLessThan(220); // 6 x 50ms serially would be >= 300ms; parallel finishes in ~55ms!
   });
 });

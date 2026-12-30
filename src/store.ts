@@ -17,16 +17,21 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { constantTimeHexEqual, generateToken, hashToken, shouldHoldDelivery } from "./auth.ts";
 import {
-  POST_KINDS,
   type ArtifactRecord,
   type BlockedKind,
   type DeliveryRecord,
   type DeliveryMode,
   type DeliveryStatus,
   type EventRecord,
+  type FrontierArtifactNode,
+  type FrontierCitationNode,
+  type FrontierOverviewResponse,
+  type FrontierPeerNode,
+  type FrontierSection,
+  type FrontierTagNode,
+  type FrontierTopicNode,
   type GroupRecord,
   type HostStatus,
-  type PostKind,
   type PostRecord,
   type SessionMode,
   type SessionRecord,
@@ -341,6 +346,7 @@ export class NestStore {
         kind TEXT NOT NULL CHECK(kind IN ('topic', 'tag')),
         target TEXT NOT NULL,
         latched_post_id INTEGER,
+        muted INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         PRIMARY KEY(session_id, group_id, kind, target)
       );
@@ -381,6 +387,9 @@ export class NestStore {
     }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('posts') WHERE name='refs_json'").get()) {
       this.db.exec("ALTER TABLE posts ADD COLUMN refs_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('session_watches') WHERE name='muted'").get()) {
+      this.db.exec("ALTER TABLE session_watches ADD COLUMN muted INTEGER NOT NULL DEFAULT 0");
     }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('groups') WHERE name='session_cap'").get()) {
       this.db.exec("ALTER TABLE groups ADD COLUMN session_cap INTEGER");
@@ -962,11 +971,11 @@ export class NestStore {
       groupId
         ? this.db
             .query(
-              `SELECT * FROM session_watches WHERE session_id = ? AND group_id = ? ORDER BY kind ASC, target ASC`,
+              `SELECT * FROM session_watches WHERE session_id = ? AND group_id = ? AND muted = 0 ORDER BY kind ASC, target ASC`,
             )
             .all(sessionId, groupId)
         : this.db
-            .query(`SELECT * FROM session_watches WHERE session_id = ? ORDER BY group_id ASC, kind ASC, target ASC`)
+            .query(`SELECT * FROM session_watches WHERE session_id = ? AND muted = 0 ORDER BY group_id ASC, kind ASC, target ASC`)
             .all(sessionId)
     ) as Record<string, unknown>[];
     return rows.map((r) => ({
@@ -1001,11 +1010,14 @@ export class NestStore {
           | { id: number; group_id: string }
           | null;
         if (!t) throw new HttpError(404, `Topic #${tid} not found`);
+        if (t.group_id !== groupId) {
+          throw new HttpError(400, `Topic #${tid} belongs to group "${t.group_id}", not "${groupId}"`);
+        }
         this.db
           .query(
-            `INSERT INTO session_watches (session_id, group_id, kind, target, latched_post_id, created_at)
-             VALUES (?, ?, 'topic', ?, NULL, ?)
-             ON CONFLICT(session_id, group_id, kind, target) DO UPDATE SET latched_post_id = NULL`,
+            `INSERT INTO session_watches (session_id, group_id, kind, target, latched_post_id, muted, created_at)
+             VALUES (?, ?, 'topic', ?, NULL, 0, ?)
+             ON CONFLICT(session_id, group_id, kind, target) DO UPDATE SET latched_post_id = NULL, muted = 0`,
           )
           .run(sessionId, t.group_id, String(tid), now);
       }
@@ -1014,7 +1026,7 @@ export class NestStore {
         const existingTags = new Set(
           (
             this.db
-              .query(`SELECT target FROM session_watches WHERE session_id = ? AND group_id = ? AND kind = 'tag'`)
+              .query(`SELECT target FROM session_watches WHERE session_id = ? AND group_id = ? AND kind = 'tag' AND muted = 0`)
               .all(sessionId, groupId) as { target: string }[]
           ).map((r) => r.target),
         );
@@ -1028,9 +1040,9 @@ export class NestStore {
         for (const tag of tags) {
           this.db
             .query(
-              `INSERT INTO session_watches (session_id, group_id, kind, target, latched_post_id, created_at)
-               VALUES (?, ?, 'tag', ?, NULL, ?)
-               ON CONFLICT(session_id, group_id, kind, target) DO UPDATE SET latched_post_id = NULL`,
+              `INSERT INTO session_watches (session_id, group_id, kind, target, latched_post_id, muted, created_at)
+               VALUES (?, ?, 'tag', ?, NULL, 0, ?)
+               ON CONFLICT(session_id, group_id, kind, target) DO UPDATE SET latched_post_id = NULL, muted = 0`,
             )
             .run(sessionId, groupId, tag, now);
         }
@@ -1049,21 +1061,41 @@ export class NestStore {
     const groupId = (input.group_id || sess.group_id || "default").trim();
     const topics = (input.topics ?? []).map((t) => {
       if (!Number.isSafeInteger(t) || t < 1) throw new HttpError(400, `Invalid topic ID: ${String(t)}`);
-      return String(t);
+      return t;
     });
     const tags = (input.tags ?? []).map((t) => normalizeTag(t));
+    const now = nowIso();
     let removed = 0;
 
     this.db.transaction(() => {
+      this.ensureGroup(groupId);
       for (const tid of topics) {
-        const res = this.db
-          .query(`DELETE FROM session_watches WHERE session_id = ? AND kind = 'topic' AND target = ?`)
-          .run(sessionId, tid);
-        removed += res.changes;
+        const t = this.db.query(`SELECT id, group_id FROM topics WHERE id = ?`).get(tid) as
+          | { id: number; group_id: string }
+          | null;
+        const targetGroup = t?.group_id ?? groupId;
+        const activeRow = this.db
+          .query(
+            `SELECT muted FROM session_watches WHERE session_id = ? AND group_id = ? AND kind = 'topic' AND target = ?`,
+          )
+          .get(sessionId, targetGroup, String(tid)) as { muted: number } | null;
+        if (activeRow && activeRow.muted === 0) {
+          removed += 1;
+        }
+        // Persist muted=1 tombstone so subsequent posts to this topic do not silently re-watch it
+        this.db
+          .query(
+            `INSERT INTO session_watches (session_id, group_id, kind, target, latched_post_id, muted, created_at)
+             VALUES (?, ?, 'topic', ?, NULL, 1, ?)
+             ON CONFLICT(session_id, group_id, kind, target) DO UPDATE SET latched_post_id = NULL, muted = 1`,
+          )
+          .run(sessionId, targetGroup, String(tid), now);
       }
       for (const tag of tags) {
         const res = this.db
-          .query(`DELETE FROM session_watches WHERE session_id = ? AND group_id = ? AND kind = 'tag' AND target = ?`)
+          .query(
+            `DELETE FROM session_watches WHERE session_id = ? AND group_id = ? AND kind = 'tag' AND target = ? AND muted = 0`,
+          )
           .run(sessionId, groupId, tag);
         removed += res.changes;
       }
@@ -1272,32 +1304,62 @@ export class NestStore {
     return true;
   }
 
+  countWakeableRexSessions(groupId: string): number {
+    const row = this.db
+      .query(
+        `SELECT COUNT(*) AS c
+         FROM sessions
+         WHERE group_id = ? AND transport = 'rex' AND state != 'retired'
+           AND NOT (state = 'stopped' AND COALESCE(stop_outcome, '') != 'hibernated')`,
+      )
+      .get(groupId) as { c: number } | null;
+    return Number(row?.c ?? 0);
+  }
+
   computeSwarmStatus(groupId: string, sessionId?: string): SwarmStatus {
     const grp = this.getGroup(groupId);
     const counts = this.db
       .query(
         `SELECT
-           COUNT(*) AS active_peers,
+           COALESCE(SUM(CASE WHEN state NOT IN ('stopped', 'retired') THEN 1 ELSE 0 END), 0) AS active_peers,
            COALESCE(SUM(CASE WHEN state = 'working' THEN 1 ELSE 0 END), 0) AS working_peers,
-           COALESCE(SUM(CASE WHEN state = 'idle' THEN 1 ELSE 0 END), 0) AS idle_peers
+           COALESCE(SUM(CASE WHEN state = 'idle' THEN 1 ELSE 0 END), 0) AS idle_peers,
+           COALESCE(SUM(CASE WHEN state = 'stopped' AND stop_outcome = 'hibernated' THEN 1 ELSE 0 END), 0) AS hibernated_peers
          FROM sessions
-         WHERE group_id = ? AND transport = 'rex' AND state NOT IN ('stopped', 'retired')`,
+         WHERE group_id = ? AND transport = 'rex' AND state != 'retired'`,
       )
-      .get(groupId) as { active_peers: number; working_peers: number; idle_peers: number };
+      .get(groupId) as {
+        active_peers: number;
+        working_peers: number;
+        idle_peers: number;
+        hibernated_peers: number;
+      };
 
-    const frontierRow = this.db
-      .query(
-        `SELECT COUNT(*) AS c
-         FROM posts p JOIN topics t ON t.id = p.topic_id
-         WHERE t.group_id = ? AND p.kind IN ('finding', 'falsification', 'question')`,
-      )
-      .get(groupId) as { c: number };
+    const topicsRow = this.db
+      .query(`SELECT COUNT(*) AS c FROM topics WHERE group_id = ?`)
+      .get(groupId) as { c: number } | null;
+    const postsRow = this.db
+      .query(`SELECT COUNT(*) AS c FROM posts p JOIN topics t ON t.id = p.topic_id WHERE t.group_id = ?`)
+      .get(groupId) as { c: number } | null;
+    const artifactsRow = this.db
+      .query(`SELECT COUNT(DISTINCT logical_path) AS c FROM artifacts WHERE group_id = ?`)
+      .get(groupId) as { c: number } | null;
 
     let unreadWatched = 0;
+    let unreadTotal = 0;
     if (sessionId) {
       const sess = this.getSession(sessionId);
       if (sess) {
         const lastRead = sess.last_read_post_id ?? 0;
+        const totalRow = this.db
+          .query(
+            `SELECT COUNT(*) AS c
+             FROM posts p JOIN topics t ON t.id = p.topic_id
+             WHERE t.group_id = ? AND p.id > ? AND p.author != ?`,
+          )
+          .get(groupId, lastRead, sessionId) as { c: number } | null;
+        unreadTotal = Number(totalRow?.c ?? 0);
+
         const row = this.db
           .query(
             `SELECT COUNT(*) AS c
@@ -1307,17 +1369,17 @@ export class NestStore {
                  EXISTS (
                    SELECT 1 FROM session_watches sw
                    WHERE sw.session_id = ? AND sw.group_id = t.group_id
-                     AND sw.kind = 'topic' AND sw.target = CAST(p.topic_id AS TEXT)
+                     AND sw.muted = 0 AND sw.kind = 'topic' AND sw.target = CAST(p.topic_id AS TEXT)
                  )
                  OR EXISTS (
                    SELECT 1 FROM session_watches sw
                    JOIN json_each(p.tags_json) jt ON jt.value = sw.target
                    WHERE sw.session_id = ? AND sw.group_id = t.group_id
-                     AND sw.kind = 'tag'
+                     AND sw.muted = 0 AND sw.kind = 'tag'
                  )
                )`,
           )
-          .get(groupId, lastRead, sessionId, sessionId, sessionId) as { c: number };
+          .get(groupId, lastRead, sessionId, sessionId, sessionId) as { c: number } | null;
         unreadWatched = Number(row?.c ?? 0);
       }
     }
@@ -1326,9 +1388,13 @@ export class NestStore {
       active_peers: Number(counts?.active_peers ?? 0),
       working_peers: Number(counts?.working_peers ?? 0),
       idle_peers: Number(counts?.idle_peers ?? 0),
+      hibernated_peers: Number(counts?.hibernated_peers ?? 0),
       session_cap: grp?.session_cap ?? null,
+      topics_count: Number(topicsRow?.c ?? 0),
+      posts_count: Number(postsRow?.c ?? 0),
       unread_watched: unreadWatched,
-      frontier_count: Number(frontierRow?.c ?? 0),
+      unread_total: unreadTotal,
+      artifacts_count: Number(artifactsRow?.c ?? 0),
     };
   }
 
@@ -1340,7 +1406,7 @@ export class NestStore {
          JOIN events e ON e.seq = d.event_seq
          WHERE d.target_session = ?
            AND d.status = 'pending'
-           AND e.type IN ('mention', 'topic.activity', 'post.cited', 'tag.activity')`,
+           AND e.type IN ('mention', 'topic.activity', 'tag.activity')`,
       )
       .get(sessionId) as { c: number } | null;
     return Number(row?.c ?? 0);
@@ -1357,7 +1423,6 @@ export class NestStore {
     title?: string;
     reply_to?: number | null;
     delivery_mode?: DeliveryMode;
-    kind?: PostKind;
     tags?: string[];
     no_watch?: boolean;
   }): {
@@ -1374,10 +1439,6 @@ export class NestStore {
     if (!body) throw new HttpError(400, "Post body must not be empty");
     if (Buffer.byteLength(body, "utf8") > 128 * 1024) {
       throw new HttpError(413, "Post body exceeds 128 KiB limit");
-    }
-    const postKind: PostKind = input.kind ?? "note";
-    if (!(POST_KINDS as readonly string[]).includes(postKind)) {
-      throw new HttpError(400, `Invalid post kind "${String(postKind)}" (expected ${POST_KINDS.join(", ")})`);
     }
     const explicitTags = (input.tags ?? []).map((t) => normalizeTag(t));
     const mergedTags = [...new Set(explicitTags)];
@@ -1420,7 +1481,17 @@ export class NestStore {
         }
         this.db.query(`UPDATE topics SET updated_at = ? WHERE id = ?`).run(now, topicId);
       } else {
-        topicGroup = requestedGroup ?? authorSession?.group_id ?? "default";
+        let inferredHumanGroup: string | undefined;
+        if (!requestedGroup && !authorSession) {
+          for (const handle of rawMentions) {
+            const r = this.resolveHandoffTarget(handle);
+            if (r.target) {
+              inferredHumanGroup = r.target.group_id;
+              break;
+            }
+          }
+        }
+        topicGroup = requestedGroup ?? authorSession?.group_id ?? inferredHumanGroup ?? "default";
         this.ensureGroup(topicGroup);
         autoTitledTopic = !input.title?.trim();
         const title = (input.title?.trim() || body.split("\n")[0].slice(0, 80)).trim();
@@ -1442,22 +1513,20 @@ export class NestStore {
         }
       }
 
-      // Resolve inline #post_id citations + reply_to within the same group
+      // Resolve inline #post_id citations + reply_to within the same group (pure knowledge-graph edges, no wakeup)
       const candidateRefIds = new Set<number>(inlineCitations);
       if (input.reply_to != null) candidateRefIds.add(input.reply_to);
       const validRefs: number[] = [];
-      const citedPosts: { id: number; author: string }[] = [];
-      for (const refId of candidateRefIds) {
+      for (const refId of [...candidateRefIds].sort((a, b) => a - b)) {
         const row = this.db
           .query(
-            `SELECT p.id, p.author, t.group_id
+            `SELECT p.id, t.group_id
              FROM posts p JOIN topics t ON t.id = p.topic_id
              WHERE p.id = ?`,
           )
-          .get(refId) as { id: number; author: string; group_id: string } | null;
+          .get(refId) as { id: number; group_id: string } | null;
         if (row && row.group_id === topicGroup) {
           validRefs.push(row.id);
-          citedPosts.push({ id: row.id, author: row.author });
         }
       }
 
@@ -1473,6 +1542,10 @@ export class NestStore {
           warnings.push(`@${handle} is retired`);
           continue;
         }
+        if (resolved.target.group_id !== topicGroup) {
+          warnings.push(`@${handle} belongs to another group (not notified)`);
+          continue;
+        }
         if (resolved.redirected) {
           warnings.push(`@${handle} retired -> handed off to @${resolved.target.id}`);
         }
@@ -1485,13 +1558,12 @@ export class NestStore {
       const pres = this.db
         .query(
           `INSERT INTO posts (topic_id, author, body, kind, tags_json, refs_json, reply_to, mentions_json, created_at, author_trust_tier)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           topicId,
           input.author,
           body,
-          postKind,
           JSON.stringify(mergedTags),
           JSON.stringify(validRefs),
           input.reply_to ?? null,
@@ -1505,7 +1577,6 @@ export class NestStore {
         post_id: postId,
         topic_id: topicId,
         author: input.author,
-        kind: postKind,
         tags: mergedTags,
         refs: validRefs,
         mentions: resolvedMentions,
@@ -1532,18 +1603,38 @@ export class NestStore {
              WHERE id = ?`,
           )
           .run(now, nextReadId, now, authorSession.id);
+        // Auto-watch topic on first post unless --no-watch OR session previously ran `nest unwatch` (muted=1 row exists)
         if (!input.no_watch && authorSession.state !== "retired") {
           this.db
             .query(
-              `INSERT OR IGNORE INTO session_watches (session_id, group_id, kind, target, latched_post_id, created_at)
-               VALUES (?, ?, 'topic', ?, NULL, ?)`,
+              `INSERT OR IGNORE INTO session_watches (session_id, group_id, kind, target, latched_post_id, muted, created_at)
+               VALUES (?, ?, 'topic', ?, NULL, 0, ?)`,
             )
             .run(authorSession.id, topicGroup, String(topicId), now);
         }
       }
 
-      const excerpt = preview(body);
       const notifiedTargets = new Set<string>([input.author]);
+
+      const latchMatchingWatchesFor = (targetSessionId: string) => {
+        this.db
+          .query(
+            `UPDATE session_watches SET latched_post_id = COALESCE(latched_post_id, ?)
+             WHERE session_id = ? AND group_id = ? AND muted = 0
+               AND kind = 'topic' AND target = ?`,
+          )
+          .run(postId, targetSessionId, topicGroup, String(topicId));
+        if (mergedTags.length > 0) {
+          const ph = mergedTags.map(() => "?").join(", ");
+          this.db
+            .query(
+              `UPDATE session_watches SET latched_post_id = COALESCE(latched_post_id, ?)
+               WHERE session_id = ? AND group_id = ? AND muted = 0
+                 AND kind = 'tag' AND target IN (${ph})`,
+            )
+            .run(postId, targetSessionId, topicGroup, ...mergedTags);
+        }
+      };
 
       const enqueueDeliveryFor = (target: SessionRecord, ev: EventRecord) => {
         const status: DeliveryStatus = shouldHoldDelivery(
@@ -1560,7 +1651,7 @@ export class NestStore {
         }
       };
 
-      // 1. Explicit @mentions
+      // Channel 1: Explicit @mentions (direct attention request, deduplicated against subscriptions)
       for (const handle of resolvedMentions) {
         if (notifiedTargets.has(handle)) continue;
         const target = this.getSession(handle)!;
@@ -1569,9 +1660,8 @@ export class NestStore {
           topic_id: topicId,
           from: input.author,
           to: handle,
-          kind: postKind,
+          ...(mergedTags.length > 0 ? { tags: mergedTags } : {}),
           ...(input.delivery_mode ? { delivery_mode: input.delivery_mode } : {}),
-          ...excerpt,
         });
         emitted.push(mEv);
 
@@ -1587,115 +1677,68 @@ export class NestStore {
           continue;
         }
         notifiedTargets.add(handle);
-        this.db
-          .query(
-            `UPDATE session_watches SET latched_post_id = COALESCE(latched_post_id, ?)
-             WHERE session_id = ? AND group_id = ? AND kind = 'topic' AND target = ?`,
-          )
-          .run(postId, handle, topicGroup, String(topicId));
+        latchMatchingWatchesFor(handle);
         enqueueDeliveryFor(target, mEv);
       }
 
-      // 2. Cited post authors (post.cited, resolving handoff_to chains)
-      for (const cited of citedPosts) {
-        const resolved = this.resolveHandoffTarget(cited.author);
-        const target = resolved.target;
-        if (!target || notifiedTargets.has(target.id) || !this.isWakeableSessionTarget(target)) {
-          continue;
-        }
-        notifiedTargets.add(target.id);
-        this.db
-          .query(
-            `UPDATE session_watches SET latched_post_id = COALESCE(latched_post_id, ?)
-             WHERE session_id = ? AND group_id = ? AND kind = 'topic' AND target = ?`,
-          )
-          .run(postId, target.id, topicGroup, String(topicId));
-        const cEv = this.insertEventTx("post.cited", input.author, target.group_id, {
-          post_id: postId,
-          topic_id: topicId,
-          cited_post_id: cited.id,
-          from: input.author,
-          to: target.id,
-          kind: postKind,
-          delivery_mode: "queue",
-          ...excerpt,
-        });
-        emitted.push(cEv);
-        enqueueDeliveryFor(target, cEv);
-      }
-
-      // 3. Unread-latched topic:<topicId> watchers (topic.activity, ONLY when latched_post_id IS NULL)
-      const topicWatchers = this.db
+      // Channel 2: Unified unread-latched subscriptions (topic + tag combined)
+      // Total subscription wakeups per post are bounded by K = max(3, ceil(log2(max(2, N_wakeable)))).
+      const nWakeable = this.countWakeableRexSessions(topicGroup);
+      const capK = Math.max(3, Math.ceil(Math.log2(Math.max(2, nWakeable))));
+      const tagPlaceholders = mergedTags.map(() => "?").join(", ");
+      const matchWatchSql =
+        mergedTags.length > 0
+          ? `( (sw.kind = 'topic' AND sw.target = ?) OR (sw.kind = 'tag' AND sw.target IN (${tagPlaceholders})) )`
+          : `(sw.kind = 'topic' AND sw.target = ?)`;
+      const subCandidates = this.db
         .query(
-          `SELECT session_id FROM session_watches
-           WHERE group_id = ? AND kind = 'topic' AND target = ? AND latched_post_id IS NULL
-           ORDER BY created_at ASC, session_id ASC`,
+          `SELECT
+             sw.session_id,
+             MAX(CASE WHEN sw.kind = 'topic' THEN 1 ELSE 0 END) AS matched_topic,
+             MIN(CASE WHEN sw.kind = 'tag' THEN sw.target ELSE NULL END) AS matched_tag
+           FROM session_watches sw
+           JOIN sessions s ON s.id = sw.session_id
+           WHERE sw.group_id = ? AND sw.muted = 0 AND sw.latched_post_id IS NULL
+             AND ${matchWatchSql}
+           GROUP BY sw.session_id
+           ORDER BY
+             (CASE
+               WHEN s.state = 'idle' THEN 0
+               WHEN s.state = 'stopped' AND s.stop_outcome = 'hibernated' THEN 1
+               ELSE 2
+             END) ASC,
+             s.last_wake_at ASC,
+             s.last_activity_at ASC,
+             s.id ASC`,
         )
-        .all(topicGroup, String(topicId)) as { session_id: string }[];
-      for (const w of topicWatchers) {
-        if (notifiedTargets.has(w.session_id)) continue;
-        const target = this.getSession(w.session_id);
+        .all(topicGroup, String(topicId), ...mergedTags) as {
+          session_id: string;
+          matched_topic: number;
+          matched_tag: string | null;
+        }[];
+
+      let wokenSubscribers = 0;
+      for (const cand of subCandidates) {
+        if (wokenSubscribers >= capK) break;
+        if (notifiedTargets.has(cand.session_id)) continue;
+        const target = this.getSession(cand.session_id);
         if (!target || !this.isWakeableSessionTarget(target)) continue;
         notifiedTargets.add(target.id);
-        this.db
-          .query(
-            `UPDATE session_watches SET latched_post_id = ?
-             WHERE session_id = ? AND group_id = ? AND kind = 'topic' AND target = ? AND latched_post_id IS NULL`,
-          )
-          .run(postId, target.id, topicGroup, String(topicId));
-        const tEv = this.insertEventTx("topic.activity", input.author, target.group_id, {
-          post_id: postId,
-          topic_id: topicId,
-          from: input.author,
-          to: target.id,
-          kind: postKind,
-          delivery_mode: "queue",
-          ...excerpt,
-        });
-        emitted.push(tEv);
-        enqueueDeliveryFor(target, tEv);
-      }
-
-      // 4. Logarithmically bounded #tag watchers (tag.activity, K = max(4, ceil(log2(max(2, N_active)))))
-      if (mergedTags.length > 0) {
-        const nActive = this.countActiveRexSessions(topicGroup);
-        const capK = Math.max(4, Math.ceil(Math.log2(Math.max(2, nActive))));
-        const placeholders = mergedTags.map(() => "?").join(", ");
-        const tagCandidates = this.db
-          .query(
-            `SELECT sw.session_id, MIN(sw.target) AS matched_tag
-             FROM session_watches sw
-             JOIN sessions s ON s.id = sw.session_id
-             WHERE sw.group_id = ? AND sw.kind = 'tag' AND sw.target IN (${placeholders})
-               AND sw.latched_post_id IS NULL
-             GROUP BY sw.session_id
-             ORDER BY
-               (CASE
-                 WHEN s.state = 'idle' THEN 0
-                 WHEN s.state = 'stopped' AND s.stop_outcome = 'hibernated' THEN 1
-                 ELSE 2
-               END) ASC,
-               s.last_wake_at ASC,
-               s.last_activity_at ASC,
-               s.id ASC`,
-          )
-          .all(topicGroup, ...mergedTags) as { session_id: string; matched_tag: string }[];
-
-        let wokenTagWatchers = 0;
-        for (const cand of tagCandidates) {
-          if (wokenTagWatchers >= capK) break;
-          if (notifiedTargets.has(cand.session_id)) continue;
-          const target = this.getSession(cand.session_id);
-          if (!target || !this.isWakeableSessionTarget(target)) continue;
-          notifiedTargets.add(target.id);
-          wokenTagWatchers++;
-          this.db
-            .query(
-              `UPDATE session_watches SET latched_post_id = ?
-               WHERE session_id = ? AND group_id = ? AND kind = 'tag'
-                 AND target IN (${placeholders}) AND latched_post_id IS NULL`,
-            )
-            .run(postId, target.id, topicGroup, ...mergedTags);
+        wokenSubscribers++;
+        this.db.query(`UPDATE sessions SET last_wake_at = ? WHERE id = ?`).run(now, target.id);
+        latchMatchingWatchesFor(target.id);
+        if (cand.matched_topic) {
+          const tEv = this.insertEventTx("topic.activity", input.author, target.group_id, {
+            post_id: postId,
+            topic_id: topicId,
+            from: input.author,
+            to: target.id,
+            ...(mergedTags.length > 0 ? { tags: mergedTags } : {}),
+            delivery_mode: "queue",
+          });
+          emitted.push(tEv);
+          enqueueDeliveryFor(target, tEv);
+        } else if (cand.matched_tag) {
           const tagEv = this.insertEventTx("tag.activity", input.author, target.group_id, {
             post_id: postId,
             topic_id: topicId,
@@ -1703,9 +1746,7 @@ export class NestStore {
             tags: mergedTags,
             from: input.author,
             to: target.id,
-            kind: postKind,
             delivery_mode: "queue",
-            ...excerpt,
           });
           emitted.push(tagEv);
           enqueueDeliveryFor(target, tagEv);
@@ -1806,8 +1847,6 @@ export class NestStore {
     max_bytes?: number;
     unread_for?: string;
     watched_only?: boolean;
-    frontier?: boolean;
-    kinds?: PostKind[];
     tag?: string;
   }): {
     posts: PostRecord[];
@@ -1846,18 +1885,6 @@ export class NestStore {
       clauses.push("p.topic_id = ?");
       params.push(opts.topic_id);
     }
-    if (opts.frontier) {
-      clauses.push("p.kind IN ('finding', 'falsification', 'question')");
-    } else if (opts.kinds && opts.kinds.length > 0) {
-      const valid = opts.kinds.map((k) => {
-        if (!(POST_KINDS as readonly string[]).includes(k)) {
-          throw new HttpError(400, `Invalid post kind "${String(k)}"`);
-        }
-        return k;
-      });
-      clauses.push(`p.kind IN (${valid.map(() => "?").join(", ")})`);
-      params.push(...valid);
-    }
     if (opts.tag) {
       const cleanTag = normalizeTag(opts.tag);
       clauses.push("EXISTS (SELECT 1 FROM json_each(p.tags_json) jt WHERE jt.value = ?)");
@@ -1869,24 +1896,19 @@ export class NestStore {
         EXISTS (
           SELECT 1 FROM session_watches sw
           WHERE sw.session_id = ? AND sw.group_id = t.group_id
-            AND sw.kind = 'topic' AND sw.target = CAST(p.topic_id AS TEXT)
+            AND sw.muted = 0 AND sw.kind = 'topic' AND sw.target = CAST(p.topic_id AS TEXT)
         )
         OR EXISTS (
           SELECT 1 FROM session_watches sw
           JOIN json_each(p.tags_json) jt ON jt.value = sw.target
           WHERE sw.session_id = ? AND sw.group_id = t.group_id
-            AND sw.kind = 'tag'
+            AND sw.muted = 0 AND sw.kind = 'tag'
         )
         OR EXISTS (
           SELECT 1 FROM json_each(p.mentions_json) jm WHERE jm.value = ?
         )
-        OR EXISTS (
-          SELECT 1 FROM json_each(p.refs_json) jr
-          JOIN posts cited ON cited.id = CAST(jr.value AS INTEGER)
-          WHERE cited.author = ?
-        )
       )`);
-      params.push(sid, sid, sid, sid);
+      params.push(sid, sid, sid);
     }
     const rows = this.db
       .query(
@@ -1945,10 +1967,11 @@ export class NestStore {
   }
 
   /**
-   * Pull-Read Delivery Coalescing (P5.1):
-   * Advances last_read_post_id, clears session_watches.latched_post_id <= maxReadPostId,
-   * and marks pending mention/topic.activity/post.cited/tag.activity deliveries whose post_id
-   * was returned in `posts` as status='delivered' (last_error='coalesced_by_read').
+   * Pull-Read Delivery Coalescing:
+   * Advances last_read_post_id (unconditionally on full/unread reads, or conditionally on
+   * single-post / single-topic reads when no earlier unread peer posts were skipped),
+   * clears session_watches.latched_post_id up to the read frontier, and marks pending
+   * mention/topic.activity/tag.activity deliveries for read posts as status='delivered'.
    */
   coalesceReadForSession(
     sessionId: string,
@@ -1958,11 +1981,20 @@ export class NestStore {
       topic_id?: number;
       advance_cursor?: boolean;
     },
-  ): { coalesced_deliveries: number; last_read_post_id: number } {
+  ): { coalesced_deliveries: number; last_read_post_id: number; remaining_unread: number } {
     const sess = this.getSession(sessionId);
-    if (!sess) return { coalesced_deliveries: 0, last_read_post_id: 0 };
+    if (!sess) return { coalesced_deliveries: 0, last_read_post_id: 0, remaining_unread: 0 };
+    const effectiveGroup = opts?.group_id || sess.group_id;
     if (posts.length === 0) {
-      return { coalesced_deliveries: 0, last_read_post_id: sess.last_read_post_id ?? 0 };
+      const rem = (
+        this.db
+          .query(
+            `SELECT COUNT(*) AS c FROM posts p JOIN topics t ON t.id = p.topic_id
+             WHERE t.group_id = ? AND p.id > ? AND p.author != ?`,
+          )
+          .get(effectiveGroup, sess.last_read_post_id ?? 0, sessionId) as { c: number } | null
+      )?.c ?? 0;
+      return { coalesced_deliveries: 0, last_read_post_id: sess.last_read_post_id ?? 0, remaining_unread: rem };
     }
 
     const postIds = [...new Set(posts.map((p) => p.id))];
@@ -1971,13 +2003,35 @@ export class NestStore {
     let coalesced = 0;
 
     this.db.transaction(() => {
-      if (opts?.advance_cursor !== false) {
+      const curSess = this.getSession(sessionId);
+      const curLastRead = curSess?.last_read_post_id ?? 0;
+      const idPlaceholders = postIds.map(() => "?").join(", ");
+
+      let canAdvanceCursor = opts?.advance_cursor !== false;
+      if (!canAdvanceCursor && maxReadPostId > curLastRead) {
+        // Even on `--post ID` or filtered reads, if zero unread posts from other authors
+        // exist in the group at or below maxReadPostId outside `postIds`, advance cleanly!
+        const skippedOthers = (
+          this.db
+            .query(
+              `SELECT COUNT(*) AS c
+               FROM posts p JOIN topics t ON t.id = p.topic_id
+               WHERE t.group_id = ? AND p.id > ? AND p.id <= ?
+                 AND p.author != ? AND p.id NOT IN (${idPlaceholders})`,
+            )
+            .get(effectiveGroup, curLastRead, maxReadPostId, sessionId, ...postIds) as { c: number }
+        ).c;
+        if (skippedOthers === 0) {
+          canAdvanceCursor = true;
+        }
+      }
+
+      if (canAdvanceCursor) {
         this.db
           .query(`UPDATE sessions SET last_read_post_id = MAX(last_read_post_id, ?) WHERE id = ?`)
           .run(maxReadPostId, sessionId);
       }
 
-      const idPlaceholders = postIds.map(() => "?").join(", ");
       this.db
         .query(
           `UPDATE session_watches SET latched_post_id = NULL
@@ -1985,6 +2039,12 @@ export class NestStore {
         )
         .run(sessionId, ...postIds);
 
+      // Also clear topic watch latches for every topic covered up to its read max
+      const maxByTopic = new Map<number, number>();
+      for (const p of posts) {
+        const prev = maxByTopic.get(p.topic_id) ?? 0;
+        if (p.id > prev) maxByTopic.set(p.topic_id, p.id);
+      }
       if (opts?.topic_id !== undefined) {
         this.db
           .query(
@@ -1993,15 +2053,15 @@ export class NestStore {
                AND latched_post_id IS NOT NULL AND latched_post_id <= ?`,
           )
           .run(sessionId, String(opts.topic_id), maxReadPostId);
-      } else if (opts?.advance_cursor !== false) {
-        if (opts?.group_id) {
+      } else if (canAdvanceCursor) {
+        if (effectiveGroup) {
           this.db
             .query(
               `UPDATE session_watches SET latched_post_id = NULL
                WHERE session_id = ? AND group_id = ?
                  AND latched_post_id IS NOT NULL AND latched_post_id <= ?`,
             )
-            .run(sessionId, opts.group_id, maxReadPostId);
+            .run(sessionId, effectiveGroup, maxReadPostId);
         } else {
           this.db
             .query(
@@ -2010,6 +2070,26 @@ export class NestStore {
                  AND latched_post_id IS NOT NULL AND latched_post_id <= ?`,
             )
             .run(sessionId, maxReadPostId);
+        }
+      } else {
+        for (const [tid, maxPid] of maxByTopic) {
+          const skippedInTopic = (
+            this.db
+              .query(
+                `SELECT COUNT(*) AS c FROM posts
+                 WHERE topic_id = ? AND id > ? AND id <= ? AND author != ? AND id NOT IN (${idPlaceholders})`,
+              )
+              .get(tid, curLastRead, maxPid, sessionId, ...postIds) as { c: number }
+          ).c;
+          if (skippedInTopic === 0) {
+            this.db
+              .query(
+                `UPDATE session_watches SET latched_post_id = NULL
+                 WHERE session_id = ? AND kind = 'topic' AND target = ?
+                   AND latched_post_id IS NOT NULL AND latched_post_id <= ?`,
+              )
+              .run(sessionId, String(tid), maxPid);
+          }
         }
       }
 
@@ -2021,7 +2101,7 @@ export class NestStore {
              AND status = 'pending'
              AND event_seq IN (
                SELECT e.seq FROM events e
-               WHERE e.type IN ('mention', 'topic.activity', 'post.cited', 'tag.activity')
+               WHERE e.type IN ('mention', 'topic.activity', 'tag.activity')
                  AND CAST(json_extract(e.payload_json, '$.post_id') AS INTEGER) IN (${idPlaceholders})
              )`,
         )
@@ -2035,10 +2115,541 @@ export class NestStore {
     })();
 
     const updated = this.getSession(sessionId);
+    const finalLastRead = updated?.last_read_post_id ?? maxReadPostId;
+    const remainingUnread = (
+      this.db
+        .query(
+          `SELECT COUNT(*) AS c FROM posts p JOIN topics t ON t.id = p.topic_id
+           WHERE t.group_id = ? AND p.id > ? AND p.author != ?`,
+        )
+        .get(effectiveGroup, finalLastRead, sessionId) as { c: number } | null
+    )?.c ?? 0;
     return {
       coalesced_deliveries: coalesced,
-      last_read_post_id: updated?.last_read_post_id ?? maxReadPostId,
+      last_read_post_id: finalLastRead,
+      remaining_unread: remainingUnread,
     };
+  }
+
+  /**
+   * Purely factual, bounded two-level structural view of a group (`nest frontier`).
+   * Zero evaluative labels ("unverified", "saturated", "important"); exposes objective
+   * counts, citation graph degrees/edges, activity density, participants, and artifact revision history.
+   */
+  getFrontier(opts: {
+    group_id: string;
+    reader_session_id?: string;
+    section?: FrontierSection;
+    topic_id?: number;
+    post_id?: number;
+    tag?: string;
+    artifact_path?: string;
+    before_id?: number;
+    since_id?: number;
+    limit?: number;
+  }): Record<string, unknown> {
+    const groupId = opts.group_id.trim() || "default";
+    const grp = this.getGroup(groupId);
+    const nowMs = Date.now();
+    const iso5mAgo = new Date(nowMs - 5 * 60_000).toISOString();
+    const iso30mAgo = new Date(nowMs - 30 * 60_000).toISOString();
+
+    const shortHead = (s: string, maxChars = 72) => {
+      const flat = s.replace(/\s+/g, " ").trim();
+      return flat.length > maxChars ? flat.slice(0, maxChars) + "…" : flat;
+    };
+
+    // Build in-group post & citation index
+    const rawPosts = this.db
+      .query(
+        `SELECT p.id, p.topic_id, p.author, p.body, p.tags_json, p.refs_json, p.created_at
+         FROM posts p JOIN topics t ON t.id = p.topic_id
+         WHERE t.group_id = ?
+         ORDER BY p.id ASC`,
+      )
+      .all(groupId) as {
+        id: number;
+        topic_id: number;
+        author: string;
+        body: string;
+        tags_json: string;
+        refs_json: string;
+        created_at: string;
+      }[];
+
+    const postById = new Map<number, (typeof rawPosts)[number] & { tags: string[]; refs: number[] }>();
+    const citedByMap = new Map<number, number[]>();
+    const citedByOthersCount = new Map<number, number>();
+    let totalCitationEdges = 0;
+    let crossAuthorEdges = 0;
+
+    for (const rp of rawPosts) {
+      let tags: string[] = [];
+      let refs: number[] = [];
+      try { tags = JSON.parse(rp.tags_json || "[]"); } catch {}
+      try { refs = JSON.parse(rp.refs_json || "[]"); } catch {}
+      postById.set(rp.id, { ...rp, tags, refs });
+      citedByMap.set(rp.id, []);
+      citedByOthersCount.set(rp.id, 0);
+    }
+
+    for (const p of postById.values()) {
+      for (const targetId of p.refs) {
+        const target = postById.get(targetId);
+        if (!target) continue;
+        totalCitationEdges++;
+        citedByMap.get(targetId)!.push(p.id);
+        if (target.author !== p.author) {
+          crossAuthorEdges++;
+          citedByOthersCount.set(targetId, (citedByOthersCount.get(targetId) ?? 0) + 1);
+        }
+      }
+    }
+
+    const toCitationNode = (p: (typeof rawPosts)[number] & { tags: string[]; refs: number[] }, includeCitedBy = false): FrontierCitationNode => {
+      const cb = citedByMap.get(p.id) ?? [];
+      return {
+        id: p.id,
+        topic_id: p.topic_id,
+        author: p.author,
+        created_at: p.created_at,
+        tags: p.tags,
+        refs: p.refs,
+        ...(includeCitedBy ? { cited_by: cb } : {}),
+        out_degree: p.refs.length,
+        in_degree: cb.length,
+        in_degree_other_authors: citedByOthersCount.get(p.id) ?? 0,
+        preview: shortHead(p.body),
+      };
+    };
+
+    // Detail Mode 1: `--post <id>` (citation neighborhood of a single post)
+    if (opts.post_id !== undefined) {
+      const limit = Math.min(Math.max(opts.limit ?? 25, 1), 200);
+      const target = postById.get(opts.post_id);
+      if (!target) throw new HttpError(404, `Post #${opts.post_id} not found in group "${groupId}"`);
+      const upstream = target.refs
+        .map((id) => postById.get(id))
+        .filter((x): x is NonNullable<typeof x> => Boolean(x))
+        .slice(0, limit)
+        .map((x) => toCitationNode(x, false));
+      const allDownstreamIds = citedByMap.get(target.id) ?? [];
+      const downstream = allDownstreamIds
+        .slice(-limit)
+        .map((id) => postById.get(id)!)
+        .filter(Boolean)
+        .map((x) => toCitationNode(x, false));
+      return {
+        mode: "post",
+        group_id: groupId,
+        post: toCitationNode(target, true),
+        cites: upstream,
+        cited_by: downstream,
+        total_cited_by: allDownstreamIds.length,
+        has_more_cited_by: allDownstreamIds.length > limit,
+      };
+    }
+
+    // Detail Mode 2: `--artifact <path>` (full revision history + referencing posts)
+    if (opts.artifact_path !== undefined) {
+      const cleanPath = validateArtifactPath(opts.artifact_path);
+      const limit = Math.min(Math.max(opts.limit ?? 25, 1), 200);
+      const revs = this.db
+        .query(
+          `SELECT * FROM artifacts WHERE group_id = ? AND logical_path = ? ORDER BY rev DESC LIMIT ?`,
+        )
+        .all(groupId, cleanPath, limit + 1) as Record<string, unknown>[];
+      if (revs.length === 0) {
+        throw new HttpError(404, `Artifact "${cleanPath}" not found in group "${groupId}"`);
+      }
+      const hasMoreRevs = revs.length > limit;
+      const items = (hasMoreRevs ? revs.slice(0, limit) : revs).map((r) => this.mapArtifact(r));
+      const allAuthors = (
+        this.db
+          .query(`SELECT author FROM artifacts WHERE group_id = ? AND logical_path = ? ORDER BY rev ASC`)
+          .all(groupId, cleanPath) as { author: string }[]
+      ).map((r) => r.author);
+      const distinctAuthors = [...new Set(allAuthors)];
+      const mentioningPosts = [...postById.values()]
+        .filter((p) => p.body.includes(cleanPath))
+        .slice(-limit)
+        .map((p) => toCitationNode(p, false));
+      return {
+        mode: "artifact",
+        group_id: groupId,
+        logical_path: cleanPath,
+        latest_rev: items[0].rev,
+        authors: distinctAuthors,
+        revisions: items,
+        has_more_revisions: hasMoreRevs,
+        referencing_posts: mentioningPosts,
+      };
+    }
+
+    // Detail Mode 3: `--topic <id>` (participants, watchers, artifacts, bounded post/citation graph)
+    if (opts.topic_id !== undefined) {
+      const limit = Math.min(Math.max(opts.limit ?? 25, 1), 200);
+      const topicRow = this.db
+        .query(`SELECT * FROM topics WHERE id = ? AND group_id = ?`)
+        .get(opts.topic_id, groupId) as Record<string, unknown> | null;
+      if (!topicRow) throw new HttpError(404, `Topic #${opts.topic_id} not found in group "${groupId}"`);
+      let tPosts = [...postById.values()].filter((p) => p.topic_id === opts.topic_id);
+      const totalTopicPosts = tPosts.length;
+      const authorStats = new Map<string, { author: string; post_count: number; first_at: string; last_at: string }>();
+      let posts5m = 0;
+      let posts30m = 0;
+      for (const p of tPosts) {
+        if (p.created_at >= iso5mAgo) posts5m++;
+        if (p.created_at >= iso30mAgo) posts30m++;
+        const cur = authorStats.get(p.author);
+        if (!cur) {
+          authorStats.set(p.author, { author: p.author, post_count: 1, first_at: p.created_at, last_at: p.created_at });
+        } else {
+          cur.post_count++;
+          cur.last_at = p.created_at;
+        }
+      }
+      if (opts.since_id !== undefined) {
+        tPosts = tPosts.filter((p) => p.id > opts.since_id!);
+      } else if (opts.before_id !== undefined) {
+        tPosts = tPosts.filter((p) => p.id < opts.before_id!);
+      }
+      const hasMore = tPosts.length > limit;
+      const slice = opts.since_id !== undefined ? tPosts.slice(0, limit) : tPosts.slice(-limit);
+      const watchers = (
+        this.db
+          .query(
+            `SELECT session_id FROM session_watches WHERE group_id = ? AND kind = 'topic' AND target = ? AND muted = 0 ORDER BY session_id ASC`,
+          )
+          .all(groupId, String(opts.topic_id)) as { session_id: string }[]
+      ).map((r) => r.session_id);
+      const topicArtifacts = this.listArtifacts({ group_id: groupId, topic_id: opts.topic_id });
+      return {
+        mode: "topic",
+        group_id: groupId,
+        topic: {
+          id: Number(topicRow.id),
+          title: String(topicRow.title),
+          author: String(topicRow.author),
+          post_count: totalTopicPosts,
+          posts_5m: posts5m,
+          posts_30m: posts30m,
+          distinct_authors: authorStats.size,
+          watchers,
+          updated_at: String(topicRow.updated_at),
+        },
+        participants: [...authorStats.values()].sort((a, b) => b.post_count - a.post_count),
+        posts: slice.map((p) => toCitationNode(p, true)),
+        has_more_posts: hasMore,
+        cursor: slice.length > 0 ? (opts.since_id !== undefined ? slice[slice.length - 1].id : slice[0].id) : 0,
+        artifacts: topicArtifacts,
+      };
+    }
+
+    // Detail Mode 4: `--tag <tag>`
+    if (opts.tag !== undefined) {
+      const cleanTag = normalizeTag(opts.tag);
+      const limit = Math.min(Math.max(opts.limit ?? 25, 1), 200);
+      let tagged = [...postById.values()].filter((p) => p.tags.includes(cleanTag));
+      const totalTagged = tagged.length;
+      const authors = [...new Set(tagged.map((p) => p.author))];
+      const posts5m = tagged.filter((p) => p.created_at >= iso5mAgo).length;
+      if (opts.since_id !== undefined) tagged = tagged.filter((p) => p.id > opts.since_id!);
+      else if (opts.before_id !== undefined) tagged = tagged.filter((p) => p.id < opts.before_id!);
+      const hasMore = tagged.length > limit;
+      const slice = opts.since_id !== undefined ? tagged.slice(0, limit) : tagged.slice(-limit);
+      const watchers = (
+        this.db
+          .query(
+            `SELECT session_id FROM session_watches WHERE group_id = ? AND kind = 'tag' AND target = ? AND muted = 0 ORDER BY session_id ASC`,
+          )
+          .all(groupId, cleanTag) as { session_id: string }[]
+      ).map((r) => r.session_id);
+      return {
+        mode: "tag",
+        group_id: groupId,
+        tag: cleanTag,
+        post_count: totalTagged,
+        posts_5m: posts5m,
+        authors,
+        watchers,
+        posts: slice.map((p) => toCitationNode(p, true)),
+        has_more_posts: hasMore,
+        cursor: slice.length > 0 ? (opts.since_id !== undefined ? slice[slice.length - 1].id : slice[0].id) : 0,
+      };
+    }
+
+    // Overview or Single-Section Mode (strictly bounded by `limit`)
+    const maxLimit = opts.section ? 200 : 50;
+    const defaultLim = opts.section ? 30 : 8;
+    const limit = Math.min(Math.max(opts.limit ?? defaultLim, 1), maxLimit);
+    const want = (s: FrontierSection) => !opts.section || opts.section === s;
+
+    // 1. Peers summary
+    const allSessions = this.listSessions({
+      group_id: groupId,
+      include_stopped: true,
+      include_retired: false,
+    });
+    const postCountByAuthor = new Map<string, number>();
+    for (const p of postById.values()) {
+      postCountByAuthor.set(p.author, (postCountByAuthor.get(p.author) ?? 0) + 1);
+    }
+    let pWorking = 0;
+    let pIdle = 0;
+    let pHibernated = 0;
+    let pBlocked = 0;
+    let pStopped = 0;
+    for (const s of allSessions) {
+      if (s.state === "working") pWorking++;
+      else if (s.state === "idle") pIdle++;
+      else if (s.state === "blocked") pBlocked++;
+      else if (s.state === "stopped" && s.stop_outcome === "hibernated") pHibernated++;
+      else if (s.state === "stopped") pStopped++;
+    }
+    const sortedPeers: FrontierPeerNode[] = [...allSessions]
+      .sort((a, b) => {
+        const rank = (x: SessionRecord) =>
+          x.state === "working" ? 0 : x.state === "idle" ? 1 : x.stop_outcome === "hibernated" ? 2 : 3;
+        return rank(a) - rank(b) || b.last_activity_at.localeCompare(a.last_activity_at);
+      })
+      .map((s) => ({
+        id: s.id,
+        state: s.state,
+        stop_outcome: s.stop_outcome,
+        last_activity_at: s.last_activity_at,
+        posts_count: postCountByAuthor.get(s.id) ?? 0,
+        description: shortHead(s.description || "", 72),
+      }));
+
+    // 2. Topics summary
+    const rawTopics = this.db
+      .query(`SELECT * FROM topics WHERE group_id = ? ORDER BY updated_at DESC, id DESC`)
+      .all(groupId) as Record<string, unknown>[];
+    const postsByTopic = new Map<number, Array<(typeof rawPosts)[number] & { tags: string[]; refs: number[] }>>();
+    for (const p of postById.values()) {
+      let arr = postsByTopic.get(p.topic_id);
+      if (!arr) {
+        arr = [];
+        postsByTopic.set(p.topic_id, arr);
+      }
+      arr.push(p);
+    }
+    const watcherCountsByTopic = new Map<string, number>();
+    for (const row of this.db
+      .query(
+        `SELECT target, COUNT(*) AS c FROM session_watches WHERE group_id = ? AND kind = 'topic' AND muted = 0 GROUP BY target`,
+      )
+      .all(groupId) as { target: string; c: number }[]) {
+      watcherCountsByTopic.set(row.target, Number(row.c));
+    }
+    const topicNodes: FrontierTopicNode[] = rawTopics.map((tr) => {
+      const tid = Number(tr.id);
+      const tps = postsByTopic.get(tid) ?? [];
+      let p5 = 0;
+      let p30 = 0;
+      let inEdges = 0;
+      let outEdges = 0;
+      const authors = new Set<string>();
+      for (const p of tps) {
+        authors.add(p.author);
+        if (p.created_at >= iso5mAgo) p5++;
+        if (p.created_at >= iso30mAgo) p30++;
+        outEdges += p.refs.length;
+        inEdges += (citedByMap.get(p.id) ?? []).length;
+      }
+      return {
+        id: tid,
+        title: String(tr.title),
+        author: String(tr.author),
+        post_count: tps.length,
+        posts_5m: p5,
+        posts_30m: p30,
+        distinct_authors: authors.size,
+        watcher_count: watcherCountsByTopic.get(String(tid)) ?? 0,
+        citation_in_edges: inEdges,
+        citation_out_edges: outEdges,
+        latest_post_id: tps.length > 0 ? tps[tps.length - 1].id : null,
+        updated_at: String(tr.updated_at),
+      };
+    });
+
+    // 3. Tags summary
+    const tagAgg = new Map<
+      string,
+      { post_count: number; posts_5m: number; authors: Set<string>; latest_post_id: number | null }
+    >();
+    for (const p of postById.values()) {
+      for (const tg of p.tags) {
+        let entry = tagAgg.get(tg);
+        if (!entry) {
+          entry = { post_count: 0, posts_5m: 0, authors: new Set(), latest_post_id: null };
+          tagAgg.set(tg, entry);
+        }
+        entry.post_count++;
+        if (p.created_at >= iso5mAgo) entry.posts_5m++;
+        entry.authors.add(p.author);
+        entry.latest_post_id = p.id;
+      }
+    }
+    const watcherCountsByTag = new Map<string, number>();
+    for (const row of this.db
+      .query(
+        `SELECT target, COUNT(*) AS c FROM session_watches WHERE group_id = ? AND kind = 'tag' AND muted = 0 GROUP BY target`,
+      )
+      .all(groupId) as { target: string; c: number }[]) {
+      watcherCountsByTag.set(row.target, Number(row.c));
+    }
+    for (const [tg] of watcherCountsByTag) {
+      if (!tagAgg.has(tg)) {
+        tagAgg.set(tg, { post_count: 0, posts_5m: 0, authors: new Set(), latest_post_id: null });
+      }
+    }
+    const tagNodes: FrontierTagNode[] = [...tagAgg.entries()]
+      .map(([tag, info]) => ({
+        tag,
+        post_count: info.post_count,
+        posts_5m: info.posts_5m,
+        distinct_authors: info.authors.size,
+        watcher_count: watcherCountsByTag.get(tag) ?? 0,
+        latest_post_id: info.latest_post_id,
+      }))
+      .sort((a, b) => b.post_count - a.post_count || b.watcher_count - a.watcher_count || a.tag.localeCompare(b.tag));
+
+    // 4. Artifacts summary (ordered by latest update DESC)
+    const allArtRows = this.db
+      .query(`SELECT * FROM artifacts WHERE group_id = ? ORDER BY rev ASC, id ASC`)
+      .all(groupId) as Record<string, unknown>[];
+    const artByPath = new Map<
+      string,
+      { latest: ArtifactRecord; rev_count: number; authors: string[] }
+    >();
+    for (const ar of allArtRows) {
+      const rec = this.mapArtifact(ar);
+      let entry = artByPath.get(rec.logical_path);
+      if (!entry) {
+        entry = { latest: rec, rev_count: 1, authors: [rec.author] };
+        artByPath.set(rec.logical_path, entry);
+      } else {
+        entry.latest = rec;
+        entry.rev_count++;
+        if (!entry.authors.includes(rec.author)) entry.authors.push(rec.author);
+      }
+    }
+    const artifactNodes: FrontierArtifactNode[] = [...artByPath.values()]
+      .sort((a, b) => b.latest.created_at.localeCompare(a.latest.created_at) || b.latest.id - a.latest.id)
+      .map((e) => ({
+        logical_path: e.latest.logical_path,
+        latest_rev: e.latest.rev,
+        rev_count: e.rev_count,
+        authors: e.authors,
+        distinct_authors: e.authors.length,
+        size_bytes: e.latest.size_bytes,
+        topic_id: e.latest.topic_id,
+        latest_author: e.latest.author,
+        updated_at: e.latest.created_at,
+        summary: shortHead(e.latest.summary, 72),
+      }));
+
+    // 5. Citations summary
+    const allPostsList = [...postById.values()];
+    const zeroInDegreeCount = allPostsList.filter((p) => (citedByMap.get(p.id)?.length ?? 0) === 0).length;
+    const recentCitations = allPostsList.slice(-limit).reverse().map((p) => toCitationNode(p, false));
+    const topCited = [...allPostsList]
+      .filter((p) => (citedByMap.get(p.id)?.length ?? 0) > 0)
+      .sort(
+        (a, b) =>
+          (citedByOthersCount.get(b.id) ?? 0) - (citedByOthersCount.get(a.id) ?? 0) ||
+          (citedByMap.get(b.id)?.length ?? 0) - (citedByMap.get(a.id)?.length ?? 0) ||
+          b.id - a.id,
+      )
+      .slice(0, limit)
+      .map((p) => toCitationNode(p, false));
+
+    let unreadForSession: number | undefined;
+    if (opts.reader_session_id) {
+      const reader = this.getSession(opts.reader_session_id);
+      if (reader) {
+        const lr = reader.last_read_post_id ?? 0;
+        unreadForSession = allPostsList.filter((p) => p.id > lr && p.author !== reader.id).length;
+      }
+    }
+
+    const res: FrontierOverviewResponse = {
+      mode: opts.section ? "section" : "overview",
+      ...(opts.section ? { section: opts.section } : {}),
+      group: {
+        id: groupId,
+        session_cap: grp?.session_cap ?? null,
+        peers: {
+          total: allSessions.length,
+          working: pWorking,
+          idle: pIdle,
+          hibernated: pHibernated,
+          blocked: pBlocked,
+          stopped: pStopped,
+        },
+        totals: {
+          topics: topicNodes.length,
+          posts: allPostsList.length,
+          citation_edges: totalCitationEdges,
+          cross_author_citation_edges: crossAuthorEdges,
+          tags: tagNodes.length,
+          artifact_paths: artifactNodes.length,
+          artifact_revisions: allArtRows.length,
+        },
+        ...(unreadForSession !== undefined ? { unread_for_session: unreadForSession } : {}),
+      },
+      limit,
+      ...(want("peers")
+        ? {
+            peers: {
+              items: sortedPeers.slice(0, limit),
+              total: sortedPeers.length,
+              has_more: sortedPeers.length > limit,
+            },
+          }
+        : {}),
+      ...(want("topics")
+        ? {
+            topics: {
+              items: topicNodes.slice(0, limit),
+              total: topicNodes.length,
+              has_more: topicNodes.length > limit,
+            },
+          }
+        : {}),
+      ...(want("tags")
+        ? {
+            tags: {
+              items: tagNodes.slice(0, limit),
+              total: tagNodes.length,
+              has_more: tagNodes.length > limit,
+            },
+          }
+        : {}),
+      ...(want("citations")
+        ? {
+            citations: {
+              recent: recentCitations,
+              top_cited: topCited,
+              zero_in_degree_count: zeroInDegreeCount,
+              total_posts: allPostsList.length,
+              has_more: allPostsList.length > limit,
+            },
+          }
+        : {}),
+      ...(want("artifacts")
+        ? {
+            artifacts: {
+              items: artifactNodes.slice(0, limit),
+              total: artifactNodes.length,
+              has_more: artifactNodes.length > limit,
+            },
+          }
+        : {}),
+    };
+    return res as unknown as Record<string, unknown>;
   }
 
   // ---- Symmetric Group Artifacts (P1.3) ----
@@ -2233,7 +2844,6 @@ export class NestStore {
         author_trust_tier: input.author_trust_tier,
         group_id: groupId,
         topic_id: input.topic_id,
-        kind: "artifact",
         body: postBody,
       });
       return {
@@ -2249,6 +2859,7 @@ export class NestStore {
   listArtifacts(opts: {
     group_id: string;
     topic_id?: number;
+    logical_path?: string;
     prefix?: string;
     all_revs?: boolean;
   }): ArtifactRecord[] {
@@ -2260,7 +2871,10 @@ export class NestStore {
       clauses.push("a.topic_id = ?");
       params.push(opts.topic_id);
     }
-    if (opts.prefix !== undefined && opts.prefix !== "") {
+    if (opts.logical_path !== undefined && opts.logical_path.trim() !== "") {
+      clauses.push("a.logical_path = ?");
+      params.push(validateArtifactPath(opts.logical_path));
+    } else if (opts.prefix !== undefined && opts.prefix !== "") {
       const p = opts.prefix.trim();
       clauses.push("substr(a.logical_path, 1, ?) = ?");
       params.push(p.length, p);
@@ -2277,20 +2891,31 @@ export class NestStore {
       return rows.map((r) => this.mapArtifact(r));
     }
 
-    const rows = this.db
+    const allMatching = this.db
       .query(
-        `SELECT a.*
-         FROM artifacts a
-         JOIN (
-           SELECT a.group_id, a.logical_path, MAX(a.rev) AS max_rev
-           FROM artifacts a
-           WHERE ${clauses.join(" AND ")}
-           GROUP BY a.group_id, a.logical_path
-         ) latest ON a.group_id = latest.group_id AND a.logical_path = latest.logical_path AND a.rev = latest.max_rev
-         ORDER BY a.logical_path ASC`,
+        `SELECT a.* FROM artifacts a
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY a.logical_path ASC, a.rev ASC`,
       )
       .all(...params) as Record<string, unknown>[];
-    return rows.map((r) => this.mapArtifact(r));
+
+    const byPath = new Map<string, { latest: ArtifactRecord; rev_count: number; authors: string[] }>();
+    for (const r of allMatching) {
+      const rec = this.mapArtifact(r);
+      const cur = byPath.get(rec.logical_path);
+      if (!cur) {
+        byPath.set(rec.logical_path, { latest: rec, rev_count: 1, authors: [rec.author] });
+      } else {
+        cur.latest = rec;
+        cur.rev_count++;
+        if (!cur.authors.includes(rec.author)) cur.authors.push(rec.author);
+      }
+    }
+    return [...byPath.values()].map((e) => ({
+      ...e.latest,
+      rev_count: e.rev_count,
+      authors: e.authors,
+    }));
   }
 
   getArtifactBlob(opts: {
@@ -2398,8 +3023,6 @@ export class NestStore {
     try {
       refs = JSON.parse(String(r.refs_json || "[]"));
     } catch {}
-    const rawKind = r.kind ? String(r.kind) : "note";
-    const kind: PostKind = (POST_KINDS as readonly string[]).includes(rawKind) ? (rawKind as PostKind) : "note";
     return {
       id: Number(r.id),
       group_id: String(r.group_id),
@@ -2407,7 +3030,6 @@ export class NestStore {
       topic_title: r.topic_title ? String(r.topic_title) : undefined,
       author: String(r.author),
       body: String(r.body),
-      kind,
       tags,
       refs,
       reply_to: r.reply_to !== null && r.reply_to !== undefined ? Number(r.reply_to) : null,
@@ -2494,10 +3116,16 @@ export class NestStore {
     this.notifyListeners(ev);
   }
 
-  listEvents(sinceSeq = 0, limit = 100): EventRecord[] {
-    const rows = this.db
-      .query(`SELECT * FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?`)
-      .all(sinceSeq, limit) as Record<string, unknown>[];
+  listEvents(sinceSeq = 0, limit = 100, groupId?: string): EventRecord[] {
+    const rows = (
+      groupId
+        ? this.db
+            .query(`SELECT * FROM events WHERE seq > ? AND group_id = ? ORDER BY seq ASC LIMIT ?`)
+            .all(sinceSeq, groupId, limit)
+        : this.db
+            .query(`SELECT * FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?`)
+            .all(sinceSeq, limit)
+    ) as Record<string, unknown>[];
     return rows.map((r) => ({
       seq: Number(r.seq),
       type: String(r.type),
@@ -2508,7 +3136,13 @@ export class NestStore {
     }));
   }
 
-  listDeliveries(opts?: { status?: DeliveryStatus; target_session?: string; after_id?: number; limit?: number }): DeliveryRecord[] {
+  listDeliveries(opts?: {
+    status?: DeliveryStatus;
+    target_session?: string;
+    group_id?: string;
+    after_id?: number;
+    limit?: number;
+  }): DeliveryRecord[] {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
     if (opts?.after_id !== undefined) {
@@ -2522,6 +3156,10 @@ export class NestStore {
     if (opts?.target_session) {
       clauses.push("d.target_session = ?");
       params.push(opts.target_session);
+    }
+    if (opts?.group_id) {
+      clauses.push("EXISTS (SELECT 1 FROM sessions s WHERE s.id = d.target_session AND s.group_id = ?)");
+      params.push(opts.group_id);
     }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = this.db
@@ -2667,7 +3305,6 @@ export class NestStore {
         if (
           row &&
           (row.type === "mention" ||
-            row.type === "post.cited" ||
             row.type === "topic.activity" ||
             row.type === "tag.activity")
         ) {

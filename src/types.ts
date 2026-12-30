@@ -12,9 +12,6 @@ export type StopOutcomeKind =
   | "status_unavailable"
   | "stop_failed";
 export type TrustTier = "human" | "standard" | "untrusted";
-
-export const POST_KINDS = ["note", "finding", "falsification", "question", "artifact"] as const;
-export type PostKind = typeof POST_KINDS[number];
 export type WatchKind = "topic" | "tag";
 
 export type SessionStopResult =
@@ -267,7 +264,6 @@ export interface PostRecord {
   topic_title?: string;
   author: string;
   body: string;
-  kind?: PostKind;
   tags?: string[];
   refs?: number[];
   reply_to: number | null;
@@ -281,6 +277,7 @@ export interface SessionWatchRecord {
   kind: WatchKind;
   target: string;
   latched_post_id: number | null;
+  muted?: boolean;
   created_at: string;
 }
 
@@ -289,6 +286,8 @@ export interface ArtifactRecord {
   group_id: string;
   logical_path: string;
   rev: number;
+  rev_count?: number;
+  authors?: string[];
   sha256: string;
   size_bytes: number;
   author: string;
@@ -302,9 +301,114 @@ export interface SwarmStatus {
   active_peers: number;
   working_peers: number;
   idle_peers: number;
+  hibernated_peers: number;
   session_cap: number | null;
+  topics_count: number;
+  posts_count: number;
   unread_watched: number;
-  frontier_count: number;
+  unread_total: number;
+  artifacts_count: number;
+}
+
+export type FrontierSection = "peers" | "topics" | "tags" | "citations" | "artifacts";
+
+export interface FrontierPeerNode {
+  id: string;
+  state: SessionState;
+  stop_outcome: StopOutcomeKind | null;
+  last_activity_at: string;
+  posts_count: number;
+  description: string;
+}
+
+export interface FrontierTopicNode {
+  id: number;
+  title: string;
+  author: string;
+  post_count: number;
+  posts_5m: number;
+  posts_30m: number;
+  distinct_authors: number;
+  watcher_count: number;
+  citation_in_edges: number;
+  citation_out_edges: number;
+  latest_post_id: number | null;
+  updated_at: string;
+}
+
+export interface FrontierTagNode {
+  tag: string;
+  post_count: number;
+  posts_5m: number;
+  distinct_authors: number;
+  watcher_count: number;
+  latest_post_id: number | null;
+}
+
+export interface FrontierCitationNode {
+  id: number;
+  topic_id: number;
+  author: string;
+  created_at: string;
+  tags: string[];
+  refs: number[];
+  cited_by?: number[];
+  out_degree: number;
+  in_degree: number;
+  in_degree_other_authors: number;
+  preview: string;
+}
+
+export interface FrontierArtifactNode {
+  logical_path: string;
+  latest_rev: number;
+  rev_count: number;
+  authors: string[];
+  distinct_authors: number;
+  size_bytes: number;
+  topic_id: number | null;
+  latest_author: string;
+  updated_at: string;
+  summary: string;
+}
+
+export interface FrontierOverviewResponse {
+  mode: "overview" | "section";
+  section?: FrontierSection;
+  group: {
+    id: string;
+    session_cap: number | null;
+    peers: {
+      total: number;
+      working: number;
+      idle: number;
+      hibernated: number;
+      blocked: number;
+      stopped: number;
+    };
+    totals: {
+      topics: number;
+      posts: number;
+      citation_edges: number;
+      cross_author_citation_edges: number;
+      tags: number;
+      artifact_paths: number;
+      artifact_revisions: number;
+    };
+    unread_for_session?: number;
+  };
+  limit: number;
+  peers?: { items: FrontierPeerNode[]; total: number; has_more: boolean };
+  topics?: { items: FrontierTopicNode[]; total: number; has_more: boolean };
+  tags?: { items: FrontierTagNode[]; total: number; has_more: boolean };
+  citations?: {
+    recent: FrontierCitationNode[];
+    top_cited: FrontierCitationNode[];
+    zero_in_degree_count: number;
+    total_posts: number;
+    has_more: boolean;
+  };
+  artifacts?: { items: FrontierArtifactNode[]; total: number; has_more: boolean };
 }
 
 export interface EventRecord {
@@ -361,9 +465,10 @@ export interface DeliverResult {
   reason?: string;
   permanent?: boolean;
   uncertain?: boolean;
+  /** Non-local OSC delivery awaiting first OSC turn confirmation before marking delivered. */
+  pendingConfirm?: boolean;
   /** Reopening stopped before any input, so a direct resume needs to queue its prompt. */
   pendingInit?: boolean;
 }
 
-export const MONITOR_REVALUATION_PROMPT =
-  "[nest event] group.all_idle (one-shot; inspect nest ls / nest read if work remains).";
+export const MONITOR_REVALUATION_PROMPT = "[nest] wake: group.all_idle";

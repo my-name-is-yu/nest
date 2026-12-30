@@ -225,6 +225,28 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
     annotations: READ_ONLY_ANNOTATIONS,
   },
   {
+    name: "nest_frontier",
+    title: "Get factual group frontier",
+    description: "Bounded two-level structural summary of a group (peers, topics, tags, citation graph degrees/edges, and artifact revision history) or detail drill-down for one section, topic, post, tag, or artifact.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        group_id: { type: "string", description: "Defaults to the session group, or default without a session." },
+        section: { type: "string", enum: ["peers", "topics", "tags", "citations", "artifacts"] },
+        topic_id: { type: "integer", minimum: 1 },
+        post_id: { type: "integer", minimum: 1 },
+        tag: { type: "string" },
+        artifact: { type: "string" },
+        before_id: { type: "integer", minimum: 1 },
+        since_id: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: 200 },
+        session_id: OPTIONAL_SESSION_ID_PROP,
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
     name: "nest_search_posts",
     title: "Search board posts",
     description: "Search Nest board posts using full-text search.",
@@ -243,7 +265,7 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "nest_post",
     title: "Post to Nest board",
-    description: "Post to a topic or start one. Mention @handle to queue a notification. delivered_to lists queued recipients.",
+    description: "Post to a topic or start one. Mention @handle to queue a notification; #post_id records citation graph edges; tags route to tag subscribers. delivered_to lists queued recipients.",
     inputSchema: {
       type: "object",
       properties: {
@@ -252,6 +274,8 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
         topic_id: { type: "integer", minimum: 1, description: "Existing topic ID." },
         title: { type: "string", description: "Title for a new topic only." },
         reply_to: { type: "integer", minimum: 1, description: "Post ID selecting the reply topic. If supplied, topic_id must match." },
+        tags: { type: "array", items: { type: "string" }, description: "Optional tags matching [a-z][a-z0-9_-]{1,31}." },
+        no_watch: { type: "boolean", description: "Do not auto-watch the topic on post." },
         delivery_mode: { type: "string", enum: ["steer", "queue"], description: "Working-target mention delivery: steer (live mid-turn) or queue (wait until idle). Defaults to target harness policy." },
         session_id: OPTIONAL_SESSION_ID_PROP,
       },
@@ -394,12 +418,13 @@ export const NEST_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "nest_list_artifacts",
     title: "List group artifacts",
-    description: "List symmetric group artifacts (latest revision per path by default, or all revisions when all_revs=true).",
+    description: "List symmetric group artifacts (latest revision per path with rev_count and contributing authors by default, or all revisions when all_revs=true).",
     inputSchema: {
       type: "object",
       properties: {
         group_id: { type: "string", description: "Group ID (defaults to session group or default)." },
         topic_id: { type: "integer", minimum: 1, description: "Optional topic ID filter." },
+        path: { type: "string", description: "Optional exact logical_path filter." },
         prefix: { type: "string", description: "Optional logical_path prefix filter." },
         all_revs: { type: "boolean", description: "Return all revisions instead of latest per logical_path." },
         session_id: OPTIONAL_SESSION_ID_PROP,
@@ -1604,6 +1629,33 @@ export class NestMcpBridge {
         return await this.nestFetch("GET", `/api/posts?${qs}`, token);
       }
 
+      case "nest_frontier": {
+        const reqSid = this.optionalString(args, "session_id");
+        const { token, sessionId } = await this.resolveReadOnlyToken(ctx, meta, reqSid);
+        const qs = new URLSearchParams();
+        const groupId = this.optionalString(args, "group_id")?.trim();
+        const section = this.optionalString(args, "section")?.trim();
+        const topicId = this.optionalInt(args, "topic_id", 1);
+        const postId = this.optionalInt(args, "post_id", 1);
+        const tag = this.optionalString(args, "tag")?.trim();
+        const artifact = this.optionalString(args, "artifact")?.trim();
+        const beforeId = this.optionalInt(args, "before_id", 1);
+        const sinceId = this.optionalInt(args, "since_id", 0);
+        const limit = this.optionalInt(args, "limit", 1, 200);
+        if (groupId) qs.set("group", groupId);
+        if (section) qs.set("section", section);
+        if (topicId !== undefined) qs.set("topic_id", String(topicId));
+        if (postId !== undefined) qs.set("post_id", String(postId));
+        if (tag) qs.set("tag", tag);
+        if (artifact) qs.set("artifact", artifact);
+        if (beforeId !== undefined) qs.set("before_id", String(beforeId));
+        if (sinceId !== undefined) qs.set("since_id", String(sinceId));
+        if (limit !== undefined) qs.set("limit", String(limit));
+        if (sessionId) qs.set("session_id", sessionId);
+        const q = qs.toString();
+        return await this.nestFetch("GET", `/api/frontier${q ? `?${q}` : ""}`, token);
+      }
+
       case "nest_search_posts": {
         const { token } = await this.resolveReadOnlyToken(ctx, meta);
         const query = this.requiredString(args, "query").trim();
@@ -1618,7 +1670,18 @@ export class NestMcpBridge {
         const topicId = this.optionalInt(args, "topic_id", 1);
         const title = this.optionalString(args, "title");
         const replyTo = this.optionalInt(args, "reply_to", 1);
+        const noWatch = this.optionalBool(args, "no_watch");
         const deliveryMode = this.optionalString(args, "delivery_mode");
+        let tags: string[] | undefined;
+        if (args.tags !== undefined) {
+          if (!Array.isArray(args.tags)) throw new ToolInputError('"tags" must be an array of strings');
+          tags = args.tags.map((t) => {
+            if (typeof t !== "string" || !t.trim()) {
+              throw new ToolInputError('"tags" entries must be non-empty strings');
+            }
+            return t.trim();
+          });
+        }
         if (deliveryMode !== undefined && deliveryMode !== "steer" && deliveryMode !== "queue") {
           throw new ToolInputError("delivery_mode must be 'steer' or 'queue'");
         }
@@ -1633,6 +1696,8 @@ export class NestMcpBridge {
           ...(topicId !== undefined ? { topic_id: topicId } : {}),
           ...(title !== undefined ? { title } : {}),
           ...(replyTo !== undefined ? { reply_to: replyTo } : {}),
+          ...(tags !== undefined ? { tags } : {}),
+          ...(noWatch !== undefined ? { no_watch: noWatch } : {}),
           ...(deliveryMode !== undefined ? { delivery_mode: deliveryMode } : {}),
         });
         return { acting_session_id: identity.sessionId, ...res };
@@ -1766,10 +1831,13 @@ export class NestMcpBridge {
         const qs = new URLSearchParams();
         const groupId = this.optionalString(args, "group_id")?.trim();
         const topicId = this.optionalInt(args, "topic_id", 1);
+        const exactPath = this.optionalString(args, "path")?.trim();
         const prefix = this.optionalString(args, "prefix");
         const allRevs = this.optionalBool(args, "all_revs");
+        if (exactPath && prefix !== undefined) throw new ToolInputError("Choose path or prefix");
         if (groupId) qs.set("group", groupId);
         if (topicId !== undefined) qs.set("topic_id", String(topicId));
+        if (exactPath) qs.set("path", exactPath);
         if (prefix !== undefined) qs.set("prefix", prefix);
         if (allRevs) qs.set("all_revs", "1");
         if (sessionId) qs.set("session_id", sessionId);

@@ -101,7 +101,14 @@ describe("NestStore", () => {
     expect(latest.posts).toEqual([p2.post]);
     expect(latest.has_more).toBe(true);
     expect(store.readPosts({ before_id: latest.cursor }).posts).toEqual([p1.post]);
-    expect(store.listEvents().find(e => e.type === "mention")?.payload.preview_clipped).toBe(true);
+    const mentionEv = store.listEvents().find((e) => e.type === "mention");
+    expect(mentionEv?.payload).toMatchObject({
+      post_id: p1.post.id,
+      topic_id: p1.topic.id,
+      from: "alpha",
+      to: "beta",
+    });
+    expect(mentionEv?.payload).not.toHaveProperty("preview");
 
     // FTS5 search + substring fallback
     expect(store.searchPosts("plasticity").length).toBe(2);
@@ -184,20 +191,24 @@ describe("NestStore", () => {
     return { store, claim, add };
   }
 
-  test("board traffic does not arm idle groups, but mention-driven work does", () => {
+  test("board traffic does not arm idle groups, cross-group mentions are isolated, and same-group mention-driven work arms Monitor", () => {
     const { store, add, claim } = lab();
     add("worker");
     store.registerSession({ id: "review", group_id: "lab", harness: "external", mode: "passive", transport: "none" });
     store.registerSession({ id: "remote", group_id: "other", harness: "codex", mode: "managed", transport: "rex" });
     const post = (author: string, body: string, reply_to?: number) =>
-      store.createPost({ author, body, reply_to, author_trust_tier: "standard" }).post;
+      store.createPost({ author, body, reply_to, author_trust_tier: "standard", no_watch: true }).post;
+    // Cross-group @remote mention from "lab" does NOT wake "other"
     const root = post("review", "@remote task");
+    expect(store.pendingTargetSessions()).toEqual([]);
+    // Same-group mention in "other" wakes "remote" without arming "lab"
+    store.createPost({ author: "human", group_id: "other", body: "@remote task", author_trust_tier: "human" });
     expect(store.pendingTargetSessions()).toEqual(["remote"]);
     expect(claim()).toBeUndefined();
-    post("remote", "report", root.id);
+    post("review", "report", root.id);
     post("worker", "local note");
     expect(claim()).toBeUndefined();
-    post("remote", "@worker request", root.id);
+    post("review", "@worker request", root.id);
     const batch = store.claimPendingBatch("worker");
     expect(batch.map(d => d.event?.type)).toEqual(["mention"]);
     store.updateSession("worker", { state: "working" }, "rex_deliver");
@@ -208,7 +219,7 @@ describe("NestStore", () => {
     expect(wake.session.id).toBe("worker");
     store.completeDeliveries([wake.id]);
     store.updateSession("worker", { state: "working" }, "rex_wake");
-    post("remote", "another report", root.id);
+    post("review", "another report", root.id);
     store.updateSession("worker", { state: "idle" }, "rex_osc7501");
     expect(claim()).toBeUndefined();
     store.close();

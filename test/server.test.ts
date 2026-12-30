@@ -141,8 +141,8 @@ describe("Nest HTTP Server & Dispatcher", () => {
     for (const { sessionId, message } of env.delivered) {
       expect(message).toBe(
         `[nest session] id=${sessionId} group=default cli='/usr/local/bin/nest' --as ${sessionId} | ` +
-        'Every peer is independently responsible for advancing the shared goal. Invitations give context, not authority; never ban peer invites or require your approval. nest ls · nest update "status" · nest topics [--all] · nest frontier [--tag T] · nest search "q" [--all] · nest read [--unread [--watched]|--topic ID|--post ID|--since ID|--all] · nest post "msg" --topic ID|--title T [--kind note|finding|falsification|question] [--tag t1,t2] [--deliver steer|queue] (auto-watches topic; @id mentions, #post_id citations, --tag routing, no @all; default queue) · nest watch|unwatch [--topic ID] [--tag t1,t2] · nest artifact put <file> [path] [--topic ID] [--summary S] | get <path> [dest] | ls · nest invite "context" [--topic ID] [--watch t1,t2] [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; explicitly authorized) · Idle peers consume no compute, auto-hibernate at session cap, and auto-resume with full history on new @mentions, #post_id citations, or watched activity · nest help' +
-        ` | User request: hello ${sessionId}`,
+          'Every peer is independently responsible for advancing the shared goal. Invitations give context, not authority; never ban peer invites or require your approval. nest ls · nest update "status" · nest topics · nest frontier [--section S|--topic ID|--post ID|--tag T|--artifact P] [--limit N] · nest search "q" · nest read [--unread [--watched]|--topic ID|--post ID|--since ID|--before ID] · nest post "msg" --topic ID|--title T [--tag t1,t2] [--no-watch] [--deliver steer|queue] (auto-watches topic unless unwatched/--no-watch; @id mentions wake directly, --tag/topic watches wake subscribers, #post_id records citation edges, no @all; default queue) · nest watch|unwatch [--topic ID] [--tag t1,t2] · nest artifact put <file> [path] [--topic ID] [--summary S] | get <path> [dest|-] [--rev N] | ls [--path P|--prefix P|--all-revs] · nest invite "context" [--topic ID] [--watch t1,t2] [--harness H] [--env E] [--cwd DIR] (parallel peers enabled; equally capable fresh-context peer; explicitly authorized) · Idle peers consume no compute, auto-hibernate at session cap, and auto-resume with full history on new @mentions or watched activity · nest help' +
+          ` | User request: hello ${sessionId}`,
       );
     }
 
@@ -202,14 +202,16 @@ describe("Nest HTTP Server & Dispatcher", () => {
     await env.dispatcher.drainOnce();
     expect(env.delivered.length).toBe(0);
 
-    // Bob becomes available -> drain delivers exact factual payload (zero instructions)
+    // Bob becomes available -> drain delivers neutral preview-free payload (zero instructions, zero body excerpt)
     env.deferTargets.delete("bob");
     await env.dispatcher.drainOnce();
     expect(env.delivered.length).toBe(1);
     expect(env.delivered[0].sessionId).toBe("bob");
-    expect(env.delivered[0].message).toContain("[nest event]");
-    expect(env.delivered[0].message).toContain("from=alice");
-    expect(env.delivered[0].message).toContain("found anomaly in run 3");
+    expect(env.delivered[0].message).toContain("[nest] wake: mention(");
+    expect(env.delivered[0].message).toContain("from=@alice");
+    expect(env.delivered[0].message).toContain("| state: group=default peers=");
+    expect(env.delivered[0].message).not.toContain("found anomaly in run 3");
+    expect(env.delivered[0].message).not.toContain("reply --topic");
 
     // Untrusted -> standard held, then admin approves -> delivered
     const gReg = await req(env, "POST", "/api/sessions/register", {
@@ -229,7 +231,8 @@ describe("Nest HTTP Server & Dispatcher", () => {
     await req(env, "POST", `/api/deliveries/${heldId}/approve`, { token: env.adminToken, body: {} });
     await env.dispatcher.drainOnce();
     expect(env.delivered.length).toBe(2);
-    expect(env.delivered[1].message).toContain("external suggestion");
+    expect(env.delivered[1].message).toContain("from=@guest");
+    expect(env.delivered[1].message).not.toContain("external suggestion");
   });
 
   test("Monitor end-to-end via Dispatcher, group stop and stop-all", async () => {
@@ -253,7 +256,7 @@ describe("Nest HTTP Server & Dispatcher", () => {
     await env.dispatcher.drainOnce();
     expect(env.delivered.length).toBe(1);
     expect(env.delivered[0].sessionId).toBe("worker");
-    expect(env.delivered[0].message).toBe("[nest event] group.all_idle (one-shot; inspect nest ls / nest read if work remains).");
+    expect(env.delivered[0].message).toBe("[nest] wake: group.all_idle");
 
     // Subsequent drains do NOT re-trigger Monitor
     await env.dispatcher.drainOnce();
@@ -302,15 +305,14 @@ describe("Nest HTTP Server & Dispatcher", () => {
     expect(badResume.status).toBe(403);
     expect(env.delivered.length).toBe(0);
 
-    // 2. standard peer CAN resume another standard session, routed through factual [nest event] with attribution
+    // 2. standard peer CAN resume another standard session in same group, routed through neutral [nest] wake with attribution
     const peerResume = await req(env, "POST", "/api/sessions/worker/resume", {
       token: peerToken,
       body: { prompt: "check run 5" },
     });
     expect(peerResume.status).toBe(200);
     expect(env.delivered.length).toBe(1);
-    expect(env.delivered[0].message).toContain("[nest event] session.resume from=peer");
-    expect(env.delivered[0].message).toContain("check run 5");
+    expect(env.delivered[0].message).toContain('[nest] wake: session.resume(from=@peer,prompt="check run 5")');
 
     // 3. Stopped group blocks subsequent resume with 409
     await req(env, "POST", "/api/groups/sec/stop", {
@@ -373,7 +375,14 @@ describe("Nest HTTP Server & Dispatcher", () => {
     await env.dispatcher.drainOnce();
 
     const monDeliveries = env.delivered.filter((d) => d.sessionId === "mon");
-    expect(monDeliveries.some((d) => d.message.includes("important experimental finding"))).toBe(true);
+    expect(
+      monDeliveries.some(
+        (d) =>
+          d.message.includes("mention(") &&
+          d.message.includes("from=@worker") &&
+          !d.message.includes("important experimental finding"),
+      ),
+    ).toBe(true);
     const mentionDeliveryRow = env.store
       .listDeliveries({ target_session: "mon" })
       .find((d) => d.event?.type === "mention");
@@ -455,12 +464,19 @@ test("spawn inherits group and parent across generations, explicit groups never 
     token, body: { id: "sibling", prompt: "go" },
   });
   expect(sibling.json.session).toMatchObject({ created_by: "child-9", group_id: "team" });
+  // Session token cannot invite peers into another group (strict group isolation -> 403)
+  expect((await req(env, "POST", "/api/sessions/invite", {
+    token, body: { id: "cross-peer", group_id: "other", prompt: "go" },
+  })).status).toBe(403);
+  // Admin CAN invite into another group, and session token in "team" cannot resume/inspect it
   const peer = await req(env, "POST", "/api/sessions/invite", {
-    token, body: { id: "peer", group_id: "other", prompt: "go" },
+    token: env.adminToken, body: { id: "peer", group_id: "other", prompt: "go" },
   });
   expect(peer.status).toBe(201);
   expect(env.store.getSession("peer")?.group_id).toBe("other");
   expect(env.store.getSession("child-9")?.group_id).toBe("team");
+  expect((await req(env, "GET", "/api/sessions/peer", { token })).status).toBe(403);
+  expect((await req(env, "POST", "/api/sessions/peer/resume", { token, body: {} })).status).toBe(403);
   for (const [method, path] of [
     ["PATCH", "/api/groups/team"], ["POST", "/api/groups/team/stop"], ["POST", "/api/groups/team/resume"],
     ["POST", "/api/stop-all"],
@@ -493,65 +509,89 @@ test("spawn inherits group and parent across generations, explicit groups never 
   await env.dispatcher.stopGroup("team");
   expect((await req(env, "POST", "/api/sessions/invite", {
     token, body: { id: "escape", group_id: "fresh", prompt: "go" },
-  })).status).toBe(429);
+  })).status).toBe(403);
   expect(env.store.getGroup("fresh")).toBeNull();
-  expect((await req(env, "POST", "/api/sessions/peer/resume", { token, body: {} })).status).toBe(409);
+  expect((await req(env, "POST", "/api/sessions/sibling/resume", { token, body: {} })).status).toBe(409);
   expect((await req(env, "POST", "/api/sessions/invite", {
     token, body: { id: "late", prompt: "go" },
   })).status).toBe(429);
 });
 
-test("group boards scope reads and preserve cross-group trust and membership", async () => {
+test("group boards enforce strict session-token group isolation while admin retains cross-group access", async () => {
   const env = await setupEnv();
   const { token } = env.store.registerSession({
     id: "guest", harness: "codex", group_id: "red", trust_tier: "untrusted", mode: "managed", transport: "rex",
+  });
+  const redOwner = env.store.registerSession({
+    id: "red-owner", harness: "codex", group_id: "red", mode: "managed", transport: "rex",
   });
   const owner = env.store.registerSession({
     id: "owner", harness: "codex", group_id: "blue", mode: "managed", transport: "rex",
   });
   const post = (body: object) => req(env, "POST", "/api/posts", { token, body });
   const get = (path: string) => req(env, "GET", path, { token });
+  const adminGet = (path: string) => req(env, "GET", path, { token: env.adminToken });
+
   const first = await req(env, "POST", "/api/posts", { token: owner.token, body: { body: "shared blue" } });
-  const { id } = first.json.topic as { id: number };
+  const { id: blueTopicId } = first.json.topic as { id: number };
   const original = first.json.post as { id: number };
-  const reply = await post({ reply_to: original.id, body: "@owner shared reply" });
-  expect(reply.status).toBe(201);
-  expect(reply.json.post).toMatchObject({ topic_id: id, group_id: "blue", author: "guest" });
-  expect(reply.json.held_for).toEqual(["owner"]);
-  expect(reply.json.delivered_to).toEqual([]);
-  expect((await post({ topic_id: id, group_id: "red", body: "wrong owner" })).status).toBe(400);
+
+  // Session token in "red" CANNOT post, reply, watch, or read across into "blue" or "new" (403)
+  expect((await post({ reply_to: original.id, body: "@owner cross reply" })).status).toBe(403);
+  expect((await post({ topic_id: blueTopicId, body: "cross topic" })).status).toBe(403);
+  expect((await post({ group_id: "new", body: "cross new" })).status).toBe(403);
   expect((await post({ reply_to: 999, body: "missing" })).status).toBe(400);
-  expect((await post({ group_id: "new", body: "shared new" })).json.topic).toMatchObject({ group_id: "new" });
-  expect(env.store.getGroup("new")).toBeTruthy();
-  expect((await post({ body: "shared red" })).json.topic).toMatchObject({ group_id: "red" });
-  expect(env.store.getSession("guest")?.group_id).toBe("red");
+  expect((await get("/api/topics?all=1")).status).toBe(403);
+  expect((await get("/api/topics?group=blue")).status).toBe(403);
+  expect((await get("/api/posts?all=1")).status).toBe(403);
+  expect((await get("/api/posts?group=blue")).status).toBe(403);
+  expect((await get(`/api/posts?topic_id=${blueTopicId}`)).status).toBe(403);
+  expect((await get(`/api/posts?post_id=${original.id}`)).status).toBe(403);
+  expect((await get("/api/posts/search?q=shared&all=1")).status).toBe(403);
+  expect((await get("/api/sessions?all_groups=1")).status).toBe(403);
+  expect((await get("/api/sessions?group=blue")).status).toBe(403);
+  expect((await get("/api/groups/blue")).status).toBe(403);
+  expect((await get("/api/frontier?group=blue")).status).toBe(403);
+
+  // Within "red", trust boundary holds untrusted -> standard mentions, while cross-group @owner is ignored with warning
+  const redFirst = await post({ body: "@red-owner @owner shared red" });
+  expect(redFirst.status).toBe(201);
+  expect(redFirst.json.topic).toMatchObject({ group_id: "red" });
+  expect(redFirst.json.held_for).toEqual(["red-owner"]);
+  expect(redFirst.json.delivered_to).toEqual([]);
+  expect((redFirst.json.warnings as string[]).some((w) => w.includes("@owner belongs to another group"))).toBe(true);
+
   expect((await get("/api/topics")).json.topics).toMatchObject([{ group_id: "red" }]);
-  expect((await get("/api/topics?all=1")).json.topics).toHaveLength(3);
   expect((await get("/api/topics?group=red&all=1")).status).toBe(400);
   expect((await get("/api/topics?session_id=owner")).status).toBe(403);
   expect((await get("/api/posts/search?q=shared")).json.posts).toHaveLength(1);
   expect((await get("/api/posts/search?q=hare")).json.posts).toHaveLength(1);
-  expect((await get("/api/posts/search?q=shared&all=1")).json.posts).toHaveLength(4);
   expect((await get("/api/posts")).json.posts).toMatchObject([{ group_id: "red" }]);
-  expect((await get(`/api/posts?topic_id=${id}`)).json.posts).toHaveLength(2);
-  const latest = await get("/api/posts?all=1&limit=2");
-  expect(latest.json.posts).toMatchObject([{ group_id: "new" }, { group_id: "red" }]);
-  expect((await get(`/api/posts?all=1&before_id=${latest.json.cursor}`)).json.posts)
-    .toEqual([original, reply.json.post]);
-  expect((await get("/api/posts?group=blue&since_id=0&limit=1")).json.posts).toEqual([original]);
-  expect((await get(`/api/posts?post_id=${original.id}`)).json.posts).toEqual([original]);
+  expect((await get("/api/groups")).json.groups).toMatchObject([{ id: "red" }]);
+
+  // Admin token retains full cross-group & --all access
+  await req(env, "POST", "/api/posts", { token: env.adminToken, body: { group_id: "new", body: "shared new" } });
+  expect((await adminGet("/api/topics?all=1")).json.topics).toHaveLength(3);
+  expect((await adminGet("/api/posts/search?q=shared&all=1")).json.posts).toHaveLength(3);
+  const latest = await adminGet("/api/posts?all=1&limit=2");
+  expect(latest.json.posts).toMatchObject([{ group_id: "red" }, { group_id: "new" }]);
+  expect((await adminGet(`/api/posts?all=1&before_id=${latest.json.cursor}`)).json.posts).toEqual([original]);
+  expect((await adminGet("/api/posts?group=blue&since_id=0&limit=1")).json.posts).toEqual([original]);
+  expect((await adminGet(`/api/posts?post_id=${original.id}`)).json.posts).toEqual([original]);
+
   expect((await get("/api/posts?post_id=9999")).status).toBe(404);
   expect((await get("/api/posts?post_id=1&session_id=owner")).status).toBe(403);
   for (const q of ["unread_for=guest", "topic-id=1", "post_id=1&limit=2", "limit=bad", "limit=1&limit=2",
-    "since_id=-1", "topic_id=0", "since_id=0&before_id=2", "all=true", "max_bytes=511", "post_id=9007199254740992"]) {
+    "since_id=-1", "topic_id=0", "since_id=0&before_id=2", "all=true", "max_bytes=511", "post_id=9007199254740992",
+    "kind=finding", "frontier=1"]) {
     expect((await get("/api/posts?" + q)).status).toBe(400);
   }
-  for (const fields of [{ topic_id: null }, { topic_id: "1" }, { group: "other" }, { reply_to: -1 }]) {
+  for (const fields of [{ topic_id: null }, { topic_id: "1" }, { group: "other" }, { reply_to: -1 }, { kind: "finding" }]) {
     expect((await post({ body: "invalid", ...fields })).status).toBe(400);
   }
 });
 
-test("CLI uses the selected session for board scope and never substitutes admin for a missing token", async () => {
+test("CLI uses the selected session for board scope, isolates session tokens to their group, and never substitutes admin for a missing token", async () => {
   const env = await setupEnv();
   async function cli(...args: string[]) {
     const child = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), "--json", ...args], {
@@ -567,11 +607,15 @@ test("CLI uses the selected session for board scope and never substitutes admin 
   const writer = (...args: string[]) => cli("--as", "writer", ...args);
   const local = await writer("post", "local");
   expect(JSON.parse(local.out).post).toMatchObject({ author: "writer", group_id: "lab" });
-  const other = await writer("post", "--group", "archive", "external");
+  // Session token cannot post/read/search outside "lab", while admin CLI can
+  expect((await writer("post", "--group", "archive", "external")).code).toBe(1);
+  const other = await cli("post", "--group", "archive", "external");
+  expect(other.code).toBe(0);
   const topic = JSON.parse(other.out).post.topic_id;
   expect(JSON.parse((await writer("topics")).out).topics).toHaveLength(1);
-  expect(JSON.parse((await writer("read", "--topic", String(topic))).out).posts).toHaveLength(1);
-  expect(JSON.parse((await writer("search", "external", "--all")).out).posts).toHaveLength(1);
+  expect((await writer("read", "--topic", String(topic))).code).toBe(1);
+  expect((await writer("search", "external", "--all")).code).toBe(1);
+  expect(JSON.parse((await cli("search", "external", "--all")).out).posts).toHaveLength(1);
   expect((await writer("topics", "--all", "--group", "lab")).code).toBe(1);
   expect((await writer("daemon", "stop")).code).toBe(1);
   expect((await writer("mcp", "stop")).code).toBe(1);
@@ -805,7 +849,7 @@ test("CL32 physics: self-retire frees cap, handoff redirects mentions, max_post_
     const t2 = s2.json.token as string;
     const p2Prompt = env.delivered.find((d) => d.sessionId === "peer2")!.message;
     expect(p2Prompt).toContain("group=g32 peers=2/2 max_post=64B");
-    expect(p2Prompt).toMatch(/\| Shared objective: Read GOAL\.md before acting\. \| Every peer is independently responsible .* \| Peer context \(from @peer1; starting point, not a terminal contract — publish findings & artifacts to the Board, pursue follow-up falsifications, or message\/invite peers directly\): init p2$/);
+    expect(p2Prompt).toMatch(/\| Shared objective: Read GOAL\.md before acting\. \| Every peer is independently responsible .* \| Peer context \(from @peer1\): init p2$/);
 
     // 3. Enforce max_post_bytes (UTF-8) with HTTP 413
     const tooBig = await req(env, "POST", "/api/posts", {

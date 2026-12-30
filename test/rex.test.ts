@@ -402,7 +402,8 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     );
     await dispatcher.drainOnce();
     expect(blk1.sentTexts.length).toBe(2);
-    expect(blk1.sentTexts[1]).toContain("Follow-up task 2");
+    expect(blk1.sentTexts[1]).toContain("[nest] wake: mention(");
+    expect(blk1.sentTexts[1]).not.toContain("Follow-up task 2");
 
     // 3. Official Rex OSC 7577 program_resume_changed (no command in event) -> calls program_resume_records!
     blk1.resumeRecords = [
@@ -604,7 +605,8 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     expect(reopened.rex_block_id).not.toBe(plainBlk.blockId);
     const newBlk = mock.blocks.get(reopened.rex_block_id!)!;
     expect(newBlk.cmd).toContain("--continue");
-    expect(newBlk.sentTexts[0]).toContain("wake up after exit");
+    expect(newBlk.sentTexts[0]).toContain("[nest] wake: mention(");
+    expect(newBlk.sentTexts[0]).not.toContain("wake up after exit");
 
     // stopGroup must close managed block AND mark even idle managed sessions as stopped
     store.updateSession("plain-1", { state: "idle" }, "test");
@@ -1134,7 +1136,8 @@ describe("quota and runtime lifecycle", () => {
       await d.drainOnce();
       await d.drainOnce();
       expect(writes[0]).toBe("\x1b[200~" + MONITOR_REVALUATION_PROMPT + "\x1b[201~\r");
-      expect(writes[1]).toContain("new request");
+      expect(writes[1]).toContain("[nest] wake: mention(");
+      expect(writes[1]).not.toContain("new request");
       expect(writes[1]).not.toContain(MONITOR_REVALUATION_PROMPT);
     } finally { close(); }
   });
@@ -1298,7 +1301,8 @@ describe("quota and runtime lifecycle", () => {
       status(b, "idle");
       await d.drainOnce();
       expect(b.sentTexts).toHaveLength(2);
-      expect(b.sentTexts[1]).toContain("later");
+      expect(b.sentTexts[1]).toContain("[nest] wake: mention(");
+      expect(b.sentTexts[1]).not.toContain("later");
     } finally { close(); }
   });
 
@@ -1511,7 +1515,7 @@ test("mixed stop outcomes use the same reasons for each result, session and aggr
   } finally { dispatcher.stop(); store.close(); }
 });
 
-test("mention batches distinguish complete and clipped posts and quote the CLI", () => {
+test("wakeup notifications stay neutral and preview-free, report factual group state, and quote the CLI", () => {
   const dir = mkdtempSync(join(tmpdir(), "nest-mentions-"));
   tempDirs.push(dir);
   const paths = getNestPaths(dir);
@@ -1519,33 +1523,56 @@ test("mention batches distinguish complete and clipped posts and quote the CLI",
   const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:0", "/a b/it's/nest", { enableRex: false });
   try {
     const { session } = store.registerSession({ id: "worker", mode: "managed", transport: "rex", harness: "codex" });
-    const send = (text: string) => store.createPost({ author: "human", author_trust_tier: "human", body: text }).post;
-    const full = send("@worker " + "x".repeat(132));
-    const clipped = send("@worker " + "x".repeat(131) + "😀");
+    const send = (text: string, tags?: string[]) =>
+      store.createPost({ author: "human", author_trust_tier: "human", body: text, tags }).post;
+    const full = send("@worker secret body one " + "x".repeat(132), ["exp"]);
+    const clipped = send("@worker secret body two " + "x".repeat(131) + "😀");
     const batch = store.listDeliveries({ target_session: session.id });
     const message = dispatcher.formatDeliveryPayload(session, batch);
+    expect(message).toContain("[nest] wake: ");
+    expect(message).toContain(`mention(post=#${full.id},topic=#${full.topic_id},from=@human,tags=#exp)`);
+    expect(message).toContain(`mention(post=#${clipped.id},topic=#${clipped.topic_id},from=@human)`);
+    expect(message).toContain("| state: group=default peers=0_working,1_idle topics=2 posts=2 unread=2 artifacts=0");
     expect(message).toContain("cli='/a b/it'\\''s/nest' --as worker");
-    expect(message).not.toContain(`--post ${full.id}`);
-    expect(message).toContain(`[truncated; read --post ${clipped.id}]`);
-    expect(message).toContain("queued-until-idle; reply --topic ID");
+    expect(message).not.toContain("secret body");
+    expect(message).not.toContain("truncated");
+    expect(message).not.toContain("reply --topic");
     expect(message).not.toContain("\\ud83d");
   } finally { dispatcher.stop(); store.close(); }
 });
 
-test("per-post delivery_mode overrides working_delivery (queue defers on send harness, steer sends on defer harness)", () => {
+test("per-post delivery_mode overrides working_delivery (queue defers on send harness, steer sends on defer harness)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "nest-deliver-mode-"));
   tempDirs.push(dir);
   const paths = getNestPaths(dir);
   const store = new NestStore(paths.dbPath);
-  const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:0", "nest", { enableRex: false });
+  const mock = createMockRex();
+  const dispatcher = new Dispatcher(store, paths, "http://127.0.0.1:0", "nest", {
+    rexRunner: mock.runner,
+    extraHarnesses: {
+      "send-harness": { start_cmd: ["codex"], osc7501: true, working_delivery: "send" },
+    },
+  });
+  Object.assign(dispatcher.rex, { submitDelayMs: 0, verifySubmitDelayMs: 0 });
+  await dispatcher.start();
   try {
-    const { session } = store.registerSession({ id: "w", mode: "managed", transport: "rex", harness: "codex" });
-    store.createPost({ author: "human", author_trust_tier: "human", body: "@w q1", delivery_mode: "queue" });
-    const qBatch = store.listDeliveries({ target_session: "w" });
-    expect(dispatcher.formatDeliveryPayload(session, qBatch)).toContain("queued-until-idle;");
+    const admin = { kind: "admin", trustTier: "human" } as const;
+    const spDefer = await dispatcher.spawnSession({ id: "w-defer", harness: "codex", prompt: "init" }, admin);
+    const spSend = await dispatcher.spawnSession({ id: "w-send", harness: "send-harness", prompt: "init" }, admin);
+    const blkDefer = mock.blocks.get(spDefer.session.rex_block_id!)!;
+    const blkSend = mock.blocks.get(spSend.session.rex_block_id!)!;
+    blkDefer.oscState = "working";
+    blkSend.oscState = "working";
 
-    store.createPost({ author: "human", author_trust_tier: "human", body: "@w s1", delivery_mode: "steer" });
-    const mixedBatch = store.listDeliveries({ target_session: "w" });
-    expect(dispatcher.formatDeliveryPayload(session, mixedBatch)).not.toContain("queued-until-idle;");
+    // 1. delivery_mode="queue" defers even on a working_delivery="send" harness
+    store.createPost({ author: "human", author_trust_tier: "human", body: "@w-send queued msg", delivery_mode: "queue" });
+    await dispatcher.drainOnce();
+    expect(blkSend.sentTexts).toHaveLength(1);
+
+    // 2. delivery_mode="steer" delivers immediately even on a working_delivery="defer" harness
+    store.createPost({ author: "human", author_trust_tier: "human", body: "@w-defer steered msg", delivery_mode: "steer" });
+    await dispatcher.drainOnce();
+    expect(blkDefer.sentTexts).toHaveLength(2);
+    expect(blkDefer.sentTexts[1]).toContain("[nest] wake: mention(");
   } finally { dispatcher.stop(); store.close(); }
 });
