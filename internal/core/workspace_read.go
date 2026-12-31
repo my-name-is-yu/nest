@@ -14,7 +14,7 @@ func resultLimit(value any, fallback, ceiling int) (int, error) {
 	if value == nil {
 		return fallback, nil
 	}
-	n, err := strconv.Atoi(fmt.Sprint(value))
+	n, err := strconv.Atoi(workspaceArg(value))
 	if err != nil || n <= 0 || n >= 1<<53 {
 		return 0, fail(400, "Expected positive limit")
 	}

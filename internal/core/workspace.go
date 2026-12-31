@@ -114,9 +114,18 @@ func currentParent(member Session) *int {
 
 var refForm = regexp.MustCompile(`^(t?[0-9]+|seed|parent|self)(\^*)$`)
 
+// JSON numbers arrive as float64. Keep large IDs and limits in decimal form
+// without rounding fractional inputs to integers.
+func workspaceArg(value any) string {
+	if n, ok := value.(float64); ok {
+		return strconv.FormatFloat(n, 'f', -1, 64)
+	}
+	return fmt.Sprint(value)
+}
+
 // A nil result denotes the group seed, including the parent of a root trace.
 func (s *Store) resolveTrace(member Session, ref any) (*Trace, error) {
-	match := refForm.FindStringSubmatch(fmt.Sprint(ref))
+	match := refForm.FindStringSubmatch(workspaceArg(ref))
 	if match == nil {
 		return nil, fail(404, "Unknown trace")
 	}

@@ -13,13 +13,13 @@ func PathFilter(pattern string, ignoreCase bool) func(string) bool {
 		return func(string) bool { return true }
 	}
 	if ignoreCase {
-		pattern = strings.ToLower(pattern)
+		pattern = lower(pattern)
 	}
 	pattern = strings.TrimRight(pattern, "/")
 	if !strings.ContainsAny(pattern, "*?[") {
 		return func(path string) bool {
 			if ignoreCase {
-				path = strings.ToLower(path)
+				path = lower(path)
 			}
 			return path == pattern || strings.HasPrefix(path, pattern+"/")
 		}
@@ -61,7 +61,7 @@ func PathFilter(pattern string, ignoreCase bool) func(string) bool {
 	rx, err := regexp.Compile(re.String())
 	return func(path string) bool {
 		if ignoreCase {
-			path = strings.ToLower(path)
+			path = lower(path)
 		}
 		return err == nil && rx.MatchString(path)
 	}
@@ -86,11 +86,11 @@ func Matcher(pattern string, fixed, ignoreCase bool) (func(string) bool, error) 
 	}
 	if fixed {
 		if ignoreCase {
-			pattern = strings.ToLower(pattern)
+			pattern = lower(pattern)
 		}
 		return func(s string) bool {
 			if ignoreCase {
-				s = strings.ToLower(s)
+				s = lower(s)
 			}
 			return strings.Contains(s, pattern)
 		}, nil

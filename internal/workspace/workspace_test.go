@@ -103,6 +103,29 @@ func TestCanonical(t *testing.T) {
 	}
 }
 
+func TestUnicodePathCase(t *testing.T) {
+	for _, tc := range []struct {
+		a, b    string
+		collide bool
+	}{
+		{"İ.txt", "i.txt", false},
+		{"İ.txt", "i\u0307.txt", true},
+		{"ΟΣ", "ος", true},
+	} {
+		entries := []Entry{{tc.a, SHA256(nil), 0, 0644}, {tc.b, SHA256(nil), 0, 0644}}
+		if _, err := Canonical(entries); (err != nil) != tc.collide {
+			t.Errorf("canonical %q and %q: %v", tc.a, tc.b, err)
+		}
+		if PathFilter(tc.a, true)(tc.b) != tc.collide {
+			t.Errorf("case-insensitive path match %q and %q", tc.a, tc.b)
+		}
+		match, err := Matcher(tc.a, true, true)
+		if err != nil || match(tc.b) != tc.collide {
+			t.Errorf("case-insensitive literal match %q and %q: %v", tc.a, tc.b, err)
+		}
+	}
+}
+
 func TestCAS(t *testing.T) {
 	root := t.TempDir()
 	cas, err := NewCAS(root)

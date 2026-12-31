@@ -17,6 +17,9 @@ import (
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
 )
 
 type Entry struct {
@@ -38,6 +41,22 @@ const (
 )
 
 // Missing and null sizes cannot be inferred as zero. A zero-length file is valid.
+func (e *Entry) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Path, SHA256 string
+		Size         *int64
+		Mode         int
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if wire.Size == nil {
+		return errors.New("Missing entry size")
+	}
+	*e = Entry{wire.Path, wire.SHA256, *wire.Size, wire.Mode}
+	return nil
+}
+
 func (f *SkippedFile) UnmarshalJSON(data []byte) error {
 	var wire struct {
 		Path   string
@@ -77,8 +96,20 @@ func ValidDigest(h string) bool {
 	return true
 }
 
+// Full Unicode lowercasing handles expanding and contextual mappings, such as
+// dotted I and Greek final sigma, for both path collisions and literal search.
+func lower(s string) string {
+	// Avoid allocating a transform buffer for each ASCII line in a search.
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return cases.Lower(language.Und).String(s)
+		}
+	}
+	return strings.ToLower(s)
+}
+
 func ignored(name string) bool {
-	name = strings.ToLower(name)
+	name = lower(name)
 	switch name {
 	case ".git", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".venv", "venv", ".ds_store":
 		return true
@@ -90,7 +121,7 @@ func SafePath(name string) bool {
 	if !fs.ValidPath(name) || name == "." {
 		return false
 	}
-	name = strings.ToLower(name)
+	name = lower(name)
 	if name == ".nest" || strings.HasPrefix(name, ".nest/") || len(name) > 1 && name[1] == ':' && name[0] >= 'a' && name[0] <= 'z' {
 		return false
 	}
@@ -152,7 +183,7 @@ func Canonical(tree []Entry) ([]Entry, error) {
 	seen := make(map[string]bool, len(tree))
 	var total int64
 	for i, e := range tree {
-		p := strings.ToLower(e.Path)
+		p := lower(e.Path)
 		if !SafePath(e.Path) || seen[p] || e.Mode != 0644 && e.Mode != 0755 || e.Size < 0 || e.Size >= 1<<53 {
 			return nil, fmt.Errorf("Invalid entry %s", e.Path)
 		}
@@ -209,7 +240,7 @@ func Snapshot(root string, autoSkip bool) (Snap, error) {
 		if err != nil {
 			return err
 		}
-		if ignored(d.Name()) || strings.EqualFold(p, ".nest") {
+		if ignored(d.Name()) || lower(p) == ".nest" {
 			if d.IsDir() {
 				return fs.SkipDir
 			}

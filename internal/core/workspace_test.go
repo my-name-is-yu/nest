@@ -85,6 +85,46 @@ func (f *wsFixture) access(id string, file workspace.Entry, want bool) {
 		f.t.Fatal(id, file, got, err)
 	}
 }
+
+func TestWorkspaceNumericArguments(t *testing.T) {
+	f := newAPI(t, nil)
+	token := f.register("author", "g")
+	if _, err := f.s.db.Exec("INSERT INTO sqlite_sequence(name,seq) VALUES('traces',999999)"); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte(strings.Repeat("hit\n", 205))
+	h := workspace.SHA256(data)
+	f.post("/api/cas/put-blobs", token, M{"blobs": M{h: data}}, 200)
+	f.post("/api/workspace/emit", token, M{"entries": []workspace.Entry{{Path: "x", SHA256: h, Size: int64(len(data)), Mode: 0644}}}, 200)
+	f.post("/api/workspace/log", token, M{"limit": 1_000_000}, 200)
+	search := M{"pattern": "hit", "trace": 1_000_000, "limit": 1_000_000}
+	if hits := f.post("/api/workspace/search", token, search, 200)["matches"].([]any); len(hits) != 200 {
+		t.Fatalf("expected search limit to be capped at 200, got %d", len(hits))
+	}
+	for _, invalid := range []any{0, -1, 1.25, 1 << 53} {
+		f.post("/api/workspace/log", token, M{"limit": invalid}, 400)
+	}
+	f.post("/api/workspace/pull", token, M{"trace": 1_000_000.5}, 404)
+}
+
+func TestWorkspaceEntryRequiresExplicitSize(t *testing.T) {
+	f := newAPI(t, nil)
+	token := f.register("author", "g")
+	h := workspace.SHA256(nil)
+	f.post("/api/cas/put-blobs", token, M{"blobs": M{h: ""}}, 200)
+	entry := M{"path": "empty", "sha256": h, "mode": 0644}
+	check := func(want int) {
+		t.Helper()
+		f.post("/api/groups/g/seed", f.admin, M{"input_tree": []M{entry}}, want)
+		f.post("/api/workspace/emit", token, M{"entries": []M{entry}}, want)
+	}
+	check(400)
+	entry["size"] = nil
+	check(400)
+	entry["size"] = 0
+	check(200)
+}
+
 func TestWorkspaceHistory(t *testing.T) {
 	f := newWorkspace(t, "a", "b", "reader")
 	f.emit("a", "one")
