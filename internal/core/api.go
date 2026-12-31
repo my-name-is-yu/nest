@@ -422,14 +422,32 @@ func (h *server) operator(r *http.Request, b M) (any, error) {
 				switch op {
 				case "update":
 					var a Session
-					e := h.do(func() error { var e error; a, e = s.update(id, b, id); return e })
+					e := h.do(func() error {
+						prev, e := s.session(id)
+						if e != nil {
+							return e
+						}
+						if prev.State == "retired" {
+							return fail(409, "Session is retired")
+						}
+						a, e = s.update(id, b, id)
+						return e
+					})
 					if e == nil {
 						h.schedule()
 					}
 					return M{"session": a}, e
 				case "resume":
 					return h.resume(id, str(b["prompt"]))
+				case "confirm-stopped":
+					if len(b) != 0 || r.URL.RawQuery != "" {
+						return nil, fail(400, "Stop confirmation accepts no parameters")
+					}
+					return h.confirmStopped(id)
 				case "retire":
+					if err := validateStop(r, b, false); err != nil {
+						return nil, err
+					}
 					return h.retire(id, str(b["reason"]))
 				}
 			case "deliveries":

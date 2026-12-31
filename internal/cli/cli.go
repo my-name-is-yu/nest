@@ -27,15 +27,18 @@ const help = `Nest v4
   nest diff A [B] [--stat] [--path PREFIX_OR_GLOB]   (work, seed, parent, self, t<ID>, t<ID>^)
   nest pull T
   nest claim <code> | bootstrap <code>
-  nest group ls | show|stop|resume <id>
+  nest group ls | show|resume <id> | stop <id> [--detach-only]
   nest group set <id> [--max-sessions N] [--max-forks N] [--default-env E] [--brief B]
   nest group seed <id> [--input DIR] [--work DIR]
   nest spawn --group ID [--id H] [--harness H] [--host X] [--env E] [--model M] [--cwd DIR] [--prompt TEXT]
-  nest ls | dag | events | deliveries [--group ID] [--json]
+  nest ls [--include-retired] | dag | events | deliveries [--group ID] [--json]
   nest harvest <group_id> <dest_dir> [--all-traces]
-  nest resume|retire <id> | stop-all | hosts | environments | harnesses | usage
+  nest resume <id> | stop-all | hosts | environments | harnesses | usage
+  nest retire <id> [--reason TEXT | --confirm-stopped]
+    Only confirm a retired session after verifying the stop on the host or provider.
   Global options: --url URL --as ID --token TOKEN --home DIR --json`
 const serviceHelp = `  nest daemon start|run|stop|status [--host HOST] [--port PORT] [--public-url URL] [--no-rex]
+    Stopping the daemon does not stop managed work. Use group stop or stop-all first.
   nest mcp start|serve|stdio|stop|status [--host HOST] [--port PORT]`
 
 type Flags struct {
@@ -111,7 +114,7 @@ func Parse(args []string, keys string, min, max int) (object, []string, error) {
 		}
 		name := strings.ReplaceAll(k, "-", "_")
 		switch k {
-		case "stat", "leaves", "heads", "fixed", "unaccessed", "ignore-case", "all-traces", "no-rex", "detach-only":
+		case "stat", "leaves", "heads", "fixed", "unaccessed", "ignore-case", "all-traces", "no-rex", "detach-only", "include-retired", "confirm-stopped":
 			if has {
 				return nil, nil, fmt.Errorf("unexpected value for --%s", k)
 			}
@@ -322,29 +325,43 @@ func (f Flags) run(cmd string, args []string) error {
 	case "resume", "retire":
 		key := "prompt"
 		if cmd == "retire" {
-			key = "reason"
+			key = "reason confirm-stopped"
 		}
 		opts, pos, err := Parse(args, key, 1, 1)
 		if err != nil {
 			return err
 		}
-		return f.send("sessions/"+url.PathEscape(pos[0])+"/"+cmd, opts)
+		path := "sessions/" + url.PathEscape(pos[0]) + "/"
+		if cmd == "retire" {
+			if opts["confirm_stopped"] == true {
+				if opts["reason"] != nil {
+					return errors.New("--confirm-stopped cannot be combined with --reason")
+				}
+				return f.stop(path+"confirm-stopped", object{})
+			}
+			return f.stop(path+cmd, opts)
+		}
+		return f.send(path+cmd, opts)
 	case "stop-all":
 		if len(args) != 0 || f.Session != "" {
 			return errors.New("stop-all targets every group and accepts no arguments or session selector. Use nest group stop <id> for one group")
 		}
-		return f.send(cmd, object{})
+		return f.stop(cmd, object{})
 	case "dag", "events", "deliveries", "ls", "hosts", "harnesses", "environments", "usage":
 		opts := "group host since limit"
 		if cmd == "usage" {
 			opts = "provider"
 		}
 		if cmd == "ls" {
+			opts += " include-retired"
 			cmd = "sessions"
 		}
 		vals, _, err := Parse(args, opts, 0, 0)
 		if err != nil {
 			return err
+		}
+		if vals["include_retired"] == true {
+			vals["include_retired"] = 1
 		}
 		query := url.Values{}
 		for k, v := range vals {

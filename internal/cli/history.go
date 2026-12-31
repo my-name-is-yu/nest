@@ -34,6 +34,8 @@ func (f Flags) group(args []string) error {
 	switch sub {
 	case "show":
 		return f.send(path, nil)
+	case "stop":
+		return f.stop(path+"/stop", opts)
 	case "set":
 		rename(opts, "max_sessions", "session_cap")
 		return f.send(path, opts)

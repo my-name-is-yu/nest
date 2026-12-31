@@ -50,7 +50,7 @@ nest dag --group trial --json
 nest deliveries --group trial
 ```
 
-When the results you want have been published, stop the group and inspect `stop_results`. A detached, unconfirmed or failed stop can leave work running. Check the affected host or provider before assuming it has stopped. Use `nest group stop <id>` to target one existing group. `nest stop-all` applies to every group and rejects extra arguments, including `--group` and `--dry-run`.
+When the results you want have been published, stop the group and inspect `stop_results`. A detached, unconfirmed or failed stop can leave work running. Check the affected host or provider before assuming it has stopped. Use `nest group stop <id>` to target one existing group. `nest stop-all` applies to every group and rejects extra arguments, including `--group` and `--dry-run`. Stopping the daemon alone can leave managed work running.
 
 ```sh
 nest group stop trial
@@ -92,6 +92,12 @@ Idle or hibernated sessions may wake for unseen peer changes since registration 
 - `nest group resume trial` reopens the group. Use `nest resume alpha` to resume an individual session. `nest retire alpha` permanently retires it. Stop managed work with `nest group stop trial` or `nest stop-all` before shutting down the daemon.
 - `nest mcp stdio` and `nest mcp serve` run in the foreground. `nest mcp start`, `status` and `stop` manage a separate detached HTTP service. Its default endpoint is `http://127.0.0.1:7432/mcp`. Use the bearer token in `$NEST_HOME/mcp.token` or set `NEST_MCP_TOKEN`. The six read-only tools are `nest_whoami`, `nest_status`, `nest_groups`, `nest_sessions`, `nest_dag` and `nest_usage`.
 - Inspect `$NEST_HOME/nestd.log` and `$NEST_HOME/nest-mcp.log` if detached startup fails. Keep the home, logs and credentials private. Back up the whole home with the services stopped to keep the database and file store together.
+
+### Check stop results
+
+`nest group stop <group>`, `nest stop-all` and `nest retire <id>` print the full result on stdout even when some sessions fail to stop. The CLI exits nonzero for `stop_failed`, `status_unavailable`, `stop_unconfirmed` or an unexpected `detached` outcome. With `nest group stop <group> --detach-only`, a successful detach closes the local Rex block and can leave remote work running. It counts as success for that request only.
+
+Use `nest ls --include-retired` to check `stop_outcome`, host and environment after a restart. Retiring a managed session permanently prevents resumption even if its stop failed. Group stops continue to report unresolved retirements. Check the Rex host and the remote provider and stop any remaining work there. **Only after verifying that a retired session has stopped**, use `nest retire <id> --confirm-stopped` to record your confirmation. This command never contacts the worker.
 
 ## Rex hosts and agent environments
 

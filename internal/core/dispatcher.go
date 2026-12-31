@@ -26,6 +26,7 @@ type dispatcher struct {
 	ready    chan struct{}
 	busy     map[string]*operation
 	stopping map[string]bool
+	retiring map[string]bool
 	grace    time.Duration
 	clock    func() time.Time
 }
@@ -42,7 +43,7 @@ func start(s *Store, r *rex.Runtime, home string) (*dispatcher, error) {
 		return nil, e
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	d := &dispatcher{s: s, r: r, home: home, ctx: ctx, cancel: cancel, jobs: make(chan func()), ready: make(chan struct{}, 1), busy: map[string]*operation{}, stopping: map[string]bool{}, grace: 45 * time.Second, clock: time.Now}
+	d := &dispatcher{s: s, r: r, home: home, ctx: ctx, cancel: cancel, jobs: make(chan func()), ready: make(chan struct{}, 1), busy: map[string]*operation{}, stopping: map[string]bool{}, retiring: map[string]bool{}, grace: 45 * time.Second, clock: time.Now}
 	d.wg.Go(func() {
 		for {
 			select {
@@ -183,6 +184,13 @@ func (d *dispatcher) hooks() rex.Hooks {
 				if cur.State == "stopped" || d.stopping[cur.GroupID] || st.State == "" {
 					return nil
 				}
+				// A late readiness event or restart probe cannot confirm a stop.
+				if unresolved(cur) && st.Outcome == "" && st.State != "stopped" {
+					g, e := d.s.group(cur.GroupID)
+					if e != nil || g.Stopped {
+						return e
+					}
+				}
 				if st.State == cur.State && st.BlockedKind == cur.BlockedKind && st.Reason == cur.StateReason && st.Outcome == cur.StopOutcome {
 					return nil
 				}
@@ -229,6 +237,13 @@ func (d *dispatcher) hooks() rex.Hooks {
 		},
 		Attach: func(a Session) error {
 			return d.do(func() error {
+				var retired bool
+				if err := d.s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM sessions WHERE state='retired' AND host=? AND rex_session_id=? AND rex_block_id=?)", a.Host, a.RexSessionID, a.RexBlockID).Scan(&retired); err != nil {
+					return err
+				}
+				if retired {
+					return fail(409, "Block belongs to a retired session")
+				}
 				_, _, e := d.s.register(M{
 					"id": a.ID, "group_id": a.GroupID, "host": a.Host, "environment": a.Environment,
 					"harness": a.Harness, "provider": a.Provider, "mode": "attached", "transport": "rex",

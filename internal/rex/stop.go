@@ -20,7 +20,7 @@ func (r *Runtime) Stop(ctx context.Context, s model.Session, detachOnly bool) (s
 	e := r.environment(s.Environment)
 	remote := e.Kind != "local"
 	if k.sid == "" || k.bid == "" {
-		for _, prior := range []string{"detached", "status_unavailable", "stop_unconfirmed"} {
+		for _, prior := range []string{"detached", "status_unavailable", "stop_unconfirmed", "stop_failed"} {
 			if s.StopOutcome == prior || strings.HasPrefix(s.StateReason, prior+":") {
 				return prior, s.StateReason
 			}

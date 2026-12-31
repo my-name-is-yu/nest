@@ -6,10 +6,32 @@ import (
 )
 
 type stopped struct {
-	ID      string `json:"session_id"`
-	Outcome string `json:"outcome"`
-	Reason  string `json:"reason,omitempty"`
+	ID           string `json:"session_id"`
+	Group        string `json:"group_id"`
+	Host         string `json:"host"`
+	Environment  string `json:"environment"`
+	RexSessionID string `json:"rex_session_id,omitempty"`
+	RexBlockID   string `json:"rex_block_id,omitempty"`
+	Outcome      string `json:"outcome"`
+	Reason       string `json:"reason,omitempty"`
 }
+
+func stopResult(a Session, outcome, reason string) stopped {
+	return stopped{
+		ID: a.ID, Group: a.GroupID, Host: a.Host, Environment: a.Environment,
+		RexSessionID: a.RexSessionID, RexBlockID: a.RexBlockID,
+		Outcome: outcome, Reason: reason,
+	}
+}
+
+func unresolved(a Session) bool {
+	switch a.StopOutcome {
+	case "stop_failed", "stop_unconfirmed", "status_unavailable", "detached":
+		return true
+	}
+	return false
+}
+
 type groupStop struct {
 	Group       Group     `json:"group"`
 	Cancelled   int64     `json:"cancelled_deliveries"`
@@ -49,7 +71,14 @@ func (d *dispatcher) stopGroup(group, reason string, detach bool) (groupStop, er
 			if _, e = t.event("group.stopped", "system", group, M{"group_id": group, "reason": reason}); e != nil {
 				return e
 			}
-			members, e = t.sessions(group, false)
+			members, e = t.sessions(group, true)
+			if e != nil {
+				return e
+			}
+			// A crash before the Rex results arrive cannot count as success.
+			// Keep the original member snapshots for the actual stop attempts.
+			_, e = t.db.Exec(`UPDATE sessions SET stop_outcome='stop_unconfirmed',state_reason='Awaiting stop confirmation'
+				WHERE group_id=? AND mode='managed' AND transport='rex' AND state NOT IN ('retired','stopped') AND stop_outcome IS NULL`, group)
 			return e
 		})
 		if e != nil {
@@ -72,12 +101,20 @@ func (d *dispatcher) stopGroup(group, reason string, detach bool) (groupStop, er
 		if a.Mode != "managed" {
 			continue
 		}
+		if a.State == "retired" {
+			// Never drive a retired block again. Outstanding stops must
+			// still be visible to the operator stopping the entire group.
+			if unresolved(a) {
+				results[i] = stopResult(a, a.StopOutcome, a.StateReason)
+			}
+			continue
+		}
 		wg.Go(func() {
 			outcome, msg := "stopped", ""
 			if a.Transport == "rex" {
 				outcome, msg = d.r.Stop(d.ctx, a, detach)
 			}
-			results[i] = stopped{a.ID, outcome, msg}
+			results[i] = stopResult(a, outcome, msg)
 		})
 	}
 	wg.Wait()
@@ -90,7 +127,10 @@ func (d *dispatcher) stopGroup(group, reason string, detach bool) (groupStop, er
 				}
 				patch := M{"stop_outcome": v.Outcome}
 				var kind string
-				info := M{"session_id": v.ID}
+				info := M{
+					"session_id": v.ID, "host": v.Host, "environment": v.Environment,
+					"rex_session_id": nullable(v.RexSessionID), "rex_block_id": nullable(v.RexBlockID),
+				}
 				switch v.Outcome {
 				case "stopped":
 					out.Stopped = append(out.Stopped, v.ID)
@@ -127,10 +167,11 @@ func (d *dispatcher) stopGroup(group, reason string, detach bool) (groupStop, er
 				if e != nil {
 					return e
 				}
-				if cur.State != "retired" {
-					if _, e = t.update(v.ID, patch, "system"); e != nil {
-						return e
-					}
+				if cur.State == "retired" {
+					continue
+				}
+				if _, e = t.update(v.ID, patch, "system"); e != nil {
+					return e
 				}
 				if kind != "" {
 					if _, e = t.event(kind, "system", group, info); e != nil {
@@ -157,6 +198,7 @@ func (d *dispatcher) stopAll(reason string) (any, error) {
 	}
 	wg.Wait()
 	groups := []string{}
+	stops := []stopped{}
 	summary := map[string][]M{"detached_sessions": {}, "unconfirmed_sessions": {}, "status_unavailable_sessions": {}, "failed_sessions": {}}
 	for i, r := range results {
 		if errs[i] != nil {
@@ -164,6 +206,7 @@ func (d *dispatcher) stopAll(reason string) (any, error) {
 		}
 		id := r.Group.ID
 		groups = append(groups, id)
+		stops = append(stops, r.Results...)
 		for _, a := range r.Detached {
 			summary["detached_sessions"] = append(summary["detached_sessions"], M{"group_id": id, "session_id": a})
 		}
@@ -174,34 +217,114 @@ func (d *dispatcher) stopAll(reason string) (any, error) {
 			}
 		}
 	}
-	result := M{"stopped_groups": groups}
+	result := M{"stopped_groups": groups, "stop_results": stops}
 	for k, v := range summary {
 		result[k] = v
 	}
 	return result, nil
 }
+
+func retirement(a Session) M {
+	results := []stopped{}
+	if a.Mode == "managed" && a.StopOutcome != "" {
+		results = append(results, stopResult(a, a.StopOutcome, a.StateReason))
+	}
+	return M{"session": a, "stop_results": results}
+}
+
 func (d *dispatcher) retire(id, reason string) (any, error) {
 	reason = or(strings.TrimSpace(reason), "retired")
 	var prev, a Session
+	var stop bool
 	e := d.do(func() error {
 		var err error
 		prev, err = d.s.session(id)
 		if err != nil {
 			return err
 		}
+		if prev.State == "retired" {
+			a = prev
+			return nil
+		}
+		if d.stopping[prev.GroupID] {
+			return fail(409, "Group stop in progress")
+		}
 		d.abort(id)
-		a, err = d.s.update(id, M{"state": "retired", "rex_session_id": nil, "rex_block_id": nil, "state_reason": reason}, "human")
-		if err == nil {
-			_, err = d.s.event("session.retired", "human", a.GroupID, M{"session_id": id, "reason": reason})
+		patch := M{"state": "retired", "rex_session_id": nil, "rex_block_id": nil, "state_reason": reason, "stop_outcome": nil}
+		if prev.Mode == "managed" {
+			patch["stop_outcome"] = "stopped"
+			stop = prev.Transport == "rex" && !(prev.State == "stopped" && (prev.StopOutcome == "stopped" || prev.StopOutcome == "hibernated"))
+		}
+		if stop {
+			// Even a daemon crash during the Rex call must leave a
+			// non-resumable session with a visible, unresolved stop.
+			patch["stop_outcome"] = "stop_unconfirmed"
+			patch["state_reason"] = "Retired, awaiting stop confirmation"
+			patch["rex_session_id"] = nullable(prev.RexSessionID)
+			patch["rex_block_id"] = nullable(prev.RexBlockID)
+		}
+		err = d.s.tx(func(t *Store) error {
+			a, err = t.update(id, patch, "human")
+			if err != nil {
+				return err
+			}
+			_, err = t.event("session.retired", "human", a.GroupID, M{
+				"session_id": id, "reason": reason, "host": prev.Host, "environment": prev.Environment,
+				"rex_session_id": nullable(prev.RexSessionID), "rex_block_id": nullable(prev.RexBlockID),
+			})
+			return err
+		})
+		if err == nil && stop {
+			d.retiring[id] = true
 		}
 		return err
 	})
 	if e != nil {
 		return nil, e
 	}
-	if prev.Mode == "managed" && prev.RexBlockID != "" {
-		d.r.Stop(d.ctx, prev, false)
+	defer d.schedule()
+	if stop {
+		outcome, msg := d.r.Stop(d.ctx, prev, false)
+		e = d.do(func() error {
+			defer delete(d.retiring, id)
+			patch := M{"stop_outcome": outcome, "state_reason": or(msg, reason)}
+			if outcome == "stopped" {
+				patch["rex_session_id"], patch["rex_block_id"] = nil, nil
+			}
+			var err error
+			a, err = d.s.update(id, patch, "system")
+			return err
+		})
+		if e != nil {
+			return nil, e
+		}
+	}
+	return retirement(a), nil
+}
+
+// Only the operator can resolve an outstanding retirement after checking
+// the host/provider. This never sends input or changes the retired state.
+func (d *dispatcher) confirmStopped(id string) (any, error) {
+	var a Session
+	err := d.do(func() error {
+		return d.s.tx(func(t *Store) error {
+			prev, err := t.session(id)
+			if err != nil {
+				return err
+			}
+			if d.retiring[id] || d.stopping[prev.GroupID] || prev.State != "retired" || !unresolved(prev) {
+				return fail(409, "Expected a retired session with an unresolved stop")
+			}
+			if _, err = t.event("session.stop_confirmed", "human", prev.GroupID, M{"session_id": id, "previous_outcome": prev.StopOutcome, "reason": prev.StateReason}); err != nil {
+				return err
+			}
+			a, err = t.update(id, M{"stop_outcome": "stopped", "state_reason": "Stop confirmed by operator", "rex_session_id": nil, "rex_block_id": nil}, "human")
+			return err
+		})
+	})
+	if err != nil {
+		return nil, err
 	}
 	d.schedule()
-	return M{"session": a}, nil
+	return retirement(a), nil
 }
