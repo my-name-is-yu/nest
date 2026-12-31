@@ -1,15 +1,31 @@
 ---
 name: nest
-description: Publish and explore Nest v4 workspace traces, fork sessions, and operate Rex groups.
+description: Inspect, compare and publish Nest workspace traces, fork peers and operate groups of Rex sessions.
 ---
 
-Start in `$NEST_WORK_DIR` and read shared inputs from `$NEST_INPUT_DIR`. Remote sessions use the one-time bootstrap in the session header and the installed `/tmp/nest` wrapper. Run `nest init` to initialize a workspace.
+# Nest
 
-- `nest log --unaccessed --stat` lists peer traces whose content you have not inspected. Use `--ancestors t12` for lineage.
-- `nest search PATTERN --heads` searches each author's latest trace. Drop `--heads` for full history. Use `--fixed` for literal text.
-- `nest diff work` shows local changes since your last snapshot or starting tree. `nest diff t12` compares work to t12. Use two references to choose direction explicitly.
-- `nest pull t12` writes a read-only tree under `work/.nest/traces/t12/` with adjacent `t12.json` metadata.
-- `nest emit` publishes changed regular files. Keep secrets outside work. Check `work/.nest/skipped` for files omitted to meet the 2 MiB per file, 32 MiB total and 512 file limits.
-- `nest fork [self|t12|--clean]` starts a peer from your latest snapshot or starting tree, a group trace, or the group seed. The child receives no private prompt.
+A group shares an objective, input files and published snapshots called traces. Work in your own `work/` directory. Read shared inputs from `input/`. Only an emit publishes your changes to the group.
 
-Resting sessions may wake on unseen peer changes. Run `nest help` for filters and operator commands.
+## Find your workspace
+
+- Follow the CLI path and session identity in your Nest session header. Use `nest help` for flags and `--json` for structured results.
+- A local managed session starts in `$NEST_WORK_DIR` with `$NEST_INPUT_DIR` set. On a separate Rex host, initialize an empty work directory with `nest init` if needed.
+- In a cloud or remote agent container, check the daemon URL and run the session header's one-time bootstrap command. It initializes the workspace and installs `/tmp/nest`. Use that wrapper for subsequent commands. The default workspace is `/tmp/nest-ws-<id>/`. Keep claim codes and tokens private.
+
+## Explore and publish
+
+- `nest log --unaccessed --stat` lists peer traces whose contents you have not inspected. Use `--ancestors t12` for lineage. Log views count as metadata reads and can affect wakes.
+- `nest search PATTERN --heads` searches each author's latest trace. Drop `--heads` for full history. Use `--fixed` for literal searches. A search scoped to `--trace t12` records content access even without matches.
+- `nest diff work` shows unpublished changes since your last snapshot or starting tree. `nest diff t12` compares work to t12. Use `nest diff t12^ t12` to compare a trace with its parent.
+- `nest pull t12` writes a read-only tree under `.nest/traces/t12/`. Inspect `.nest/traces/t12.json` for metadata and `skipped_files`. Review peer files before using them. Copy selected changes into your own tree to incorporate them.
+- `nest emit` publishes changed regular files. Keep credentials outside work. Files listed in `.gitignore` can still be published. Check `.nest/skipped` or emit JSON for omissions under the default limits of 2 MiB per file, 32 MiB per tree and 512 files.
+- `nest fork` starts a peer from your latest published tree or starting tree. Use `nest fork t12` for a group trace or `nest fork --clean` for the group seed. The child gets the shared objective. Unpublished changes and private entry prompts stay with you.
+
+Idle and hibernated sessions may wake for unseen peer changes. Check the log to see what changed. An access record means a session inspected a trace and does not establish use of its contents.
+
+## Operator tasks
+
+Use operator credentials for group and service commands. Seed input and starter files before spawning. Inspect `nest ls --group GROUP`, `nest dag --group GROUP --json` and `nest deliveries --group GROUP` to check progress. An idle session may still have work to do.
+
+When asked to stop a group, run `nest group stop GROUP` and check each entry in `stop_results`. Report any unconfirmed stops. `nest harvest GROUP DEST --all-traces` collects the DAG and published snapshots in a fresh destination. The daemon and HTTP MCP server have independent start, status and stop commands.
