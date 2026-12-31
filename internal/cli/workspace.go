@@ -1,0 +1,337 @@
+package cli
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/my-name-is-yu/nest/internal/workspace"
+)
+
+func (f Flags) upload(root string, autoSkip bool) (workspace.Snap, error) {
+	s, err := workspace.Snapshot(root, autoSkip)
+	if err != nil || len(s.Blobs) == 0 {
+		return s, err
+	}
+	var r struct{ Missing []string }
+	if err = f.api("cas/missing", f.session(object{"sha256s": slices.Sorted(maps.Keys(s.Blobs))}), &r); err != nil {
+		return s, err
+	}
+	if len(r.Missing) > 0 {
+		blobs := map[string][]byte{}
+		for _, hash := range r.Missing {
+			blobs[hash] = s.Blobs[hash]
+		}
+		err = f.api("cas/put-blobs", f.session(object{"blobs": blobs}), nil)
+	}
+	return s, err
+}
+
+func (f Flags) fetch(tree []workspace.Entry, local map[string][]byte) (func(string) ([]byte, error), error) {
+	missing := map[string]bool{}
+	for _, e := range tree {
+		if _, ok := local[e.SHA256]; !ok {
+			missing[e.SHA256] = true
+		}
+	}
+	var r struct{ Blobs map[string][]byte }
+	if len(missing) > 0 {
+		if err := f.api("cas/fetch-blobs", f.session(object{"sha256s": slices.Sorted(maps.Keys(missing))}), &r); err != nil {
+			return nil, err
+		}
+	}
+	return func(h string) ([]byte, error) {
+		if b, ok := local[h]; ok {
+			return b, nil
+		}
+		if b, ok := r.Blobs[h]; ok && workspace.SHA256(b) == h {
+			return b, nil
+		}
+		return nil, errors.New("missing or invalid blob")
+	}, nil
+}
+
+func (f Flags) download(dir string, tree []workspace.Entry, ro bool) error {
+	if tree == nil {
+		return errors.New("missing tree")
+	}
+	read, err := f.fetch(tree, nil)
+	if err != nil {
+		return err
+	}
+	return workspace.Materialize(dir, tree, read, ro)
+}
+
+func writeJSON(path string, value any, mode os.FileMode) error {
+	b, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".writing-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	if _, err = file.Write(b); err == nil {
+		err = file.Chmod(mode)
+	}
+	if e := file.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
+}
+
+type state struct {
+	ID        string `json:"session_id"`
+	Group     string `json:"group_id"`
+	Parent    *int   `json:"parent_trace_id"`
+	Seq       int    `json:"seq"`
+	InputHash string `json:"input_tree_hash,omitempty"`
+}
+
+func (f Flags) workspace(cmd string, args []string) error {
+	n := 0
+	if cmd == "pull" {
+		n = 1
+	}
+	_, pos, err := Parse(args, "", n, n)
+	if err != nil {
+		return err
+	}
+	work, err := filepath.Abs(Env("NEST_WORK_DIR", "."))
+	if err != nil {
+		return err
+	}
+	if work == filepath.Dir(work) {
+		return errors.New("cannot use filesystem root as workspace")
+	}
+	if err := workspace.Directory(work); err != nil {
+		return err
+	}
+	managed := filepath.Join(work, ".nest")
+	file := filepath.Join(managed, "state.json")
+	if cmd == "init" {
+		return f.initWorkspace(work, file)
+	}
+	if err := workspace.Directory(managed); err != nil {
+		return err
+	}
+	if cmd == "pull" {
+		return f.pull(managed, pos[0])
+	}
+	var current state
+	if st, err := os.Lstat(file); err == nil && st.Mode().IsRegular() {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		if err = json.Unmarshal(raw, &current); err != nil {
+			return err
+		}
+	}
+	snap, err := f.upload(work, true)
+	if err != nil {
+		return err
+	}
+	if err = writeJSON(filepath.Join(managed, "skipped"), snap.Skipped, 0444); err != nil {
+		return err
+	}
+	var raw json.RawMessage
+	if err = f.api("workspace/emit", f.session(object{"entries": snap.Entries, "skipped": snap.Skipped}), &raw); err != nil {
+		return err
+	}
+	var emitted struct {
+		Trace struct {
+			Author  string
+			Group   string `json:"group_id"`
+			ID, Seq int
+		}
+	}
+	if err = json.Unmarshal(raw, &emitted); err != nil {
+		return err
+	}
+	t := emitted.Trace
+	current.ID, current.Group, current.Seq, current.Parent = t.Author, t.Group, t.Seq, &t.ID
+	if err = writeJSON(file, current, 0600); err != nil {
+		return err
+	}
+	return f.show(raw)
+}
+
+func (f Flags) initWorkspace(work, file string) error {
+	input, err := filepath.Abs(Env("NEST_INPUT_DIR", filepath.Join(filepath.Dir(work), "input")))
+	if err != nil {
+		return err
+	}
+	if input == filepath.Dir(input) || input == work || strings.HasPrefix(work, input+"/") || strings.HasPrefix(input, work+"/") {
+		return errors.New("overlapping directories")
+	}
+	files, err := os.ReadDir(work)
+	if err != nil {
+		return err
+	}
+	if info, err := os.Lstat(filepath.Dir(file)); err == nil && !info.IsDir() {
+		return errors.New("unsafe metadata directory")
+	}
+	if _, err := os.Lstat(file); os.IsNotExist(err) {
+		files, err := os.ReadDir(input)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if len(files) != 0 {
+			return errors.New("input directory already in use")
+		}
+	}
+	var r struct {
+		state
+		Seq   int               `json:"emit_seq"`
+		Input []workspace.Entry `json:"input_tree"`
+		Work  []workspace.Entry `json:"work_seed_tree"`
+	}
+	if err = f.api("workspace/init", f.session(object{}), &r); err != nil {
+		return err
+	}
+	if len(files) == 0 && len(r.Work) != 0 {
+		if err = f.seedEmptyWork(work, r.Work); err != nil {
+			return err
+		}
+	}
+	if err = f.download(input, r.Input, true); err != nil {
+		return err
+	}
+	if err = workspace.Directory(filepath.Dir(file)); err != nil {
+		return err
+	}
+	r.state.Seq = r.Seq
+	if err = writeJSON(file, r.state, 0600); err != nil {
+		return err
+	}
+	return f.show(r.state)
+}
+
+// Replacing work itself would unlink the caller's current directory. Populate
+// a staging tree on the same filesystem and move only its contents into work.
+func (f Flags) seedEmptyWork(work string, tree []workspace.Entry) error {
+	stage, err := os.MkdirTemp(work, ".seed-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	if err = f.download(stage, tree, false); err != nil {
+		return err
+	}
+	files, err := os.ReadDir(stage)
+	if err != nil {
+		return err
+	}
+	for _, e := range files {
+		dest := filepath.Join(work, e.Name())
+		if _, err := os.Lstat(dest); !os.IsNotExist(err) {
+			return errors.New("work directory changed during init")
+		}
+		if err = os.Rename(filepath.Join(stage, e.Name()), dest); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (f Flags) pull(managed, ref string) error {
+	dir := filepath.Join(managed, "traces")
+	if err := workspace.Directory(dir); err != nil {
+		return err
+	}
+	var r struct {
+		Trace object
+		Tree  []workspace.Entry
+	}
+	if err := f.api("workspace/pull", f.session(object{"trace": ref}), &r); err != nil {
+		return err
+	}
+	id, ok := r.Trace["id"].(float64)
+	if !ok || id <= 0 {
+		return errors.New("invalid trace ID")
+	}
+	dest := filepath.Join(dir, fmt.Sprintf("t%d", int(id)))
+	if err := f.download(dest, r.Tree, true); err != nil {
+		return err
+	}
+	rename(r.Trace, "id", "trace_id")
+	rename(r.Trace, "skipped", "skipped_files")
+	if err := writeJSON(dest+".json", r.Trace, 0444); err != nil {
+		return err
+	}
+	if f.JSON {
+		r.Trace["path"] = dest
+		return f.show(r.Trace)
+	}
+	skipped, _ := r.Trace["skipped_files"].([]any)
+	fmt.Printf("%s author=%s files=%v bytes=%v skipped=%d\n", dest, r.Trace["author"], r.Trace["files_count"], r.Trace["total_bytes"], len(skipped))
+	return nil
+}
+
+func (f Flags) diff(args []string) error {
+	opts, pos, err := Parse(args, "stat path", 1, 2)
+	if err != nil {
+		return err
+	}
+	from, to := "work", pos[0]
+	if len(pos) == 2 {
+		from, to = pos[0], pos[1]
+	} else if to == "work" {
+		from = "parent"
+	}
+	opts["from"], opts["to"] = from, to
+	var r struct {
+		From string `json:"from"`
+		To   string `json:"to"`
+		workspace.Summary
+	}
+	if from == "work" || to == "work" {
+		// Only public blobs travel over the wire. Private changes stay on disk.
+		snap, err := workspace.Snapshot(Env("NEST_WORK_DIR", "."), true)
+		if err != nil {
+			return err
+		}
+		var remote struct {
+			From, To string
+			Tree     []workspace.Entry
+		}
+		if err = f.api("workspace/tree", f.session(opts), &remote); err != nil {
+			return err
+		}
+		read, err := f.fetch(remote.Tree, snap.Blobs)
+		if err != nil {
+			return err
+		}
+		path, _ := opts["path"].(string)
+		a, b := workspace.FilterTree(snap.Entries, path), remote.Tree
+		if to == "work" {
+			a, b = b, a
+		}
+		r.From, r.To = remote.From, remote.To
+		r.Summary, err = workspace.DiffSummary(a, b, read)
+		if err != nil {
+			return err
+		}
+	} else if err = f.api("workspace/diff", f.session(opts), &r); err != nil {
+		return err
+	}
+	if f.JSON {
+		return f.show(r)
+	}
+	output := r.Diff
+	if opts["stat"] == true {
+		output = r.Stat
+	}
+	fmt.Printf("# diff %s -> %s (files=%d +%d -%d)\n%s\n", r.From, r.To, r.Files, r.Added, r.Removed, output)
+	return nil
+}
