@@ -293,6 +293,9 @@ func (h *server) operator(r *http.Request, b M) (any, error) {
 	group := q.Get("group")
 	if r.Method == "GET" {
 		switch path {
+		case "/api/doctor":
+			checks := Diagnose(ctx, h.r, h.home, q.Get("host"), q.Get("env"), q.Get("harness"))
+			return M{"checks": checks}, nil
 		case "/api/groups":
 			v, e := s.groups()
 			return M{"groups": v}, e

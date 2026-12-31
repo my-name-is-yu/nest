@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +34,9 @@ func TestStoreRefusesUnknownDatabaseWithoutMutation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if err := CheckStore(home, ""); err == nil || !strings.Contains(err.Error(), "fresh NEST_HOME") {
+				t.Fatal("expected doctor to reject incompatible database", err)
+			}
 			s, err := OpenStore(home, path)
 			if err == nil {
 				s.Close()
@@ -48,6 +52,52 @@ func TestStoreRefusesUnknownDatabaseWithoutMutation(t *testing.T) {
 				t.Fatal("initialized storage on rejected startup")
 			}
 		})
+	}
+}
+
+func TestCheckStoreOffline(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "new")
+	if err := CheckStore(home, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Fatal("doctor created home")
+	}
+	path := filepath.Join(t.TempDir(), "custom #1%.sqlite")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckStore(home, path); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenStore(home, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckStore(home, path); !errors.Is(err, ErrStoreBusy) {
+		t.Errorf("expected unknown compatibility during WAL writes, got %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckStore(home, path); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+		t.Fatal("doctor changed database", err)
+	}
+	if files, err := os.ReadDir(filepath.Dir(path)); err != nil || len(files) != 1 {
+		t.Fatal("unexpected SQLite sidecars", files, err)
+	}
+	if err := os.WriteFile(path, []byte("invalid database"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckStore(home, path); err == nil {
+		t.Fatal("accepted invalid database")
 	}
 }
 

@@ -412,3 +412,37 @@ func (r *Runtime) Hosts(ctx context.Context) any {
 	}
 	return rows
 }
+
+// CheckHost bypasses probe's state transitions. A diagnostic must not start
+// a Rex server, mark hosts offline or resume work after a reconnection.
+func (r *Runtime) CheckHost(ctx context.Context, host Host) (string, error) {
+	if !r.enabled {
+		return "", errors.New("Rex disabled. Restart the daemon without --no-rex or NEST_NO_REX=1")
+	}
+	if host.Name == "" {
+		return "", errors.New("Unknown Rex host")
+	}
+	args := []string{"whoami", "--json", "--autostart=false"}
+	if host.Endpoint != "" {
+		args = append([]string{"-S", host.Endpoint}, args...)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	out, err := r.exec(ctx, args, "")
+	var resp struct {
+		Version string `json:"rex_version"`
+	}
+	switch {
+	case errors.Is(err, exec.ErrNotFound):
+		return "", errors.New("Install rex on the daemon PATH")
+	case err != nil:
+		return "", errors.New("Rex did not respond. Check rex whoami on the selected host")
+	case json.Unmarshal([]byte(out), &resp) != nil || strings.TrimSpace(resp.Version) == "":
+		return "", errors.New("Unexpected response from rex whoami --json")
+	case !rexVersion.MatchString(resp.Version):
+		return "Rex responded", nil
+	}
+	return "Rex " + resp.Version, nil
+}
+
+var rexVersion = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.+-]{1,40})?$`)

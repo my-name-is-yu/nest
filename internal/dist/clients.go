@@ -39,23 +39,35 @@ func Client(target string) ([]byte, error) {
 	return io.ReadAll(reader)
 }
 
-var checksums = sync.OnceValue(func() string {
+var checksums = sync.OnceValues(func() (string, int) {
 	var cases strings.Builder
+	count := 0
 	for _, target := range targets {
 		if b, err := Client(target); err == nil && len(b) > 0 {
 			fmt.Fprintf(&cases, "  %s) expected=%x ;;\n", strings.Replace(target, "-", "/", 1), sha256.Sum256(b))
+			count++
 		}
 	}
-	return cases.String()
+	return cases.String(), count
 })
 
-func Bootstrap(base string) (string, error) {
+func ClientCount() (available, total int) {
+	_, n := checksums()
+	return n, len(targets)
+}
+
+func ValidBase(base string) bool {
 	u, err := url.Parse(base)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || strings.ContainsAny(base, "?#'\n\r") {
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil && !strings.ContainsAny(base, "?#'\n\r")
+}
+
+func Bootstrap(base string) (string, error) {
+	if !ValidBase(base) {
 		return "", errors.New("invalid callback URL")
 	}
-	if checksums() == "" {
+	cases, count := checksums()
+	if count == 0 {
 		return "", errors.New("no embedded clients available, rebuild with make build")
 	}
-	return strings.NewReplacer("@BASE@", strings.TrimRight(base, "/"), "@CHECKSUMS@", checksums()).Replace(script), nil
+	return strings.NewReplacer("@BASE@", strings.TrimRight(base, "/"), "@CHECKSUMS@", cases).Replace(script), nil
 }

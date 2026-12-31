@@ -393,6 +393,13 @@ func (r *Runtime) Resolve(host, env, harness string) (Host, Environment, Harness
 	return h, e, Harness{}, fmt.Errorf("Unknown harness %q", harness)
 }
 
+// CheckCallback resolves the advertised address without priming the
+// launcher's cached Tailscale address.
+func (r *Runtime) CheckCallback(h Host, e Environment) (string, bool) {
+	base, ok, _ := callback(r.url, r.public, h, e, tailnet)
+	return base, ok
+}
+
 func (r *Runtime) CLI(s model.Session) (string, string, bool, string) {
 	h, e := r.host(s.Host), r.environment(s.Environment)
 	bin := r.bin

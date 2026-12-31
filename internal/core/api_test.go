@@ -100,7 +100,7 @@ func TestAPISessionPermissions(t *testing.T) {
 	f.get("/api/groups", "", 401)
 	f.post("/api/sessions/register", "invalid", M{"id": "worker"}, 401)
 	tok := f.register("agent", "g")
-	for _, path := range []string{"sessions", "events", "groups", "dag", "deliveries", "traces/1/tree", "harvest", "hosts", "harnesses", "environments", "usage", "admin/refresh-rex", "health", "workspace/not-real", "cas/no"} {
+	for _, path := range []string{"sessions", "events", "groups", "dag", "deliveries", "traces/1/tree", "harvest", "hosts", "harnesses", "environments", "usage", "doctor", "admin/refresh-rex", "health", "workspace/not-real", "cas/no"} {
 		f.get("/api/"+path, tok, 403)
 	}
 	for _, path := range []string{"sessions/register", "sessions/spawn", "sessions/agent/update", "sessions/agent/resume", "sessions/agent/retire", "groups/g", "groups/g/seed", "groups/g/stop", "groups/g/resume", "harvest", "admin/refresh-rex", "stop-all", "deliveries/1/approve", "deliveries/1/reject", "workspace/not-real", "cas/no"} {

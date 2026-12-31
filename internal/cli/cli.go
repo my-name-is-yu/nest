@@ -39,7 +39,9 @@ const help = `Nest v4
   nest retire <id> [--reason TEXT | --confirm-stopped]
     Only confirm a retired session after verifying the stop on the host or provider.
   Global options: --url URL --as ID --token TOKEN --home DIR --json`
-const serviceHelp = `  nest daemon start|run|stop|status [--host HOST] [--port PORT] [--public-url URL] [--no-rex]
+const serviceHelp = `  nest doctor [--host NAME] [--env ENV] [--harness NAME] [--json]
+    Check a spawn target without starting a session. Unknown checks do not fail the command.
+  nest daemon start|run|stop|status [--host HOST] [--port PORT] [--public-url URL] [--no-rex]
     Stopping the daemon does not stop managed work. Use group stop or stop-all first.
   nest mcp start|serve|stdio|stop|status [--host HOST] [--port PORT]`
 
@@ -167,7 +169,7 @@ func dispatch(args []string, service serviceFunc) error {
 		return nil
 	}
 	switch rest[0] {
-	case "daemon", "mcp", "claim":
+	case "daemon", "mcp", "doctor", "claim":
 		f.Home, err = credentials.ResolveHome(f.Home)
 	case "bootstrap":
 		// The bootstrap script exchanges the claim and installs its own token.
@@ -182,7 +184,7 @@ func dispatch(args []string, service serviceFunc) error {
 	if err != nil {
 		return err
 	}
-	if service != nil && (rest[0] == "daemon" || rest[0] == "mcp") {
+	if service != nil && (rest[0] == "daemon" || rest[0] == "mcp" || rest[0] == "doctor") {
 		return service(f, rest[0], rest[1:])
 	}
 	return f.run(rest[0], rest[1:])

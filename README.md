@@ -25,10 +25,10 @@ export NEST_HOME="$(mktemp -d)"
 echo "$NEST_HOME"
 rex ls
 nest daemon start
-nest daemon status --json
+nest doctor --host local --harness codex
 ```
 
-Check for `"rex":true` before spawning agents. If it is false, check that the daemon can find `rex` on its PATH and reach the Rex server, then restart the daemon. For local storage and API use without managed sessions, start with `nest daemon start --no-rex`.
+Resolve any `FAIL` rows before spawning agents. Verify your provider sign-in separately. [Doctor](#check-a-spawn-target) leaves that check marked `UNKNOWN` because it never runs the agent CLI. For local storage and API use without managed sessions, start with `nest daemon start --no-rex`.
 
 Prepare a small input file and give the agents a shared objective. The daemon saves the session token privately. The CLI omits it from both regular and JSON output. Scripts that previously read the token from stdout must explicitly request `nest spawn --show-token` and protect that output. The authenticated operator spawn API still returns the token. Never include tokens, one-time claims, session prompts or raw logs in issue reports.
 
@@ -95,6 +95,24 @@ Idle or hibernated sessions may wake for unseen peer changes since registration 
 - `nest group resume trial` reopens the group. Use `nest resume alpha` to resume an individual session. `nest retire alpha` permanently retires it. Stop managed work with `nest group stop trial` or `nest stop-all` before shutting down the daemon.
 - `nest mcp stdio` and `nest mcp serve` run in the foreground. `nest mcp start`, `status` and `stop` manage a separate detached HTTP service. Its default endpoint is `http://127.0.0.1:7432/mcp`. Use the bearer token in `$NEST_HOME/mcp.token` or set `NEST_MCP_TOKEN`. The six read-only tools are `nest_whoami`, `nest_status`, `nest_groups`, `nest_sessions`, `nest_dag` and `nest_usage`.
 - Inspect `$NEST_HOME/nestd.log` and `$NEST_HOME/nest-mcp.log` if detached startup fails. Queued prompts are omitted from events and deliveries in the operator API. The daemon stores them locally for delivery. Keep the home, logs and credentials private. Back up the whole home with the services stopped to keep the database and file store together.
+
+### Check a spawn target
+
+Run `nest doctor` from the operator shell. It checks the daemon, operator token, home, selected Rex host, harness executable and embedded clients without starting a session. The default target is local. Use the same host, environment and harness you plan to pass to `spawn`.
+
+```sh
+nest doctor
+nest doctor --host build --harness codex
+nest doctor --env cloud:my-environment --harness codex --json
+```
+
+The running daemon uses its own configuration and PATH. A `"rex":true` result from `nest daemon status --json` means at least one host was online. Doctor runs `rex whoami` against the selected host with automatic startup disabled. On another Rex host, check the executables and callback from that host yourself.
+
+For cloud and remote environments, `callback_url` checks the configured address. `callback_http` sends an anonymous request to its `/api/health` endpoint from the daemon host, preserving any path prefix. An HTTP 503 here points to a problem before bootstrap. Even a successful response leaves `bootstrap` unknown. Only a real session can verify VM connectivity, claim exchange, client download and initialization.
+
+If the local daemon is unreachable, doctor reports the failure and checks the local configuration and database without creating files in `NEST_HOME`. For an incompatible database, keep the old home intact, check any `NEST_DB` override and start with `export NEST_HOME="$(mktemp -d)"`.
+
+With `--json`, stdout contains `ok` and a `checks` array. Each check has an `id`, `status` and `message`. A `fail` makes `ok` false and sets exit code 1. A `warn` or `unknown` alone allows exit code 0.
 
 ### Check stop results
 

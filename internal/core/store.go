@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -73,10 +74,74 @@ type Store struct {
 //go:embed schema.sql
 var schema string
 
-func OpenStore(home, dbPath string) (*Store, error) {
-	if dbPath == "" {
-		dbPath = filepath.Join(home, "nest.sqlite")
+func checkSchema(db *sql.DB) (fresh bool, err error) {
+	var version, count, appID int
+	if err = db.QueryRow("PRAGMA application_id").Scan(&appID); err != nil {
+		return false, err
 	}
+	if err = db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return false, err
+	}
+	if err = db.QueryRow("SELECT count(*) FROM sqlite_schema").Scan(&count); err != nil {
+		return false, err
+	}
+	fresh = count == 0 && version == 0 && appID == 0
+	if !fresh && (count == 0 || appID != 0x4e455354 || version != 1) {
+		return false, errors.New("unrecognized database; use a fresh NEST_HOME")
+	}
+	return fresh, nil
+}
+
+var ErrStoreBusy = errors.New("cannot verify database with pending SQLite journal")
+
+// CheckStore checks offline compatibility without creating a database or SQLite
+// sidecars. Immutable reads ignore journals, so skip potentially stale data.
+func CheckStore(home, dbPath string) error {
+	if dbPath == ":memory:" {
+		return nil
+	}
+	path, err := filepath.Abs(or(dbPath, filepath.Join(home, "nest.sqlite")))
+	if err != nil {
+		return err
+	}
+	path, err = filepath.EvalSymlinks(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("database path is not a regular file")
+	}
+	for _, suffix := range []string{"-wal", "-journal"} {
+		info, err := os.Stat(path + suffix)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if info.Size() > 0 {
+			return ErrStoreBusy
+		}
+	}
+	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&immutable=1"}
+	db, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	_, err = checkSchema(db)
+	return err
+}
+
+func OpenStore(home, dbPath string) (*Store, error) {
+	dbPath = or(dbPath, filepath.Join(home, "nest.sqlite"))
 	if err := os.MkdirAll(home, 0700); err != nil {
 		return nil, err
 	}
@@ -99,19 +164,9 @@ func OpenStore(home, dbPath string) (*Store, error) {
 			db.Close()
 		}
 	}()
-	var version, count, appID int
-	if err = db.QueryRow("PRAGMA application_id").Scan(&appID); err != nil {
+	fresh, err := checkSchema(db)
+	if err != nil {
 		return nil, err
-	}
-	if err = db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
-		return nil, err
-	}
-	if err = db.QueryRow("SELECT count(*) FROM sqlite_schema").Scan(&count); err != nil {
-		return nil, err
-	}
-	fresh := count == 0 && version == 0 && appID == 0
-	if !fresh && (count == 0 || appID != 0x4e455354 || version != 1) {
-		return nil, errors.New("unrecognized database; use a fresh NEST_HOME")
 	}
 	if _, err = db.Exec("PRAGMA journal_mode=WAL;PRAGMA foreign_keys=ON;PRAGMA busy_timeout=5000"); err != nil {
 		return nil, err

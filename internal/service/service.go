@@ -27,6 +27,9 @@ type service struct {
 }
 
 func Run(f cli.Flags, kind string, args []string) error {
+	if kind == "doctor" {
+		return doctor(f, args)
+	}
 	op := "status"
 	if len(args) > 0 {
 		op, args = args[0], args[1:]
