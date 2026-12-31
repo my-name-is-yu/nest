@@ -50,7 +50,7 @@ nest dag --group trial --json
 nest deliveries --group trial
 ```
 
-When the results you want have been published, stop the group and inspect `stop_results`. A detached, unconfirmed or failed stop can leave work running. Check the affected host or provider before assuming it has stopped.
+When the results you want have been published, stop the group and inspect `stop_results`. A detached, unconfirmed or failed stop can leave work running. Check the affected host or provider before assuming it has stopped. Use `nest group stop <id>` to target one existing group. `nest stop-all` applies to every group and rejects extra arguments, including `--group` and `--dry-run`.
 
 ```sh
 nest group stop trial

@@ -19,6 +19,19 @@ func TestGlobalOptions(t *testing.T) {
 		}
 	}
 }
+func TestStopAllRejectsSelectorsBeforeSending(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("invalid stop reached server: %s", r.URL)
+	}))
+	defer s.Close()
+	for _, args := range [][]string{{"--group", "g"}, {"--group=g"}, {"--dry-run"}, {"g"}, {"--", "g"}, {"--as", "agent"}} {
+		err := dispatch(append([]string{"--url", s.URL, "--token", "operator", "stop-all"}, args...), nil)
+		if err == nil || !strings.Contains(err.Error(), "nest group stop") {
+			t.Errorf("%v: %v", args, err)
+		}
+	}
+}
+
 func TestWorkspaceRequest(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer scoped" || r.URL.Path != "/prefix/api/workspace/search" || r.Method != "POST" {

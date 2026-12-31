@@ -205,6 +205,37 @@ func (f fixture) peer(id string) fixture {
 	return f
 }
 
+func TestStopScope(t *testing.T) {
+	f := prepare(t)
+	f.base = f.start("daemon").URL
+	for _, group := range []string{"one", "two"} {
+		f.run("group", "set", group)
+	}
+	check := func(one, two bool) {
+		t.Helper()
+		var r struct {
+			Groups []struct {
+				ID      string
+				Stopped bool
+			}
+		}
+		out := f.run("group", "ls", "--json")
+		if err := json.Unmarshal([]byte(out), &r); err != nil || len(r.Groups) != 2 ||
+			r.Groups[0].ID != "one" || r.Groups[0].Stopped != one || r.Groups[1].ID != "two" || r.Groups[1].Stopped != two {
+			t.Fatalf("unexpected group states: %s", out)
+		}
+	}
+	f.fail("stop-all", "--group", "one")
+	f.fail("stop-all", "--dry-run")
+	f.fail("group", "stop", "typo")
+	check(false, false)
+	f.run("group", "stop", "one")
+	check(true, false)
+	f.run("group", "resume", "one")
+	f.run("stop-all", "--json")
+	check(true, true)
+}
+
 func TestCLIWorkspace(t *testing.T) {
 	f := prepare(t)
 	for _, cmd := range []string{"log", "diff", "emit", "pull", "search", "fork", "harvest", "dag", "spawn", "group seed", "--max-forks", "--unaccessed"} {

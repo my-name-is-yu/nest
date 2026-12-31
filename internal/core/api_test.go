@@ -303,6 +303,30 @@ func TestAPIProtectedFields(t *testing.T) {
 	}
 }
 
+func TestInvalidStopHasNoSideEffects(t *testing.T) {
+	f := newAPI(t, nil)
+	f.post("/api/sessions/register", f.admin, M{"id": "worker", "group_id": "live", "mode": "managed", "transport": "rex", "state": "working"}, 201)
+	if err := f.s.target("session.init", "peer", "untrusted", "worker", M{"prompt": "held"}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func() []M {
+		return []M{f.get("/api/groups", f.admin, 200), f.get("/api/sessions", f.admin, 200), f.get("/api/deliveries", f.admin, 200), f.get("/api/events", f.admin, 200)}
+	}
+	before := snapshot()
+	if len(before[2]["deliveries"].([]any)) != 1 {
+		t.Fatal("expected held delivery")
+	}
+	f.post("/api/stop-all?group=live", f.admin, M{}, 400)
+	f.post("/api/stop-all", f.admin, M{"group_id": "live"}, 400)
+	f.post("/api/stop-all", f.admin, M{"dry_run": true}, 400)
+	f.post("/api/groups/live/stop", f.admin, M{"detach_only": "false"}, 400)
+	f.post("/api/groups/live/stop?dry-run", f.admin, M{}, 400)
+	f.post("/api/groups/typo/stop", f.admin, M{}, 404)
+	if after := snapshot(); !reflect.DeepEqual(before, after) {
+		t.Fatalf("rejected stop changed state: %v -> %v", before, after)
+	}
+}
+
 func TestSpawnValidationAndStopAll(t *testing.T) {
 	f := newAPI(t, nil)
 	f.post("/api/spawn", f.admin, M{"group_id": "ghost", "harness": "unknown-harness"}, 400)

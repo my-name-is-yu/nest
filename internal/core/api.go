@@ -269,6 +269,23 @@ func (s *Store) blobs(op, id string, scoped bool, b M) (any, error) {
 	return M{"blobs": blobs}, nil
 }
 
+// A misspelled scope or dry-run option must never broaden a stop request.
+func validateStop(r *http.Request, b M, allowDetach bool) error {
+	if r.URL.RawQuery != "" {
+		return fail(400, "Stop requests do not accept query parameters")
+	}
+	for k, v := range b {
+		if _, ok := v.(string); ok && k == "reason" {
+			continue
+		}
+		if _, ok := v.(bool); ok && k == "detach_only" && allowDetach {
+			continue
+		}
+		return fail(400, "Invalid stop option: "+k)
+	}
+	return nil
+}
+
 func (h *server) operator(r *http.Request, b M) (any, error) {
 	s := h.s
 	path, q := r.URL.Path, r.URL.Query()
@@ -323,6 +340,9 @@ func (h *server) operator(r *http.Request, b M) (any, error) {
 	if r.Method == "POST" {
 		switch path {
 		case "/api/stop-all":
+			if err := validateStop(r, b, false); err != nil {
+				return nil, err
+			}
 			return h.stopAll(str(b["reason"]))
 		case "/api/spawn", "/api/sessions/spawn":
 			return h.spawn(b, nil)
@@ -379,6 +399,9 @@ func (h *server) operator(r *http.Request, b M) (any, error) {
 			case "groups":
 				switch op {
 				case "stop":
+					if err := validateStop(r, b, true); err != nil {
+						return nil, err
+					}
 					return h.stopGroup(id, str(b["reason"]), b["detach_only"] == true)
 				case "", "seed", "resume":
 					var g Group

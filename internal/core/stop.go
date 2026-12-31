@@ -30,7 +30,10 @@ func (d *dispatcher) stopGroup(group, reason string, detach bool) (groupStop, er
 			return fail(409, "Group stop in progress")
 		}
 		e := d.s.tx(func(t *Store) error {
-			g, e := t.setGroup(group, M{"stopped": true})
+			if _, e := t.db.Exec("UPDATE groups SET stopped=1,updated_at=? WHERE id=?", now(), group); e != nil {
+				return e
+			}
+			g, e := t.group(group)
 			if e != nil {
 				return e
 			}

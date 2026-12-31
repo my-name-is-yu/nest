@@ -330,6 +330,9 @@ func (f Flags) run(cmd string, args []string) error {
 		}
 		return f.send("sessions/"+url.PathEscape(pos[0])+"/"+cmd, opts)
 	case "stop-all":
+		if len(args) != 0 || f.Session != "" {
+			return errors.New("stop-all targets every group and accepts no arguments or session selector. Use nest group stop <id> for one group")
+		}
 		return f.send(cmd, object{})
 	case "dag", "events", "deliveries", "ls", "hosts", "harnesses", "environments", "usage":
 		opts := "group host since limit"
