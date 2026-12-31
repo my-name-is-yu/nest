@@ -1,0 +1,190 @@
+package core
+
+import (
+	"slices"
+	"testing"
+	"time"
+)
+
+func (f *wsFixture) stage(clock time.Time, busy map[string]bool, counts map[string]int) time.Duration {
+	f.t.Helper()
+	delay, err := f.stageWakes(busy, counts, clock)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return delay
+}
+func (f *wsFixture) batch(id string, n int) []Delivery {
+	f.t.Helper()
+	b, err := f.claimBatch(id)
+	if err != nil || len(b) != n {
+		f.t.Fatalf("%s expected %d got %v, err=%v", id, n, b, err)
+	}
+	return b
+}
+
+func TestWorkspaceDeferredWake(t *testing.T) {
+	f := newWorkspace(t, "a", "reader")
+	f.state("reader", "idle")
+	f.emit("a", "change")
+	f.stage(time.Now(), nil, nil)
+	batch := f.batch("reader", 1)
+	if err := f.finish(batch, "retry", "pending confirmation", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if f.member("reader").EnvCursorTraceID != 0 {
+		t.Fatal("unconfirmed wake advanced")
+	}
+	f.call("search", "reader", M{"pattern": "absent", "trace": "t1"})
+	f.batch("reader", 0)
+	if ds, err := f.deliveries("", "reader", "cancelled", 0, 10); err != nil || len(ds) != 1 {
+		t.Fatal(ds, err)
+	}
+	if ids := f.emit("reader", "next").AccessedTraceIDs; !slices.Equal(ids, []int{1}) {
+		t.Fatal(ids)
+	}
+}
+
+func TestWorkspaceWakeTurns(t *testing.T) {
+	f := newWorkspace(t, "a", "b")
+	clock := time.Now().Truncate(time.Millisecond)
+	if _, err := f.update("b", M{"state": "stopped", "stop_outcome": "hibernated"}, "b"); err != nil {
+		t.Fatal(err)
+	}
+	f.emit("a", "change")
+	f.stage(clock, map[string]bool{"b": true}, nil)
+	f.batch("b", 0)
+	f.stage(clock, nil, nil)
+	f.stage(clock, nil, nil)
+	batch := f.batch("b", 1)
+	f.emit("a", "newer")
+	if err := f.finish(batch, "delivered", "", clock); err != nil {
+		t.Fatal(err)
+	}
+	if m := f.member("b"); m.EnvCursorTraceID != 2 || m.LastWakeAt != int(clock.UnixMilli()) {
+		t.Fatal(m)
+	}
+	f.state("b", "working")
+	f.state("b", "blocked")
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenStore(f.home, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Store = s
+	f.state("b", "working")
+	f.state("b", "idle")
+	if err := f.finish(batch, "delivered", "", clock); err != nil {
+		t.Fatal(err)
+	}
+	if m := f.member("b"); m.EmptyWakeStreak != 1 {
+		t.Fatal(m)
+	}
+	for i, wait := range []time.Duration{30 * time.Second, 60 * time.Second} {
+		f.emit("a", string(rune('A'+i)))
+		if got := f.stage(clock, nil, nil); got != wait {
+			t.Fatal(got)
+		}
+		clock = clock.Add(wait)
+		f.stage(clock, nil, nil)
+		if err := f.finish(f.batch("b", 1), "delivered", "", clock); err != nil {
+			t.Fatal(err)
+		}
+		f.state("b", "working")
+		f.state("b", "idle")
+	}
+	f.emit("a", "last")
+	f.stage(clock.Add(time.Hour), nil, nil)
+	f.batch("b", 0)
+	f.emit("b", "reset")
+	if f.member("b").EmptyWakeStreak != 0 {
+		t.Fatal("empty streak not reset")
+	}
+}
+
+func TestWorkspaceWakeBudget(t *testing.T) {
+	f := newWorkspace(t, "a", "b", "c", "d")
+	f.add("x", "other")
+	f.add("y", "other")
+	f.emit("a", "one")
+	f.emit("y", "two")
+	for _, id := range []string{"a", "b", "c", "d", "x", "y"} {
+		f.state(id, "idle")
+	}
+	if f.add("late", "g").EnvCursorTraceID != 1 {
+		t.Fatal("stale cursor")
+	}
+	f.state("late", "idle")
+	if _, err := f.db.Exec("UPDATE sessions SET last_wake_at=100 WHERE id='b'"); err != nil {
+		t.Fatal(err)
+	}
+	clock := time.Now()
+	counts := map[string]int{}
+	if got := f.stage(clock, nil, counts); got != 250*time.Millisecond {
+		t.Fatal(got)
+	}
+	f.stage(clock, nil, counts)
+	if counts["g"] != 2 || counts["other"] != 1 {
+		t.Fatal(counts)
+	}
+	for _, id := range []string{"a", "b", "y", "late"} {
+		f.batch(id, 0)
+	}
+	for _, id := range []string{"c", "d", "x"} {
+		if err := f.finish(f.batch(id, 1), "failed", "Delivery uncertain", clock); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.stage(clock, nil, nil)
+	f.batch("b", 1)
+	for _, id := range []string{"c", "d", "x"} {
+		f.batch(id, 0)
+	}
+	f.emit("a", "another")
+	f.stage(clock, nil, nil)
+	f.batch("c", 1)
+}
+
+func TestWakeTurnBeforeAcknowledgement(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		emit, idle bool
+		want       int
+	}{
+		{"empty turn", false, true, 1},
+		{"already emitted and idle", true, true, 0},
+		{"already emitted and working", true, false, 0},
+		{"working", false, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWorkspace(t, "a", "reader")
+			f.state("reader", "idle")
+			f.emit("a", "change")
+			f.stage(time.Now(), nil, nil)
+			batch := f.batch("reader", 1)
+			before := f.member("reader")
+			f.state("reader", "working")
+			if tc.emit {
+				f.emit("reader", "response")
+			}
+			if tc.idle {
+				f.state("reader", "idle")
+			}
+			for range 2 {
+				if err := f.finishTurn(batch, "delivered", "", time.Now(), &before); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !tc.idle {
+				f.state("reader", "idle")
+			}
+			f.state("reader", "working")
+			f.state("reader", "idle")
+			if got := f.member("reader").EmptyWakeStreak; got != tc.want {
+				t.Fatalf("streak=%d, expected %d", got, tc.want)
+			}
+		})
+	}
+}

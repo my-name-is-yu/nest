@@ -1,0 +1,178 @@
+package core
+
+import (
+	"bytes"
+	"database/sql"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestStoreRefusesUnknownDatabaseWithoutMutation(t *testing.T) {
+	for _, schema := range []string{
+		"CREATE TABLE sessions(id INTEGER)",
+		"CREATE TABLE traces(id INTEGER)",
+		"CREATE TABLE other(id INTEGER); PRAGMA user_version=999",
+		"CREATE TABLE other(id INTEGER); PRAGMA user_version=1",
+	} {
+		t.Run(schema, func(t *testing.T) {
+			home := t.TempDir()
+			path := filepath.Join(home, "nest.sqlite")
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = db.Exec(schema); err != nil {
+				t.Fatal(err)
+			}
+			if err = db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := OpenStore(home, path)
+			if err == nil {
+				s.Close()
+				t.Fatal("accepted incompatible database")
+			}
+			if !strings.Contains(err.Error(), "fresh NEST_HOME") {
+				t.Fatal(err)
+			}
+			if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+				t.Fatal("database changed on rejected startup", err)
+			}
+			if _, err := os.Stat(filepath.Join(home, "cas")); !os.IsNotExist(err) {
+				t.Fatal("initialized storage on rejected startup")
+			}
+		})
+	}
+}
+
+func TestStoreSessionIdentityAndState(t *testing.T) {
+	f := newWorkspace(t)
+	for _, bad := range []M{{"id": "ALL"}, {"id": "system"}, {"id": "admin"}, {"id": "nest"}, {"id": "../bad"}, {"id": strings.Repeat("a", 49)}, {"id": "worker", "trust_tier": "unknown"}, {"id": "worker", "group_id": "../group"}} {
+		if _, _, err := f.register(bad); err == nil {
+			t.Fatalf("accepted invalid session %v", bad)
+		}
+	}
+	m, tok, err := f.register(M{"id": " Worker ", "group_id": "g", "host": " REMOTE ", "issue_token": false})
+	if err != nil || tok != "" || m.ID != "worker" || m.Host != "remote" || m.TrustTier != "standard" || m.Mode != "passive" || m.Transport != "none" {
+		t.Fatal(m, err)
+	}
+	for _, group := range []string{"g", "elsewhere"} {
+		if _, _, err := f.register(M{"id": "worker", "group_id": group}); err == nil {
+			t.Fatal("duplicate registered")
+		}
+	}
+	if _, err := f.update("worker", M{"group_id": "elsewhere", "state": "working"}, "test"); err == nil || f.member("worker").State != "idle" {
+		t.Fatal("session moved or partially updated")
+	}
+	blocked, err := f.update("worker", M{"state": "blocked", "state_reason": "needs permission", "blocked_kind": "permission"}, "test")
+	if err != nil || blocked.BlockedKind != "permission" {
+		t.Fatal(blocked, err)
+	}
+	ready, err := f.update("worker", M{"state": "working"}, "test")
+	if err != nil || ready.BlockedKind != "" || ready.StateReason != "" || ready.StopOutcome != "" {
+		t.Fatal(ready, err)
+	}
+	idle, err := f.update("worker", M{"state": "idle"}, "test")
+	if err != nil || idle.LastActivityAt != ready.LastActivityAt || idle.EmptyWakeStreak != 0 {
+		t.Fatal(idle, err)
+	}
+	events, err := f.events("g", 0, 10)
+	if err != nil || len(events) != 4 || events[0].Type != "session.registered" || events[1].Type != "session.state_changed" || events[1].Payload["blocked_kind"] != "permission" {
+		t.Fatal(events, err)
+	}
+}
+
+func TestStoreClaimOnlyConsumedOnSuccessfulExchange(t *testing.T) {
+	f := newWorkspace(t)
+	_, old, err := f.register(M{"id": "remote"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, err := f.issue("remote", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A blocked destination must not consume the claim or invalidate the previous token.
+	invalid := filepath.Join(f.home, "invalid")
+	if err = os.WriteFile(invalid, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = f.exchange(invalid, code, ""); err == nil {
+		t.Fatal("exchange succeeded without persisting its token")
+	}
+	if actor, err := f.actor(old); err != nil || actor != "remote" {
+		t.Fatal(actor, err)
+	}
+	type result struct {
+		id, token string
+		err       error
+	}
+	results := make(chan result, 2)
+	for range 2 {
+		go func() {
+			id, tok, err := f.exchange(f.home, code, "")
+			results <- result{id, tok, err}
+		}()
+	}
+	winners := 0
+	for range 2 {
+		r := <-results
+		if r.err != nil {
+			if failure, ok := r.err.(*apiError); !ok || failure.code != 401 {
+				t.Error(r.err)
+			}
+			continue
+		}
+		winners++
+		if r.id != "remote" || r.token == old {
+			t.Error("invalid exchanged credential")
+		}
+		if actor, err := f.actor(r.token); err != nil || actor != r.id {
+			t.Error(actor, err)
+		}
+	}
+	if winners != 1 {
+		t.Fatal("successful claim exchanges", winners)
+	}
+	if _, err := f.actor(old); err == nil {
+		t.Fatal("old token retained")
+	}
+	events, err := f.events("", 0, 10)
+	if err != nil || len(events) != 2 || events[1].Type != "session.claimed" {
+		t.Fatal(events, err)
+	}
+}
+
+func TestStoreRetirementCancelsPendingAndHeld(t *testing.T) {
+	f := newWorkspace(t, "worker")
+	for _, src := range []string{"untrusted", "standard", "human"} {
+		if err := f.target("session.resume", "sender", src, "worker", M{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for status, want := range map[string]int{"pending": 2, "held": 1} {
+		rows, err := f.deliveries("g", "worker", status, 0, 10)
+		if err != nil || len(rows) != want {
+			t.Fatal(rows, err)
+		}
+	}
+	f.state("worker", "retired")
+	if err := f.target("session.resume", "sender", "human", "worker", M{}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := f.deliveries("g", "worker", "", 0, 10)
+	if err != nil || len(rows) != 3 {
+		t.Fatal(rows, err)
+	}
+	for _, row := range rows {
+		if row.Status != "cancelled" {
+			t.Fatal(row)
+		}
+	}
+}

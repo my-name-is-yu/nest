@@ -1,6 +1,7 @@
-node_modules/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
 .DS_Store
-dist/
+/dist/
+/internal/dist/assets/nest-*
+/nest

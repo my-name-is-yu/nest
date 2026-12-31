@@ -1,0 +1,65 @@
+package model
+
+import "encoding/json"
+
+// Session is a value snapshot. ResumeCommand may contain credentials.
+type Session struct {
+	ID                   string   `json:"id"`
+	GroupID              string   `json:"group_id"`
+	Host                 string   `json:"host"`
+	HostStatus           string   `json:"host_status"`
+	Environment          string   `json:"environment"`
+	Harness              string   `json:"harness"`
+	Provider             string   `json:"provider"`
+	Mode                 string   `json:"mode"`
+	Transport            string   `json:"transport"`
+	NativeID             string   `json:"native_id"`
+	ResumeCommand        []string `json:"-"`
+	RexSessionID         string   `json:"rex_session_id"`
+	RexBlockID           string   `json:"rex_block_id"`
+	CWD                  string   `json:"cwd"`
+	Model                string   `json:"model"`
+	Description          string   `json:"description"`
+	State                string   `json:"state"`
+	BlockedKind          string   `json:"blocked_kind"`
+	StateReason          string   `json:"state_reason"`
+	StopOutcome          string   `json:"stop_outcome"`
+	TrustTier            string   `json:"trust_tier"`
+	CreatedBy            string   `json:"created_by"`
+	LatestTraceID        int      `json:"latest_trace_id"`
+	SeedTraceID          int      `json:"seed_trace_id"`
+	EmitSeq              int      `json:"emit_seq"`
+	EmptyWakeStreak      int      `json:"empty_wake_streak"`
+	EmittedInCurrentTurn int      `json:"emitted_in_current_turn"`
+	EnvCursorTraceID     int      `json:"env_cursor_trace_id"`
+	LastWakeAt           int      `json:"last_wake_at"`
+	SeedTreeHash         string   `json:"seed_tree_hash"`
+	LastActivityAt       string   `json:"last_activity_at"`
+	CreatedAt            string   `json:"created_at"`
+	UpdatedAt            string   `json:"updated_at"`
+}
+
+func optional[T comparable](x T) *T {
+	var z T
+	if x == z {
+		return nil
+	}
+	return &x
+}
+func (s Session) MarshalJSON() ([]byte, error) {
+	type wire Session
+	return json.Marshal(struct {
+		wire
+		Provider         *string `json:"provider"`
+		NativeID         *string `json:"native_id"`
+		RexSessionID     *string `json:"rex_session_id"`
+		RexBlockID       *string `json:"rex_block_id"`
+		Model            *string `json:"model"`
+		BlockedKind      *string `json:"blocked_kind"`
+		StateReason      *string `json:"state_reason"`
+		StopOutcome      *string `json:"stop_outcome"`
+		LatestTraceID    *int    `json:"latest_trace_id"`
+		SeedTraceID      *int    `json:"seed_trace_id"`
+		HasResumeCommand bool    `json:"has_resume_command"`
+	}{wire(s), optional(s.Provider), optional(s.NativeID), optional(s.RexSessionID), optional(s.RexBlockID), optional(s.Model), optional(s.BlockedKind), optional(s.StateReason), optional(s.StopOutcome), optional(s.LatestTraceID), optional(s.SeedTraceID), len(s.ResumeCommand) > 0})
+}

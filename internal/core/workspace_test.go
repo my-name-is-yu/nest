@@ -1,0 +1,265 @@
+package core
+
+import (
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/my-name-is-yu/nest/internal/workspace"
+)
+
+type wsFixture struct {
+	*Store
+	t    *testing.T
+	home string
+}
+
+func newWorkspace(t *testing.T, ids ...string) *wsFixture {
+	t.Helper()
+	home := t.TempDir()
+	s, err := OpenStore(home, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &wsFixture{s, t, home}
+	t.Cleanup(func() { f.Close() })
+	for _, id := range ids {
+		f.add(id, "g")
+	}
+	return f
+}
+func (f *wsFixture) add(id, group string) Session {
+	f.t.Helper()
+	m, _, err := f.register(M{"id": id, "group_id": group, "harness": "codex", "mode": "managed", "transport": "rex", "state": "working"})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return m
+}
+func (f *wsFixture) member(id string) Session {
+	f.t.Helper()
+	m, err := f.session(id)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return m
+}
+func (f *wsFixture) state(id, state string) {
+	f.t.Helper()
+	if _, err := f.update(id, M{"state": state}, id); err != nil {
+		f.t.Fatal(err)
+	}
+}
+func (f *wsFixture) call(op, id string, body M) M {
+	f.t.Helper()
+	v, err := f.workspace(op, id, body)
+	if err != nil {
+		f.t.Fatalf("%s %s %v: %v", op, id, body, err)
+	}
+	return v.(M)
+}
+func (f *wsFixture) entry(path, value string) workspace.Entry {
+	f.t.Helper()
+	h, err := f.cas.PutBlob([]byte(value), "")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return workspace.Entry{Path: path, SHA256: h, Size: int64(len(value)), Mode: 0644}
+}
+func (f *wsFixture) publish(id string, tree ...workspace.Entry) Trace {
+	f.t.Helper()
+	if err := f.grantTree(id, tree); err != nil {
+		f.t.Fatal(err)
+	}
+	return f.call("emit", id, M{"entries": tree})["trace"].(Trace)
+}
+func (f *wsFixture) emit(id, text string) Trace {
+	f.t.Helper()
+	return f.publish(id, f.entry("x", text))
+}
+func (f *wsFixture) access(id string, file workspace.Entry, want bool) {
+	f.t.Helper()
+	if got, err := f.allowed(id, file.SHA256); err != nil || got != want {
+		f.t.Fatal(id, file, got, err)
+	}
+}
+func TestWorkspaceHistory(t *testing.T) {
+	f := newWorkspace(t, "a", "b", "reader")
+	f.emit("a", "one")
+	f.emit("a", "two")
+	f.emit("b", "two")
+	if _, err := f.workspace("emit", "b", M{"entries": []workspace.Entry{f.entry("x", "two")}}); err == nil || !strings.Contains(err.Error(), "Empty diff") {
+		t.Fatal(err)
+	}
+	f.state("a", "retired")
+	log := func(filters M, want ...int) {
+		t.Helper()
+		traces := f.call("log", "reader", filters)["traces"].([]Trace)
+		var got []int
+		for _, tr := range traces {
+			got = append(got, tr.ID)
+		}
+		if !slices.Equal(got, want) {
+			t.Error(filters, got, want)
+		}
+	}
+	log(M{"author": "a", "since": "t1"}, 2)
+	log(M{"ancestors": 2}, 1, 2)
+	log(M{"leaves": true}, 2, 3)
+	log(M{"limit": "2"}, 2, 3)
+	traces := f.call("log", "reader", M{"stat": true})["traces"].([]Trace)
+	if !strings.Contains(*traces[1].Stat, "+1 -1") {
+		t.Fatal(*traces[1].Stat)
+	}
+	log(M{"unaccessed": true}, 1, 2, 3)
+	for _, ref := range []any{"t3", 3} {
+		f.call("pull", "reader", M{"trace": ref})
+	}
+	log(M{"unaccessed": true}, 1, 2)
+	dag, err := f.dag("g")
+	if err != nil || len(dag.(M)["sessions"].([]Session)) != 3 {
+		t.Fatal(err)
+	}
+	var pulls int
+	for _, a := range dag.(M)["accesses"].([]M) {
+		if a["kind"] == "pull" && a["trace_id"] == 3 {
+			pulls = a["access_count"].(int)
+		}
+	}
+	if pulls != 2 {
+		t.Fatal(pulls)
+	}
+	first := f.emit("reader", "two")
+	if !slices.Equal(first.AccessedTraceIDs, []int{3}) {
+		t.Fatal(first)
+	}
+	f.call("diff", "reader", M{"from": "self", "to": "1"})
+	if tr := f.emit("reader", "next"); !slices.Equal(tr.AccessedTraceIDs, []int{1, 3, 4}) || *tr.ParentID != first.ID {
+		t.Fatal(tr)
+	}
+	if got, err := f.trace(first.ID); err != nil || !reflect.DeepEqual(first, got) {
+		t.Fatal(got, err)
+	}
+}
+
+func TestPartialLogsAndAccess(t *testing.T) {
+	f := newWorkspace(t, "a", "b", "reader")
+	f.emit("a", "one")
+	f.emit("a", "two")
+	f.emit("b", "three")
+	for _, filters := range []M{{"author": "b"}, {"ancestors": 3}, {"since": 1}, {"leaves": true}, {"limit": 1}, {"unaccessed": true, "limit": 1}} {
+		f.call("log", "reader", filters)
+		if f.member("reader").EnvCursorTraceID != 0 {
+			t.Fatal(filters)
+		}
+	}
+	f.call("log", "reader", M{"stat": true})
+	if f.member("reader").EnvCursorTraceID != 3 || len(f.emit("reader", "new").AccessedTraceIDs) != 0 {
+		t.Fatal("metadata affected provenance")
+	}
+}
+func TestWorkspaceGrantsAndReferences(t *testing.T) {
+	f := newWorkspace(t, "a", "b", "reader")
+	f.add("outside", "other")
+	input, seed := f.entry("a", "input"), f.entry("b", "seed")
+	inputHash, err := f.cas.PutTree([]workspace.Entry{input})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedHash, err := f.cas.PutTree([]workspace.Entry{seed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.setGroup("g", M{"input_tree_hash": inputHash, "seed_work_tree_hash": seedHash}); err != nil {
+		t.Fatal(err)
+	}
+	f.add("late", "g")
+	for _, e := range []workspace.Entry{input, seed} {
+		f.access("a", e, true)
+		f.access("late", e, true)
+		f.access("outside", e, false)
+	}
+	a, b := f.entry("SRC/a.TS", "needle"), f.entry("src2/b.ts", "hidden")
+	f.publish("a", a, b)
+	f.publish("b", a, b)
+	hits := f.call("search", "reader", M{"pattern": "NEEDLE", "ignore_case": true, "path": "src/*.ts"})["matches"].([]M)
+	if len(hits) != 1 || hits[0]["origin_author"] != "a" || hits[0]["author"] != "b" {
+		t.Fatal(hits)
+	}
+	f.call("diff", "reader", M{"from": "seed", "to": "t1"})
+	f.access("reader", a, false)
+	f.call("tree", "reader", M{"from": "work", "to": "t1", "path": "SRC"})
+	f.access("reader", a, true)
+	f.access("reader", b, false)
+	if _, err := f.workspace("emit", "reader", M{"entries": []workspace.Entry{b}}); err == nil {
+		t.Fatal("ungranted emit")
+	}
+	f.emit("a", "second")
+	f.emit("a", "third")
+	if d := f.call("diff", "a", M{"from": "parent^", "to": "self^^"}); d["from"] != "t3" || d["to"] != "t1" {
+		t.Fatal(d)
+	}
+	if d := f.call("diff", "a", M{"from": "self^^^", "to": "self^"}); d["from"] != "seed" {
+		t.Fatal(d)
+	}
+	if got := f.call("pull", "reader", M{"trace": "t4^^"})["trace"].(Trace); got.ID != 1 {
+		t.Fatal(got)
+	}
+	f.access("reader", b, true)
+	f.access("outside", b, false)
+	f.publish("reader", b)
+	if _, err := f.workspace("pull", "reader", M{"trace": "t4^^^^"}); err == nil {
+		t.Fatal("out-of-range parent")
+	}
+	for op, b := range map[string]M{"pull": {"trace": "1"}, "log": {"since": 1}, "search": {"trace": "t1", "pattern": "x"}, "diff": {"from": "seed", "to": "t1"}} {
+		if _, err := f.workspace(op, "outside", b); err == nil {
+			t.Fatal(op)
+		}
+	}
+}
+
+func TestSearchRevisionBoundaries(t *testing.T) {
+	f := newWorkspace(t, "a", "b", "reader")
+	file := f.entry("dir/file.txt", "A.b\nA.b")
+	for _, v := range []string{"1", "2", "3"} {
+		f.publish("a", file, f.entry("x", v))
+	}
+	f.publish("b", f.entry("bin", "Axb"))
+	search := func(body M) []M { return f.call("search", "reader", body)["matches"].([]M) }
+	hits := search(M{"pattern": "a.b", "fixed": true, "ignore_case": true, "path": "**/*.txt"})
+	if len(hits) != 2 {
+		t.Fatal(hits)
+	}
+	for i, m := range hits {
+		if m["line"] != i+1 || m["text"] != "A.b" || m["origin_trace_id"] != 1 || m["latest_trace_id"] != 3 {
+			t.Fatal(m)
+		}
+	}
+	if got := f.emit("reader", "report").AccessedTraceIDs; !slices.Equal(got, []int{1, 3}) {
+		t.Fatal(got)
+	}
+	if len(search(M{"pattern": "^A.b$"})) != 3 {
+		t.Fatal("regex mismatch")
+	}
+	path := search(M{"pattern": "file", "trace": "t2"})[0]
+	if path["line"] != nil || path["origin_trace_id"] != 2 {
+		t.Fatal(path)
+	}
+	for _, filter := range []string{"leaves", "heads"} {
+		hits := search(M{"pattern": "A", filter: true, "limit": 1})
+		if len(hits) != 1 || hits[0]["origin_trace_id"] != 3 {
+			t.Fatal(filter, hits)
+		}
+	}
+	f.access("reader", file, false)
+	for _, body := range []M{{"pattern": "("}, {"pattern": "(a+)+"}, {"pattern": strings.Repeat("x", 257), "fixed": true}, {"pattern": "x", "limit": -1}} {
+		if _, err := f.workspace("search", "reader", body); err == nil {
+			t.Error(body)
+		}
+	}
+	if _, err := f.searchBefore(f.member("reader"), M{"pattern": "A"}, time.Time{}); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatal(err)
+	}
+}
