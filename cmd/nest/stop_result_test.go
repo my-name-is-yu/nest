@@ -89,7 +89,22 @@ func TestRetiredStopSurvivesRestart(t *testing.T) {
 	}
 	f.fail("stop-all")
 	f.fail("retire", "worker")
+	checkCapacity := func(want int) {
+		t.Helper()
+		var report struct {
+			Limits struct {
+				Active     int `json:"active_sessions"`
+				Registered int `json:"registered_sessions"`
+			}
+		}
+		out := f.run("group", "show", "g", "--json")
+		if err := json.Unmarshal([]byte(out), &report); err != nil || report.Limits.Active != want || report.Limits.Registered != 1 {
+			t.Fatalf("unexpected capacity after retirement: %s", out)
+		}
+	}
+	checkCapacity(1)
 	f.run("retire", "worker", "--confirm-stopped")
+	checkCapacity(0)
 	f.run("stop-all")
 	f.run("group", "resume", "g")
 	f.fail("resume", "worker")

@@ -29,7 +29,7 @@ const help = `Nest v4
   nest pull T
   nest claim <code> | bootstrap <code>
   nest group ls | show|resume <id> | stop <id> [--detach-only]
-  nest group set <id> [--max-sessions N] [--max-forks N] [--default-env E] [--brief B]
+  nest group set <id> [--max-sessions N] [--max-forks N|unlimited] [--default-env E] [--brief B]
   nest group seed <id> [--input DIR] [--work DIR] [--dry-run] [--allow-sensitive PATH]...
     Use exact paths from --dry-run. Seed paths start with input/ or work/.
   nest spawn --group ID [--id H] [--harness H] [--host X] [--env E] [--model M] [--cwd DIR] [--prompt TEXT] [--show-token]
@@ -134,6 +134,10 @@ func Parse(args []string, keys string, min, max int) (object, []string, error) {
 				paths, _ := opts[name].([]string)
 				opts[name] = append(paths, v)
 			case "max-sessions", "max-forks", "limit":
+				if k == "max-forks" && v == "unlimited" {
+					opts[name] = v
+					continue
+				}
 				n, err := strconv.ParseUint(v, 10, 53)
 				if err != nil {
 					return nil, nil, fmt.Errorf("invalid --%s", k)
@@ -236,8 +240,17 @@ func (f Flags) api(path string, body object, out any) error {
 		return fmt.Errorf("HTTP %d %.200s", res.StatusCode, strings.Join(strings.Fields(string(raw)), " "))
 	}
 	if res.StatusCode/100 != 2 {
-		var e struct{ Error string }
+		var e struct {
+			Error  string
+			Limits json.RawMessage
+		}
 		_ = json.Unmarshal(raw, &e)
+		if f.JSON && res.StatusCode == http.StatusTooManyRequests && len(e.Limits) > 0 {
+			if err := f.show(object{"status": res.StatusCode, "error": e.Error, "limits": e.Limits}); err != nil {
+				return err
+			}
+			return ErrReported
+		}
 		return fmt.Errorf("%d %s", res.StatusCode, e.Error)
 	}
 	if out == nil {

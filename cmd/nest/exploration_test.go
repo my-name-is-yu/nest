@@ -35,7 +35,12 @@ func TestExploration(t *testing.T) {
 	f.base = server.URL
 	t.Cleanup(func() { _ = f.cmd("daemon", "stop").Run() })
 	run("group", "set", "lab", "--max-sessions", "3", "--max-forks", "3", "--brief", "two prime numbers")
-	run("spawn", "--group", "lab", "--id", "alice", "--harness", "probe")
+	spawn := run("spawn", "--group", "lab", "--id", "alice", "--harness", "probe", "--json")
+	for _, field := range []string{`"active_sessions":1`, `"registered_sessions":1`, `"forks_remaining":2`} {
+		if !strings.Contains(spawn, field) {
+			t.Fatalf("missing %s after spawn", field)
+		}
+	}
 	run("spawn", "--group", "lab", "--id", "bob", "--harness", "probe", "--prompt", "private-note")
 	run("resume", "alice", "--prompt", "publish")
 	var child string

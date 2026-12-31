@@ -483,3 +483,25 @@ func TestMCPTransport(t *testing.T) {
 		t.Fatalf("stdio %v: %s", err, out)
 	}
 }
+
+func TestCLIForkLimits(t *testing.T) {
+	f := prepare(t)
+	f.base = f.start("daemon").URL
+	f.run("group", "set", "g")
+	f.peer("peer")
+	if out := f.fail("--as", "peer", "fork"); !strings.Contains(out, "Forks disabled") {
+		t.Fatal(out)
+	}
+	if out := f.fail("--as", "peer", "fork", "--json"); !json.Valid([]byte(out)) || !strings.Contains(out, `"status":429`) || !strings.Contains(out, `"forks_remaining":0`) {
+		t.Fatalf("missing machine-readable cap error: %s", out)
+	}
+	f.run("group", "set", "g", "--max-sessions", "2", "--max-forks", "unlimited")
+	if out := f.run("group", "show", "g", "--json"); !strings.Contains(out, `"forks_remaining":"unlimited"`) || !strings.Contains(out, `"session_cap":2`) {
+		t.Fatal(out)
+	}
+	f.fail("group", "set", "g", "--max-forks=-1")
+	f.run("group", "set", "g", "--max-forks=0")
+	if out := f.run("group", "show", "g", "--json"); !strings.Contains(out, `"forks_remaining":0`) {
+		t.Fatal(out)
+	}
+}

@@ -26,7 +26,7 @@ type Group struct {
 	ID               string  `json:"id"`
 	Stopped          bool    `json:"stopped"`
 	SessionCap       *int    `json:"session_cap"`
-	MaxForks         *int    `json:"max_forks"`
+	MaxForks         *limit  `json:"max_forks"`
 	LastTraceID      int     `json:"last_trace_id"`
 	InputTreeHash    string  `json:"input_tree_hash"`
 	SeedWorkTreeHash string  `json:"seed_work_tree_hash"`
@@ -215,8 +215,8 @@ func (s *Store) setGroup(id string, b M) (Group, error) {
 		if e != nil {
 			return e
 		}
-		if json.Unmarshal(raw, &g) != nil || g.SessionCap != nil && *g.SessionCap < 0 || g.MaxForks != nil && *g.MaxForks < 0 {
-			return fail(400, "Expected nonnegative integer")
+		if json.Unmarshal(raw, &g) != nil || g.SessionCap != nil && *g.SessionCap < 0 {
+			return fail(400, "Expected nonnegative integer limits (max_forks also accepts unlimited)")
 		}
 		for _, key := range []string{"input_tree_hash", "seed_work_tree_hash"} {
 			if h := str(b[key]); h != "" {

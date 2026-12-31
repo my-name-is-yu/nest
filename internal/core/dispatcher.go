@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"log"
 	"path/filepath"
 	"sync"
@@ -281,24 +280,17 @@ func (d *dispatcher) capacity(op *operation) error {
 				op.slot = true
 				return nil
 			}
-			members, e := d.s.sessions(op.group, false)
+			limits, e := d.limits(g, op)
 			if e != nil {
 				return e
 			}
-			active := 0
-			for _, a := range members {
-				if a.Transport == "rex" && a.State != "stopped" {
-					active++
-				}
-			}
-			for _, b := range d.busy {
-				if b.group == op.group && b.slot {
-					active++
-				}
-			}
-			if active < *g.SessionCap {
+			if limits.Active+limits.Reserved < *g.SessionCap {
 				op.slot = true
 				return nil
+			}
+			members, e := d.s.sessions(op.group, false)
+			if e != nil {
+				return e
 			}
 			for _, a := range members {
 				if skipped[a.ID] || d.busy[a.ID] != nil || a.Mode != "managed" || a.Transport != "rex" || a.State != "idle" || a.HostStatus != "online" || a.NativeID == "" && len(a.ResumeCommand) == 0 {
@@ -321,7 +313,7 @@ func (d *dispatcher) capacity(op *operation) error {
 				}
 			}
 			if victim.ID == "" {
-				return fail(429, fmt.Sprintf("Group %q reached session cap (%d/%d)", op.group, active, *g.SessionCap))
+				return limits.denied(op.group, "Session cap reached")
 			}
 			hold, e = d.begin(victim.ID, victim.GroupID)
 			return e

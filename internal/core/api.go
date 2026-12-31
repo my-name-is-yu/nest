@@ -379,11 +379,20 @@ func (h *server) operator(r *http.Request, b M) (any, error) {
 		n, _ := strconv.Atoi(id)
 		if r.Method == "GET" {
 			if key[2] == "groups" && op == "" {
-				g, e := s.group(id)
+				var g Group
+				var limits groupLimits
+				e := h.do(func() error {
+					var err error
+					g, err = s.group(id)
+					if err == nil {
+						limits, err = h.limits(g, nil)
+					}
+					return err
+				})
 				if x, ok := e.(*apiError); ok && x.code == 404 {
 					return M{"group": nil}, nil
 				}
-				return M{"group": g}, e
+				return M{"group": g, "limits": limits}, e
 			}
 			if key[2] == "traces" && op == "tree" {
 				tr, e := s.trace(n)

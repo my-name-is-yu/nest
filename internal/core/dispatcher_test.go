@@ -418,6 +418,15 @@ func TestForkBudgetIncludesPendingWorkspaces(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The first fork is still copying files and has no session row yet.
+	if err := d.do(func() error {
+		limits, err := d.limits(g, nil)
+		if err == nil && (limits.Pending != 1 || limits.Registered != 1 || limits.Remaining != 0) {
+			t.Errorf("pending fork missing from group limits: %+v", limits)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := reserve("second"); !hasCode(err, 429) {
 		t.Fatalf("another fork started copying with no slots remaining: %v", err)
 	}

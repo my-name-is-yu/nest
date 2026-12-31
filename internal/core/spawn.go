@@ -22,23 +22,6 @@ type forkSpec struct {
 	explicit             bool
 }
 
-func (s *Store) forkLimit(g Group, reserved int) error {
-	n := g.MaxForks
-	if n == nil {
-		n = g.SessionCap
-	}
-	if n == nil {
-		return nil
-	}
-	var count int
-	if err := s.db.QueryRow("SELECT count(*) FROM sessions WHERE group_id=? AND mode!='passive'", g.ID).Scan(&count); err != nil {
-		return err
-	}
-	if count+reserved >= *n {
-		return fail(429, "Fork limit reached")
-	}
-	return nil
-}
 func (d *dispatcher) fork(id, source string) (any, error) {
 	a, e := d.s.session(id)
 	if e != nil {
@@ -46,9 +29,6 @@ func (d *dispatcher) fork(id, source string) (any, error) {
 	}
 	g, e := d.s.group(a.GroupID)
 	if e != nil {
-		return nil, e
-	}
-	if e = d.s.forkLimit(g, 0); e != nil {
 		return nil, e
 	}
 	f := &forkSpec{caller: id, seed: g.SeedWorkTreeHash, source: source}
@@ -74,15 +54,18 @@ func (d *dispatcher) fork(id, source string) (any, error) {
 		f.seed = t.TreeHash
 		f.parent = t.ID
 	}
+	if e := d.do(func() error { return d.checkFork(g, nil) }); e != nil {
+		return nil, e
+	}
 	tier := "standard"
 	if a.TrustTier == "untrusted" {
 		tier = "untrusted"
 	}
-	_, e = d.spawn(M{"group_id": a.GroupID, "host": a.Host, "harness": a.Harness, "environment": a.Environment, "model": a.Model, "trust_tier": tier}, f)
+	result, e := d.spawn(M{"group_id": a.GroupID, "host": a.Host, "harness": a.Harness, "environment": a.Environment, "model": a.Model, "trust_tier": tier}, f)
 	if e != nil {
 		return nil, e
 	}
-	return M{"forked": true, "source": source}, nil
+	return M{"forked": true, "source": source, "limits": result["limits"]}, nil
 }
 
 var safeCommand = regexp.MustCompile("^[a-zA-Z0-9_./-]+$")
@@ -141,13 +124,7 @@ func (d *dispatcher) setup(root string, g Group, id, seed string, parent int) er
 // Other launches count this operation until registration or cancellation.
 func (d *dispatcher) beginSpawn(id string, g Group, fork bool) (*operation, error) {
 	if fork {
-		reserved := 0
-		for _, other := range d.busy {
-			if other.group == g.ID && other.fork {
-				reserved++
-			}
-		}
-		if err := d.s.forkLimit(g, reserved); err != nil {
+		if err := d.checkFork(g, nil); err != nil {
 			return nil, err
 		}
 	}
@@ -159,7 +136,7 @@ func (d *dispatcher) beginSpawn(id string, g Group, fork bool) (*operation, erro
 	return op, nil
 }
 
-func (d *dispatcher) spawn(b M, f *forkSpec) (any, error) {
+func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 	group := or(strings.TrimSpace(str(b["group_id"])), "default")
 	tier := or(str(b["trust_tier"]), "standard")
 	if !groupRE.MatchString(group) {
@@ -196,7 +173,11 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (any, error) {
 			return fail(409, fmt.Sprintf("Session %q already exists", id))
 		}
 		if g.Stopped {
-			return fail(429, fmt.Sprintf("Group %q is stopped", group))
+			limits, err := d.limits(g, nil)
+			if err != nil {
+				return err
+			}
+			return limits.denied(group, "Group stopped")
 		}
 		if !d.r.Available() {
 			return fail(503, "Rex is not available. Start Rex to spawn managed agents.")
@@ -272,7 +253,7 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (any, error) {
 			return fail(409, "Group changed during launch")
 		}
 		if f != nil {
-			if err = d.s.forkLimit(current, 0); err != nil {
+			if err = d.checkFork(current, op); err != nil {
 				return err
 			}
 		}
@@ -367,6 +348,14 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (any, error) {
 			result["warnings"] = res.Warnings
 		}
 		result["session"] = cur
+		// A reporting failure must not turn a successful launch into a retry.
+		if current, err := d.s.group(group); err != nil {
+			report(err)
+		} else if limits, err := d.limits(current, nil); err != nil {
+			report(err)
+		} else {
+			result["limits"] = limits
+		}
 		if f != nil && f.explicit {
 			_, err = d.s.workspace("pull", f.caller, M{"trace": f.parent})
 		}

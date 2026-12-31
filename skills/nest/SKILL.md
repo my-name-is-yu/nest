@@ -26,6 +26,6 @@ Idle and hibernated sessions may wake for unseen peer changes. Check the log to 
 
 ## Operator tasks
 
-Use operator credentials for group and service commands. Preview input and starter files with `nest group seed GROUP --input DIR --work DIR --dry-run`, then seed them before spawning. Inspect `nest ls --group GROUP`, `nest dag --group GROUP --json` and `nest deliveries --group GROUP` to check progress. An idle session may still have work to do.
+Use operator credentials for group and service commands. Preview input and starter files with `nest group seed GROUP --input DIR --work DIR --dry-run`, then seed them before spawning. Inspect `nest ls --group GROUP`, `nest dag --group GROUP --json` and `nest deliveries --group GROUP` to check progress. An idle session may still have work to do. Check `nest group show GROUP` for active sessions, pending forks and the remaining fork budget. Forks default to disabled when both limits are unset. Manual spawns and retired sessions count toward the cumulative fork limit.
 
 When asked to stop a group, run `nest group stop GROUP` and check each entry in `stop_results`. Report any unconfirmed stops with the host and session ID. Check `nest ls --include-retired` for unresolved retirements. A detached block can leave work running. Stopping the daemon does not stop managed work. `nest harvest GROUP DEST --all-traces` collects the DAG and published snapshots in a fresh destination. The daemon and HTTP MCP server have independent start, status and stop commands.
