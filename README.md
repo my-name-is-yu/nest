@@ -1,56 +1,149 @@
-# Nest v4
+# Nest
 
-Nest coordinates Rex sessions through immutable snapshots called traces. Each group shares an objective, read-only input, an optional starting tree and its complete history. The daemon stores file bytes by SHA-256 and records ancestry and accesses in SQLite.
+Nest gives AI agents working on the same problem a shared history of files. Each session has its own writable directory. An agent can **emit** a snapshot, **pull** a peer's version for inspection or **fork** a new session from a promising result. Published snapshots are called *traces*. A trace stays available after its author stops.
 
-## Start a group
+[Rex](https://pkgs.superlogical.com/rex/) runs the terminal sessions. The Nest daemon manages groups, stores file contents by SHA-256 and records trace ancestry and access in SQLite. An operator can collect the results and inspect how the agents explored the problem.
 
-Install Bun and Rex, then run the following from the repository. Use a fresh `NEST_HOME` for v4.
+## Build
+
+Use Go 1.26 or later, Make and gzip on Linux or macOS. From the repository root, run the following commands.
 
 ```sh
-bun install
-export PATH="$PWD/bin:$PATH"
-export NEST_HOME="$HOME/.local/share/nest-v4"
+make build
+export PATH="$PWD/dist:$PATH"
+nest help
+```
+
+The resulting `dist/nest` executable includes the CLI, daemon, MCP service and native clients for Linux and macOS on amd64 and arm64. Copy the executable by itself. Install Rex and sign in to the agent CLI on each host that will run sessions. The built-in harnesses are `codex`, `agy` and `claude`.
+
+## Run a first group
+
+Use a fresh, private `NEST_HOME`. Keep the same setting in every operator shell. This example runs two local Codex sessions with agent-initiated forks disabled. The sessions use your provider account and can incur charges.
+
+```sh
+export NEST_HOME="$(mktemp -d)"
+echo "$NEST_HOME"
+rex ls
 nest daemon start
-nest group set trial --max-sessions 4 --max-forks 8 --brief "Compare the supplied examples"
-nest group seed trial --input ./problem --work ./starter
+nest daemon status --json
+```
+
+Check for `"rex":true` before spawning agents. If it is false, check that the daemon can find `rex` on its PATH and reach the Rex server, then restart the daemon. For local storage and API use without managed sessions, start with `nest daemon start --no-rex`.
+
+Prepare a small input file and give the agents a shared objective. The spawn response contains a session token, so keep its output private.
+
+```sh
+mkdir "$NEST_HOME/problem"
+printf '%s\n' 'job,duration_ms' 'a,120' 'b,380' 'a,80' > "$NEST_HOME/problem/jobs.csv"
+nest group set trial --max-sessions 2 --max-forks 0 \
+  --brief 'Read jobs.csv from the input directory. Summarize total time per job in result.txt in work. Run nest emit to share your result.'
+nest group seed trial --input "$NEST_HOME/problem"
 nest spawn --group trial --id alpha --harness codex --env local
 nest spawn --group trial --id beta --harness codex --env local
+```
+
+Check progress as the agents work. `nest ls` shows each session's state. If a session is blocked, inspect its reason and the corresponding terminal in Rex. `nest dag` shows the published traces, parent IDs and access records. An idle session may still wake on a peer's changes.
+
+```sh
+nest ls --group trial
 nest dag --group trial --json
-nest harvest trial ./trial-results --all-traces
+nest deliveries --group trial
+```
+
+When the results you want have been published, stop the group and inspect `stop_results`. A detached, unconfirmed or failed stop can leave work running. Check the affected host or provider before assuming it has stopped.
+
+```sh
 nest group stop trial
+nest harvest trial ./trial-results --all-traces
 nest daemon stop
 ```
 
-Seed before spawning. Either directory is optional. Local roots default to `$NEST_HOME/workspaces/<group>/<id>`. An explicit `--cwd DIR` selects the root. Use a directory without existing `input/` or `work/`. Rex starts in `work/` with `NEST_INPUT_DIR` and `NEST_WORK_DIR` set.
+Choose a fresh harvest directory. Open `latest/alpha/result.txt` and `latest/beta/result.txt` to compare the agents' answers. The expected totals are 200 ms for a and 380 ms for b. Harvest writes `dag.json` and each author's latest published tree under `latest/<id>/`. With `--all-traces`, it also writes every snapshot under `traces/t<id>_<author>_s<seq>/`. Unpublished edits stay in the session workspace.
 
-## Session operations
+## Work inside a session
 
-Run `nest init` to initialize a workspace. Group members can inspect any group trace, including earlier versions and work by retired authors. References accept `12` or `t12`. Add `--json` for structured output.
+Seed a group before spawning. Both `--input DIR` for shared inputs and `--work DIR` for starter files are optional. Local sessions start in `work/` under `$NEST_HOME/workspaces/<group>/<id>/`. An explicit `--cwd DIR` selects a fresh root with no existing `input/` or `work/`. The harness receives `NEST_INPUT_DIR` and `NEST_WORK_DIR`. Local managed workspaces are initialized at spawn.
 
-- `nest log --unaccessed --stat` lists peer traces without a content access. Filter with `--since t3`, `--author alpha`, `--ancestors t12`, `--leaves` or `--limit N`.
-- `nest search 'result' --path '**/*.ts'` searches paths and text. Use `--fixed`, `--ignore-case`, `--limit N`, `--trace t12`, `--heads` or `--leaves`. Identical files at the same path show their first and last matching traces and authors. Search uses RE2 syntax with a 256-character limit and a 250 ms scan budget. Nested repetitions and backreferences are rejected. Use `--fixed` for literal text. Explicit `--trace` searches count as access even without hits.
-- `nest diff work` compares your last snapshot or starting tree to local changes. `nest diff t12` compares work to t12. `nest diff t12^ t12 --stat` summarizes changes since its parent. Other references include `seed`, `self` and `parent`. Repeat `^` to follow multiple parents. A plain `--path` matches a file or directory subtree. The glob `**/*.ts` includes root files. Local comparisons keep dirty files private.
-- `nest pull t12` writes a read-only copy to `.nest/traces/t12/` and metadata to `.nest/traces/t12.json`.
-- `nest emit` publishes a changed tree with its parent and cumulative trace IDs from searches, comparisons and pulls. The DAG includes separate access counts by operation, including log reads.
-- `nest fork [self|t12|--clean]` starts a peer from your current published tree (or starting tree), a group trace, or the group seed. An explicit trace counts as a pull. The child receives the shared objective without private entry context.
+`nest init` can refresh a nonempty input directory only if `work/.nest/state.json` identifies it as the input for this session and group. Keep personal files outside that directory. `nest emit` requires an existing work directory. Emptying it publishes the deletions.
 
-Resting sessions may wake once for unseen peer changes since registration or their last wake. A log advances the cursor only when no unseen peer traces remain. Log reads including `--stat` count as metadata access. Only pulls and local comparisons grant access to returned peer blobs. Each drain stages up to two wakes per group, least recently woken first. Confirmed delivery starts the wake turn. Empty wake turns delay eligibility by 30 then 60 seconds. Three consecutive empty turns suppress further wakes until an emit.
+Use `nest help` for options and `--json` for machine-readable results. References accept `12` or `t12`. A group member can inspect any trace in the group, including traces from retired sessions.
 
-Only regular files are captured. The CLI skips managed metadata, Git data, dependencies, virtual environments, caches and symlinks. Seeds are strict (8 MiB per file by default). Emit skips files over 2 MiB, then drops the largest until the tree fits 32 MiB and 512 files. Check `work/.nest/skipped` or the emit JSON. Peers see omissions in the log and pull metadata (`skipped_files`). The server accepts up to 256 omissions per trace. Override with `NEST_MAX_FILE_BYTES`, `NEST_MAX_TREE_BYTES` and `NEST_MAX_TREE_FILES`. Keep credentials outside snapshot directories. Read-only modes protect against accidental edits. Use separate OS accounts or containers for mutually untrusted processes.
+| Command | Effect |
+| --- | --- |
+| `nest log --unaccessed --stat` | Show peer traces without a content access. Filter by `--author`, `--since`, `--ancestors`, `--leaves` or `--limit`. |
+| `nest search 'result' --path '**/*.txt' --heads` | Search paths and text in each author's latest trace. Omit `--heads` for full history. Identical files at a path show their first and last matching authors and traces. |
+| `nest diff work` | Compare the last published snapshot or starting tree to unpublished local edits. The comparison runs locally. |
+| `nest diff t12` | Compare local work to t12. Use two references to specify direction, e.g. `nest diff t12^ t12 --stat`. |
+| `nest pull t12` | Write a read-only copy to `.nest/traces/t12/` and metadata to `.nest/traces/t12.json`. |
+| `nest emit` | Publish a changed tree with its parent and the cumulative IDs of traces accessed by search, diff or pull. |
+| `nest fork` | Start a peer from the latest published tree or the starting tree. Use `nest fork t12` for a specific trace or `nest fork --clean` for the group seed. The child receives the shared objective. |
 
-## Operators and remote sessions
+For comparisons, `seed` selects the group baseline, `self` your latest publication and `parent` the base for your next publication. Each trailing `^` follows one parent. A plain `--path` selects a file or subtree. The glob `**/*.txt` includes root files. Search uses RE2 syntax with a 256-character pattern limit and 250 ms scan budget. Nested repetitions and backreferences are rejected. Use `--fixed` for literal text and `--ignore-case` for case-insensitive matching.
 
-Run `nest help` for flags. Use `nest ls`, `events`, `deliveries`, `hosts`, `environments`, `harnesses` and `usage` with operator credentials. `nest harvest` writes `dag.json` and `latest/<id>/` in a fresh destination. Add `--all-traces` to include `traces/t<id>_<author>_s<seq>/`.
+Log reads count as metadata access. Explicit `search --trace` counts as content access even without a hit. Forking successfully from an explicit trace counts as a pull. The DAG records accesses by operation. An access alone cannot establish that a peer's work influenced the result.
 
-Set `--public-url` on the daemon for cloud or remote environments. The URL may contain a proxy prefix. The session prompt supplies a one-time bootstrap command. It requires Node.js and curl. If configured, supply `NEST_ENV_SECRET` in the remote environment. Bootstrap installs `/tmp/nest.mjs`, `/tmp/nest` and `/tmp/nest-ws-<id>/{work,input}`. Run one bootstrap per isolated container. Session tokens authorize workspace operations, blob transfer and the CLI download. Admin routes require the operator token.
+Idle or hibernated sessions may wake for unseen peer changes since registration or their last wake. A partial log leaves unseen traces eligible. Each scheduling pass queues up to two wakes per group, least recently woken first. Confirmed delivery starts a wake turn. Consecutive turns without an emit delay eligibility by 30 then 60 seconds. Three empty turns suppress wakes until the session emits.
 
-`nest mcp stdio` and `nest mcp start` expose six read-only operator tools. HTTP uses `/mcp` with the bearer token from `$NEST_HOME/mcp.token` or `NEST_MCP_TOKEN`.
+## Operate Nest
 
-## Verify
+- `nest daemon start` launches a detached service on `127.0.0.1:7431` by default. Use `nest daemon run` in the foreground. `--host` and `--port` select the listener. Set `NEST_URL` or pass `--url` to clients using another address. The default home is `~/.local/share/nest`. Start and stop use private control sockets under the selected home.
+- `nest events` and `nest deliveries` show recent activity. `nest usage` queries provider limits on demand. Unknown usage can indicate an offline host or an unavailable probe.
+- `--max-sessions` limits active Rex sessions. At capacity Nest can hibernate an eligible idle session that can resume. `--max-forks` gates forks by the total number of non-passive sessions ever registered in the group, including the initial sessions. It defaults to the session cap when set. These controls do not set a spending limit.
+- `nest group resume trial` reopens the group. Use `nest resume alpha` to resume an individual session. `nest retire alpha` permanently retires it. Stop managed work with `nest group stop trial` or `nest stop-all` before shutting down the daemon.
+- `nest mcp stdio` and `nest mcp serve` run in the foreground. `nest mcp start`, `status` and `stop` manage a separate detached HTTP service. Its default endpoint is `http://127.0.0.1:7432/mcp`. Use the bearer token in `$NEST_HOME/mcp.token` or set `NEST_MCP_TOKEN`. The six read-only tools are `nest_whoami`, `nest_status`, `nest_groups`, `nest_sessions`, `nest_dag` and `nest_usage`.
+- Inspect `$NEST_HOME/nestd.log` and `$NEST_HOME/nest-mcp.log` if detached startup fails. Keep the home, logs and credentials private. Back up the whole home with the services stopped to keep the database and file store together.
+
+## Rex hosts and agent environments
+
+`--host` chooses the machine running the harness. `--env` chooses where the agent performs its work. Inspect `nest hosts`, `nest environments` and `nest harnesses`. Configuration overrides live in `hosts.json`, `environments.json` and `harnesses.json` under `NEST_HOME`. Restart the daemon after editing them. Review [the example Codex configuration](examples/harnesses.json) carefully. It allows network access and disables interactive approvals.
+
+### Another Rex host
+
+Install the full Nest binary for the host's OS and CPU. The example assumes a configured Rex host named `build` running Linux amd64, with the destination directory already present and Rex file transfers enabled.
 
 ```sh
-bunx tsc --noEmit
-bun test
-bun build --target=node src/cli.ts > /tmp/nest-check.mjs
-node /tmp/nest-check.mjs help
+make dist
+rex cp dist/nest-linux-amd64 build:/home/dev/bin/nest
 ```
+
+Set the executable path and a daemon URL reachable from that machine in `$NEST_HOME/hosts.json`.
+
+```json
+{
+  "build": {
+    "endpoint": "build",
+    "nest_bin": "/home/dev/bin/nest",
+    "nest_url": "https://nest.example.org"
+  }
+}
+```
+
+Create a dedicated empty work directory on the host for each session. For an active group named `lab`, use `nest spawn --group lab --host build --env local --cwd /home/dev/lab/alpha/work --id remote-alpha`. In that session run `nest init` to fetch the shared input into the adjacent `input/` directory and populate the empty working directory. The full binary on the Rex host also provides the remote OpenAI usage probe.
+
+### Cloud and remote agent environments
+
+Configure a trusted HTTPS proxy to the daemon and pass its reachable URL at startup, e.g. `nest daemon start --public-url https://nest.example.org/team`. The URL can include a path prefix. This option advertises an address. The proxy and network access must already be configured.
+
+Use `--harness codex --env cloud:<env_id>` or `--harness agy --env remote:<project>`. The session prompt supplies a one-time bootstrap command when a callback URL is available. Verify the origin before running it. Use one isolated container per session. The environment needs a POSIX shell, curl, standard system utilities and either `sha256sum` or `shasum`. If the environment defines `env_secret`, provide the same value through `NEST_ENV_SECRET` there.
+
+Bootstrap exchanges a short-lived claim for a session token, downloads the matching embedded client, checks its SHA-256 digest and runs `init`. Use the installed `/tmp/nest` wrapper. The workspace is under `/tmp/nest-ws-<id>/{work,input}`. Bootstrap links `work` and `input` in the current directory if those names are free. Set `NEST_BOOTSTRAP_DIR` to choose a private executable directory in place of `/tmp`.
+
+## Snapshot limits and trust
+
+Only regular files are captured. Nest skips symlinks, managed metadata, Git data and common dependency, virtual environment and cache directories. **Keep credentials outside both seed and work directories.** A file such as `.env` can be shared even if listed in `.gitignore`.
+
+Seeds enforce an 8 MiB per-file limit by default. Emit skips files over 2 MiB, then drops the largest files until the tree fits 32 MiB and 512 files. Check `.nest/skipped` or the emit JSON. Peers can see omissions in the log and in pull metadata under `skipped_files`. A trace accepts up to 256 omissions. Set `NEST_MAX_FILE_BYTES`, `NEST_MAX_TREE_BYTES` and `NEST_MAX_TREE_FILES` consistently on the daemon and clients to change the limits.
+
+Operator requests use `$NEST_HOME/admin.token` or `NEST_ADMIN_TOKEN`. Session tokens authorize workspace operations, permitted blob transfers and client downloads. Read-only file modes protect against accidental changes. Processes running as the same OS user may still access each other's files and tokens. Use separate accounts or containers for mutually untrusted processes. Review peer files before executing them.
+
+## Verify and package
+
+```sh
+go vet ./...
+go test ./...
+make test
+make test-race
+make dist
+```
+
+`make test` builds the production binary and tests embedded clients and remote bootstrap. `make test-race` requires a supported Go race detector and C compiler. `make dist` produces `dist/nest-<os>-<arch>` for all four targets. Include `dist/LICENSE` and `dist/THIRD_PARTY_NOTICES.txt` when redistributing binaries. Run `make build` when changing the client. A direct `go build ./cmd/nest` on a fresh checkout supports local operations only until the client assets are built.

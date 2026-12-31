@@ -1,0 +1,217 @@
+package core
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"time"
+)
+
+type Event struct {
+	Seq     int64   `json:"seq"`
+	Type    string  `json:"type"`
+	Source  string  `json:"source"`
+	Group   *string `json:"group_id"`
+	Payload M       `json:"payload"`
+	Created string  `json:"created_at"`
+}
+
+type Delivery struct {
+	ID        int     `json:"id"`
+	Seq       int64   `json:"event_seq"`
+	Target    string  `json:"target_session"`
+	Status    string  `json:"status"`
+	Attempts  int     `json:"attempts"`
+	LastError *string `json:"last_error"`
+	Created   string  `json:"created_at"`
+	Delivered *string `json:"delivered_at"`
+	Event     Event   `json:"event"`
+}
+
+func (s *Store) event(kind, source, group string, payload any) (int64, error) {
+	data, e := json.Marshal(payload)
+	if e != nil {
+		return 0, e
+	}
+	res, e := s.db.Exec("INSERT INTO events(type,source,group_id,payload_json,created_at) VALUES(?,?,?,?,?)", kind, source, nullable(group), string(data), now())
+	if e != nil {
+		return 0, e
+	}
+	return res.LastInsertId()
+}
+func (s *Store) target(kind, source, tier, target string, payload any) error {
+	return s.tx(func(t *Store) error {
+		a, e := t.session(target)
+		if e != nil {
+			return e
+		}
+		seq, e := t.event(kind, source, a.GroupID, payload)
+		if e != nil {
+			return e
+		}
+		if a.State == "retired" || a.Transport == "none" || kind == "workspace.wake" && a.State == "stopped" && a.StopOutcome != "hibernated" {
+			return nil
+		}
+		status := "pending"
+		if trust[tier] < trust[a.TrustTier] {
+			status = "held"
+		}
+		_, e = t.db.Exec("INSERT INTO deliveries(event_seq,target_session,status,created_at) VALUES(?,?,?,?)", seq, target, status, now())
+		return e
+	})
+}
+
+func (s *Store) events(group string, since, limit int) ([]Event, error) {
+	return collect(s.db, func(r scanner) (v Event, e error) {
+		var raw string
+		e = r.Scan(&v.Seq, &v.Type, &v.Source, &v.Group, &raw, &v.Created)
+		if e == nil {
+			e = json.Unmarshal([]byte(raw), &v.Payload)
+		}
+		return
+	}, "SELECT seq,type,source,group_id,payload_json,created_at FROM events WHERE seq>? AND (?='' OR group_id=?) ORDER BY seq LIMIT ?", since, group, group, limit)
+}
+func (s *Store) deliveries(group, target, status string, id, limit int) ([]Delivery, error) {
+	return collect(s.db, func(r scanner) (v Delivery, e error) {
+		var raw string
+		ev := &v.Event
+		e = r.Scan(&v.ID, &v.Seq, &v.Target, &v.Status, &v.Attempts, &v.LastError, &v.Created, &v.Delivered, &ev.Type, &ev.Source, &ev.Group, &raw, &ev.Created)
+		ev.Seq = v.Seq
+		if e == nil {
+			e = json.Unmarshal([]byte(raw), &ev.Payload)
+		}
+		return
+	}, `SELECT d.id,d.event_seq,d.target_session,d.status,d.attempts,d.last_error,d.created_at,d.delivered_at,e.type,e.source,e.group_id,e.payload_json,e.created_at
+ FROM deliveries d JOIN events e ON d.event_seq=e.seq WHERE (?='' OR e.group_id=?) AND (?='' OR d.target_session=?) AND (?='' OR d.status=?) AND (?=0 OR d.id=?) ORDER BY d.id LIMIT ?`, group, group, target, target, status, status, id, id, limit)
+}
+func (s *Store) review(id int, approve bool) (any, error) {
+	var result any = M{"ok": true}
+	err := s.tx(func(t *Store) error {
+		if !approve {
+			var matched int
+			e := t.db.QueryRow("UPDATE deliveries SET status='cancelled',last_error='rejected by human' WHERE status='held' AND id=? RETURNING id", id).Scan(&matched)
+			if errors.Is(e, sql.ErrNoRows) {
+				return fail(404, "Held delivery not found")
+			}
+			return e
+		}
+		rows, e := t.deliveries("", "", "", id, 1)
+		if e != nil {
+			return e
+		}
+		if len(rows) == 0 {
+			return fail(404, "Unknown delivery")
+		}
+		d := rows[0]
+		if d.Status != "held" {
+			return fail(400, "Delivery is not held")
+		}
+		if _, e = t.db.Exec("UPDATE deliveries SET status='pending' WHERE id=?", id); e != nil {
+			return e
+		}
+		d.Status = "pending"
+		result = d
+		_, e = t.event("delivery.approved", "human", "", M{"delivery_id": id})
+		return e
+	})
+	return result, err
+}
+func (s *Store) claimBatch(id string) (batch []Delivery, err error) {
+	err = s.tx(func(t *Store) error {
+		a, e := t.session(id)
+		if e != nil {
+			return e
+		}
+		g, e := t.group(a.GroupID)
+		if e != nil {
+			return e
+		}
+		ds, e := t.deliveries("", id, "pending", 0, 10)
+		if e != nil {
+			return e
+		}
+		for _, v := range ds {
+			if g.Stopped || a.State == "retired" {
+				if _, e = t.db.Exec("UPDATE deliveries SET status='cancelled',last_error='group stopped' WHERE id=?", v.ID); e != nil {
+					return e
+				}
+				continue
+			}
+			if v.Event.Type == "workspace.wake" {
+				unseen, e := t.hasUnseenPeer(id)
+				if e != nil {
+					return e
+				}
+				if !unseen {
+					if _, e = t.db.Exec("UPDATE deliveries SET status='cancelled',last_error='Peer changes already observed' WHERE id=?", v.ID); e != nil {
+						return e
+					}
+					continue
+				}
+			}
+			if _, e = t.db.Exec("UPDATE deliveries SET status='delivering',attempts=attempts+1 WHERE id=?", v.ID); e != nil {
+				return e
+			}
+			batch = append(batch, v)
+		}
+		return nil
+	})
+	return
+}
+
+// A wake only consumes the current cursor when its delivery is acknowledged.
+// Duplicated or late acknowledgements cannot start another turn.
+func (s *Store) finish(batch []Delivery, status, reason string, when time.Time) error {
+	return s.finishTurn(batch, status, reason, when, nil)
+}
+
+// The harness can emit or return to idle before Rex confirms the submit key.
+// Use the pre-submit sequence to count a fast turn exactly once.
+func (s *Store) finishTurn(batch []Delivery, status, reason string, when time.Time, before *Session) error {
+	return s.tx(func(t *Store) error {
+		for _, v := range batch {
+			next := status
+			refund := 0
+			switch status {
+			case "defer":
+				refund = 1
+				next = "pending"
+			case "retry":
+				next = "pending"
+				if v.Attempts+1 >= 5 {
+					next = "failed"
+				}
+			}
+			var at any
+			if next == "delivered" {
+				at = now()
+			}
+			var target string
+			e := t.db.QueryRow(`UPDATE deliveries SET status=?,attempts=MAX(0,attempts-?),last_error=?,delivered_at=? WHERE id=? AND status='delivering' RETURNING target_session`, next, refund, nullable(reason), at, v.ID).Scan(&target)
+			if errors.Is(e, sql.ErrNoRows) {
+				continue
+			}
+			if e != nil {
+				return e
+			}
+			if next == "delivered" && v.Event.Type == "workspace.wake" {
+				closed, emitted := false, false
+				if before != nil {
+					current, err := t.session(target)
+					if err != nil {
+						return err
+					}
+					closed = current.State == "idle" || current.State == "retired" || current.State == "stopped"
+					emitted = current.EmitSeq > before.EmitSeq
+				}
+				if _, e = t.db.Exec(`UPDATE sessions SET
+ env_cursor_trace_id=max(env_cursor_trace_id,(SELECT last_trace_id FROM groups WHERE id=sessions.group_id)),
+ last_wake_at=?,wake_turn=?,emitted_in_current_turn=?,
+ empty_wake_streak=empty_wake_streak+(? AND state='idle') WHERE id=?`, when.UnixMilli(), !closed, !closed && emitted, closed && !emitted, target); e != nil {
+					return e
+				}
+			}
+		}
+		return nil
+	})
+}
