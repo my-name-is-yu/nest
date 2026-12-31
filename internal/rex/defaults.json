@@ -1,0 +1,228 @@
+{
+  "harnesses": [
+    {
+      "name": "codex",
+      "provider": "openai",
+      "start_cmd": [
+        "codex"
+      ],
+      "resume_cmd": [
+        "codex",
+        "resume",
+        "{{native_id}}"
+      ],
+      "model_args": [
+        "-m",
+        "{{model}}"
+      ],
+      "untrusted_args": [
+        "-s",
+        "workspace-write"
+      ],
+      "osc7501": true,
+      "startup_timeout_ms": 15000,
+      "working_delivery": "defer",
+      "submit_key": "enter",
+      "interrupt_keys": [
+        "escape",
+        "ctrl+c"
+      ],
+      "app_names": [
+        "codex"
+      ],
+      "empty_prompt_pattern": "^›(\\s*$|\\s+(Ask Codex|Explain this|Write tests|Summarize|Find and fix|Improve documentation|Implement ))",
+      "blocked_patterns": [
+        "This conversation is open in another app",
+        "Do you trust the contents of",
+        "Sign in required",
+        "Approve command\\?"
+      ],
+      "quota_patterns": [
+        "you['’]ve hit your usage limit",
+        "usage limit (?:has been )?reached",
+        "rate limit (?:exceeded|reached)",
+        "spend (?:control|limit) reached",
+        "insufficient_quota",
+        "429\\s+too many requests"
+      ],
+      "env_modes": {
+        "cloud": {
+          "start_cmd": [
+            "codex",
+            "--cloud"
+          ],
+          "resume_cmd": [
+            "codex",
+            "resume",
+            "--cloud",
+            "{{native_id}}"
+          ],
+          "env_id_args": [
+            "--env",
+            "{{env_id}}"
+          ],
+          "model_args": [
+            "-m",
+            "{{model}}"
+          ],
+          "startup_timeout_ms": 30000
+        }
+      }
+    },
+    {
+      "name": "agy",
+      "provider": "google",
+      "start_cmd": [
+        "agy",
+        "--no-server"
+      ],
+      "resume_cmd": [
+        "agy",
+        "--no-server",
+        "-r",
+        "{{native_id}}"
+      ],
+      "resume_last_cmd": [
+        "agy",
+        "--no-server",
+        "--continue"
+      ],
+      "model_args": [
+        "--model",
+        "{{model}}"
+      ],
+      "permission_args": [
+        "--mode",
+        "auto"
+      ],
+      "untrusted_args": [
+        "--sandbox"
+      ],
+      "osc7501": true,
+      "startup_timeout_ms": 15000,
+      "working_delivery": "defer",
+      "submit_key": "enter",
+      "interrupt_keys": [
+        "escape",
+        "ctrl+c"
+      ],
+      "app_names": [
+        "antigravity",
+        "agy"
+      ],
+      "empty_prompt_pattern": "^>(\\s*$|\\s+(Ask|Type|Message|Auto mode:))",
+      "blocked_patterns": [
+        "Trust this folder\\?",
+        "Do you trust the contents of this project\\?",
+        "Sign in required"
+      ],
+      "quota_patterns": [
+        "quota (?:exhausted|exceeded|limit reached)",
+        "out of quota",
+        "model quota (?:exhausted|reached)",
+        "usage limit (?:has been )?reached",
+        "rate limit (?:exceeded|reached)",
+        "429\\s+too many requests",
+        "RESOURCE_EXHAUSTED"
+      ],
+      "env_modes": {
+        "remote": {
+          "start_cmd": [
+            "agy",
+            "--no-server",
+            "--mode",
+            "auto",
+            "--remote-agent"
+          ],
+          "resume_cmd": [
+            "agy",
+            "--no-server",
+            "--mode",
+            "auto",
+            "--remote-agent",
+            "-r",
+            "{{native_id}}"
+          ],
+          "env_id_args": [
+            "--project",
+            "{{env_id}}"
+          ],
+          "model_args": [
+            "--model",
+            "{{model}}"
+          ],
+          "startup_timeout_ms": 30000
+        }
+      }
+    },
+    {
+      "name": "claude",
+      "provider": "anthropic",
+      "start_cmd": [
+        "claude"
+      ],
+      "resume_cmd": [
+        "claude",
+        "--resume",
+        "{{native_id}}"
+      ],
+      "resume_last_cmd": [
+        "claude",
+        "--continue"
+      ],
+      "model_args": [
+        "--model",
+        "{{model}}"
+      ],
+      "osc7501": false,
+      "startup_delay_ms": 2500,
+      "send_cooldown_ms": 3000,
+      "working_delivery": "defer",
+      "submit_key": "enter",
+      "interrupt_keys": [
+        "escape",
+        "ctrl+c"
+      ],
+      "app_names": [
+        "claude"
+      ],
+      "blocked_patterns": [
+        "Trust this folder",
+        "Do you trust the files in this folder",
+        "Allow .*\\?"
+      ],
+      "quota_patterns": [
+        "you['’]ve reached your .*limit",
+        "usage limit (?:has been )?reached",
+        "rate limit (?:exceeded|reached)",
+        "429\\s+too many requests"
+      ]
+    }
+  ],
+  "environments": [
+    {
+      "name": "local",
+      "kind": "local",
+      "description": "Local host filesystem and processes"
+    },
+    {
+      "name": "cloud",
+      "kind": "cloud",
+      "harnesses": [
+        "codex"
+      ],
+      "nest_bin": "/tmp/nest",
+      "interrupt_wait_ms": 15000,
+      "description": "Codex Cloud default container (use cloud:<env_id> for a specific saved environment)"
+    },
+    {
+      "name": "remote",
+      "kind": "remote",
+      "harnesses": [
+        "agy"
+      ],
+      "interrupt_wait_ms": 15000,
+      "description": "Antigravity Remote Agent default project (use remote:<project> for a specific project)"
+    }
+  ]
+}
