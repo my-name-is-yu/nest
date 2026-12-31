@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/my-name-is-yu/nest/internal/model"
@@ -93,6 +94,25 @@ func checkSchema(db *sql.DB) (fresh bool, err error) {
 }
 
 var ErrStoreBusy = errors.New("cannot verify database with pending SQLite journal")
+var ErrStorePath = errors.New("database or its parent directory is not writable")
+
+// OpenStore creates NEST_HOME and its ancestors. SQLite needs write and
+// search access beside an existing database to create its WAL.
+func storeParentWritable(home, path string) bool {
+	home, err := filepath.Abs(home)
+	if err != nil || path == home || strings.HasPrefix(home, path+"/") {
+		return false
+	}
+	dir := filepath.Dir(path)
+	for dir == home || strings.HasPrefix(home, dir+"/") {
+		if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+			break
+		}
+		dir = filepath.Dir(dir)
+	}
+	info, err := os.Stat(dir)
+	return err == nil && info.IsDir() && syscall.Access(dir, 3) == nil
+}
 
 // CheckStore checks offline compatibility without creating a database or SQLite
 // sidecars. Immutable reads ignore journals, so skip potentially stale data.
@@ -101,22 +121,23 @@ func CheckStore(home, dbPath string) error {
 		return nil
 	}
 	path, err := filepath.Abs(or(dbPath, filepath.Join(home, "nest.sqlite")))
-	if err != nil {
-		return err
+	if err != nil || strings.HasSuffix(dbPath, "/") {
+		return ErrStorePath
 	}
-	path, err = filepath.EvalSymlinks(path)
-	if os.IsNotExist(err) {
+	// Lstat distinguishes an absent file from a dangling symlink.
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		if !storeParentWritable(home, path) {
+			return ErrStorePath
+		}
 		return nil
 	}
-	if err != nil {
-		return err
+	path, err = filepath.EvalSymlinks(path)
+	if err != nil || !storeParentWritable(home, path) {
+		return ErrStorePath
 	}
 	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return errors.New("database path is not a regular file")
+	if err != nil || !info.Mode().IsRegular() || syscall.Access(path, 6) != nil {
+		return ErrStorePath
 	}
 	for _, suffix := range []string{"-wal", "-journal"} {
 		info, err := os.Stat(path + suffix)

@@ -98,7 +98,7 @@ Idle or hibernated sessions may wake for unseen peer changes since registration 
 
 ### Check a spawn target
 
-Run `nest doctor` from the operator shell. It checks the daemon, operator token, home, selected Rex host, harness executable and embedded clients without starting a session. The default target is local. Use the same host, environment and harness you plan to pass to `spawn`.
+Run `nest doctor` from the operator shell. It checks the daemon, operator token, home, selected Rex host, harness executable and embedded clients without starting a session. The default target is local. Use the same host, environment and harness you plan to pass to `spawn`. If a group has a default environment, pass it explicitly with `--env` when running doctor.
 
 ```sh
 nest doctor
@@ -106,11 +106,13 @@ nest doctor --host build --harness codex
 nest doctor --env cloud:my-environment --harness codex --json
 ```
 
-The running daemon uses its own configuration and PATH. A `"rex":true` result from `nest daemon status --json` means at least one host was online. Doctor runs `rex whoami` against the selected host with automatic startup disabled. On another Rex host, check the executables and callback from that host yourself.
+The running daemon uses its own configuration and PATH. A `"rex":true` result from `nest daemon status --json` means at least one host was online. Both doctor and spawn run `rex whoami` on the selected host with automatic startup disabled for that check. Doctor leaves the daemon's host state unchanged.
 
-For cloud and remote environments, `callback_url` checks the configured address. `callback_http` sends an anonymous request to its `/api/health` endpoint from the daemon host, preserving any path prefix. An HTTP 503 here points to a problem before bootstrap. Even a successful response leaves `bootstrap` unknown. Only a real session can verify VM connectivity, claim exchange, client download and initialization.
+For a local session, `callback_http` checks `/api/health` at the URL the agent will receive. If the operator can connect but this check fails, review the daemon's `NEST_URL`, the local `nest_url` in `hosts.json` and any harness environment overrides. For a session on another Rex host, verify the executables and callback from that host.
 
-If the local daemon is unreachable, doctor reports the failure and checks the local configuration and database without creating files in `NEST_HOME`. For an incompatible database, keep the old home intact, check any `NEST_DB` override and start with `export NEST_HOME="$(mktemp -d)"`.
+For cloud and remote environments, `callback_url` checks the advertised address. From the daemon host, `callback_http` fetches the same `/cli/bootstrap` URL as the VM, including the proxy path prefix. It compares the response with the daemon's bootstrap script without executing it or issuing a claim. An HTTP 503 here means the proxy path needs investigation. Only a real session can verify connectivity from the VM, claim exchange, client download and initialization.
+
+If the local daemon is unreachable, doctor reports the failure and checks local configuration and database compatibility without creating files in `NEST_HOME`. The daemon can create a fresh home. If you set `NEST_DB` elsewhere, create its parent directory first. For an incompatible database, keep the old home intact, check any `NEST_DB` override and start with `export NEST_HOME="$(mktemp -d)"`.
 
 With `--json`, stdout contains `ok` and a `checks` array. Each check has an `id`, `status` and `message`. A `fail` makes `ok` false and sets exit code 1. A `warn` or `unknown` alone allows exit code 0.
 

@@ -101,6 +101,53 @@ func TestCheckStoreOffline(t *testing.T) {
 	}
 }
 
+func TestCheckStoreDatabasePath(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "new", "home")
+	for _, path := range []string{":memory:", "", filepath.Join(home, "custom.db"), filepath.Join(root, "new", "sibling.db"), filepath.Join(root, "custom.db")} {
+		if err := CheckStore(home, path); err != nil {
+			t.Errorf("%s: %v", path, err)
+		}
+	}
+	for _, path := range []string{home, root, filepath.Join(root, "absent", "custom.db"), filepath.Join(home, "nested", "custom.db")} {
+		if err := CheckStore(home, path); !errors.Is(err, ErrStorePath) {
+			t.Errorf("expected path failure for %s, got %v", path, err)
+		}
+	}
+	if files, err := os.ReadDir(root); err != nil || len(files) != 0 {
+		t.Fatal("doctor created files or directories", files, err)
+	}
+	link, target := filepath.Join(root, "link"), filepath.Join(root, "target")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckStore(home, link); !errors.Is(err, ErrStorePath) {
+		t.Fatal("expected dangling symlink to fail", err)
+	}
+	if err := os.WriteFile(target, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckStore(home, link); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() == 0 {
+		return // Root may write despite the mode bits.
+	}
+	if err := os.Chmod(target, 0400); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckStore(home, link); !errors.Is(err, ErrStorePath) {
+		t.Fatal("expected read-only database to fail", err)
+	}
+	dir := filepath.Join(root, "readonly")
+	if err := os.Mkdir(dir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckStore(home, filepath.Join(dir, "db")); !errors.Is(err, ErrStorePath) {
+		t.Fatal("expected read-only parent to fail", err)
+	}
+}
+
 func TestStoreSessionIdentityAndState(t *testing.T) {
 	f := newWorkspace(t)
 	for _, bad := range []M{{"id": "ALL"}, {"id": "system"}, {"id": "admin"}, {"id": "nest"}, {"id": "../bad"}, {"id": strings.Repeat("a", 49)}, {"id": "worker", "trust_tier": "unknown"}, {"id": "worker", "group_id": "../group"}} {

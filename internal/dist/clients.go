@@ -61,6 +61,10 @@ func ValidBase(base string) bool {
 	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.User == nil && !strings.ContainsAny(base, "?#'\n\r")
 }
 
+func BootstrapURL(base string) string {
+	return strings.TrimRight(base, "/") + "/cli/bootstrap?url=" + url.QueryEscape(base)
+}
+
 func Bootstrap(base string) (string, error) {
 	if !ValidBase(base) {
 		return "", errors.New("invalid callback URL")

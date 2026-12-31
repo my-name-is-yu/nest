@@ -173,3 +173,35 @@ func TestInvalidPolicyFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigHint(t *testing.T) {
+	for _, kind := range []string{"HOSTS", "ENVIRONMENTS", "HARNESSES"} {
+		t.Setenv("NEST_"+kind, "")
+	}
+	for _, tc := range []struct{ source, data, want string }{
+		{"hosts.json", "{", "JSON object"},
+		{"hosts.json", `{"private-name":{"endpoint":""}}`, "endpoint"},
+		{"environments.json", `{"private-name":{"kind":"private-value","env_secret":"private-secret"}}`, "kind"},
+		{"harnesses.json", `{"private-name":{"permission_args":"private-value"}}`, "permission_args"},
+		{"harnesses.json", `{"private-name":{}}`, "start_cmd"},
+		{"NEST_HARNESSES", `{"private-name":{"start_cmd":["private-value"],"blocked_patterns":["(private-pattern"]}}`, "regular expressions"},
+		{"NEST_HOSTS", `{"private-name":{"endpoint":123}}`, "field types"},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			home := t.TempDir()
+			file := filepath.Join(home, tc.source)
+			if strings.HasPrefix(tc.source, "NEST_") {
+				file = filepath.Join(home, "private-path")
+				t.Setenv(tc.source, file)
+			}
+			if err := os.WriteFile(file, []byte(tc.data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := New(home, "", "", "", true)
+			hint := ConfigHint(err)
+			if !strings.Contains(hint, tc.source) || !strings.Contains(hint, tc.want) || strings.Contains(hint, home) || strings.Contains(hint, "private-") {
+				t.Fatalf("unexpected hint %q", hint)
+			}
+		})
+	}
+}

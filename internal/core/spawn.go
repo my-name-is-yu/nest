@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 
 	"github.com/my-name-is-yu/nest/internal/credentials"
+	"github.com/my-name-is-yu/nest/internal/dist"
 	"github.com/my-name-is-yu/nest/internal/rex"
 	"github.com/my-name-is-yu/nest/internal/workspace"
 )
@@ -145,6 +145,10 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 	if trust[tier] == 0 {
 		return nil, fail(400, "Invalid trust tier")
 	}
+	// Probe the selected host outside the coordinator. The cached fleet
+	// status can lag a recovery or refer to an unrelated host.
+	hostName := str(b["host"])
+	_, hostErr := d.r.CheckHost(d.ctx, hostName)
 	var g Group
 	var host rex.Host
 	var env rex.Environment
@@ -161,7 +165,7 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 		if envName == "" && g.DefaultEnv != nil {
 			envName = *g.DefaultEnv
 		}
-		host, env, h, err = d.r.Resolve(or(str(b["host"]), "local"), or(envName, "local"), str(b["harness"]))
+		host, env, h, err = d.r.Resolve(hostName, envName, str(b["harness"]))
 		if err != nil {
 			return err
 		}
@@ -179,8 +183,8 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 			}
 			return limits.denied(group, "Group stopped")
 		}
-		if !d.r.Available() {
-			return fail(503, "Rex is not available. Start Rex to spawn managed agents.")
+		if hostErr != nil {
+			return fail(503, hostErr.Error())
 		}
 		if g.ID == "" {
 			g, err = d.s.ensure(group)
@@ -286,7 +290,7 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 		code, expiry, e = d.s.issue(id, env.EnvSecret)
 		header += " claim=" + code
 		result["claim_expires_at"] = expiry
-		boot = "Bootstrap: curl -fsSL " + quote(strings.TrimRight(base, "/")+"/cli/bootstrap?url="+url.QueryEscape(base)) + " | sh -s -- " + code + " | "
+		boot = "Bootstrap: curl -fsSL " + quote(dist.BootstrapURL(base)) + " | sh -s -- " + code + " | "
 	}
 	if g.Brief != nil && *g.Brief != "" {
 		header += " | Shared objective: " + strings.Join(strings.Fields(*g.Brief), " ")

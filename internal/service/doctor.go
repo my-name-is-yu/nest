@@ -116,6 +116,8 @@ func validChecks(checks []core.Check) bool {
 func offlineChecks(ctx context.Context, f cli.Flags, query url.Values) []core.Check {
 	db := core.Check{ID: "database", Status: "pass", Message: "Database is compatible or new"}
 	switch err := core.CheckStore(f.Home, os.Getenv("NEST_DB")); {
+	case errors.Is(err, core.ErrStorePath):
+		db.Status, db.Message = "fail", "Check NEST_DB and permissions. Create its parent directory or use the default path under NEST_HOME"
 	case errors.Is(err, core.ErrStoreBusy):
 		db.Status, db.Message = "unknown", "SQLite journal present. Check after a clean daemon shutdown"
 	case err != nil:
@@ -124,7 +126,7 @@ func offlineChecks(ctx context.Context, f cli.Flags, query url.Values) []core.Ch
 	bin, _ := os.Executable()
 	rt, err := rex.New(f.Home, f.URL, os.Getenv("NEST_PUBLIC_URL"), bin, os.Getenv("NEST_NO_REX") != "1")
 	if err != nil {
-		rt = nil
+		return []core.Check{db, core.CheckHome(f.Home), {ID: "target", Status: "fail", Message: rex.ConfigHint(err)}}
 	}
 	return append([]core.Check{db}, core.Diagnose(ctx, rt, f.Home, query.Get("host"), query.Get("env"), query.Get("harness"))...)
 }

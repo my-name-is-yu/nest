@@ -415,10 +415,11 @@ func (r *Runtime) Hosts(ctx context.Context) any {
 
 // CheckHost bypasses probe's state transitions. A diagnostic must not start
 // a Rex server, mark hosts offline or resume work after a reconnection.
-func (r *Runtime) CheckHost(ctx context.Context, host Host) (string, error) {
+func (r *Runtime) CheckHost(ctx context.Context, name string) (string, error) {
 	if !r.enabled {
 		return "", errors.New("Rex disabled. Restart the daemon without --no-rex or NEST_NO_REX=1")
 	}
+	host := r.host(name)
 	if host.Name == "" {
 		return "", errors.New("Unknown Rex host")
 	}

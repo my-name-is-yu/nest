@@ -5,6 +5,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -90,6 +91,34 @@ type Environment struct {
 
 func key(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 
+type configError struct {
+	error
+	hint string
+}
+
+func (e *configError) Unwrap() error { return e.error }
+
+// Only static validation messages are safe to include in a hint.
+type configRule string
+
+func (r configRule) Error() string { return string(r) }
+
+func configProblem(kind, hint string, err error) error {
+	source := kind + ".json"
+	if name := "NEST_" + strings.ToUpper(kind); os.Getenv(name) != "" {
+		source = name
+	}
+	return &configError{err, "Check " + source + ". " + hint}
+}
+
+// ConfigHint keeps file paths, entry names and JSON values out of doctor reports.
+func ConfigHint(err error) string {
+	if e, ok := errors.AsType[*configError](err); ok {
+		return e.hint
+	}
+	return "Cannot load Nest configuration. Check the installed binary"
+}
+
 func loadOverrides[T any](home, kind string, vals []T, nameOf func(T) string, patch func(*T, string, json.RawMessage) error) ([]T, error) {
 	file := cmp.Or(os.Getenv("NEST_"+strings.ToUpper(kind)), filepath.Join(home, kind+".json"))
 	data, err := os.ReadFile(file)
@@ -97,11 +126,11 @@ func loadOverrides[T any](home, kind string, vals []T, nameOf func(T) string, pa
 		return vals, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, configProblem(kind, "Make sure the file is readable", err)
 	}
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(data, &fields) != nil || fields == nil {
-		return nil, fmt.Errorf("invalid configuration: %s", file)
+		return nil, configProblem(kind, "Use a JSON object with named entries", fmt.Errorf("invalid configuration: %s", file))
 	}
 	for _, name := range slices.Sorted(maps.Keys(fields)) {
 		raw := fields[name]
@@ -112,8 +141,17 @@ func loadOverrides[T any](home, kind string, vals []T, nameOf func(T) string, pa
 			var v T
 			vals = append(vals, v)
 		}
-		if name == "" || len(raw) == 0 || raw[0] != '{' || patch(&vals[i], name, raw) != nil {
-			return nil, fmt.Errorf("invalid configuration in %s for %q", file, name)
+		if name == "" || len(raw) == 0 || raw[0] != '{' {
+			err = configRule("Each entry must be a JSON object with a nonempty name")
+		} else {
+			err = patch(&vals[i], name, raw)
+		}
+		if err != nil {
+			hint, ok := err.(configRule)
+			if !ok {
+				hint = "Check the JSON field types in each entry"
+			}
+			return nil, configProblem(kind, string(hint), fmt.Errorf("invalid configuration in %s for %q", file, name))
 		}
 	}
 	return vals, nil
@@ -132,7 +170,7 @@ func patchHarness(h *Harness, name string, data json.RawMessage) error {
 		case "permission_args", "untrusted_args":
 			var args []*string
 			if json.Unmarshal(v, &args) != nil || args == nil || slices.Contains(args, nil) {
-				return fmt.Errorf("expected string array")
+				return configRule("Use arrays of strings for permission_args and untrusted_args")
 			}
 		case "env_modes":
 			h.Modes = nil
@@ -149,11 +187,11 @@ func patchHarness(h *Harness, name string, data json.RawMessage) error {
 
 func (h *Harness) validate() error {
 	if len(h.Start) == 0 || h.Start[0] == "" {
-		return fmt.Errorf("missing start_cmd for %s", h.Name)
+		return configProblem("harnesses", "Set a nonempty start_cmd for each harness", fmt.Errorf("missing start_cmd for %s", h.Name))
 	}
 	for _, mode := range h.Modes {
 		if len(mode.Start) == 0 || mode.Start[0] == "" {
-			return fmt.Errorf("missing env_modes start_cmd for %s", h.Name)
+			return configProblem("harnesses", "Set a nonempty start_cmd for each env_modes entry", fmt.Errorf("missing env_modes start_cmd for %s", h.Name))
 		}
 	}
 	for _, p := range []struct {
@@ -165,7 +203,7 @@ func (h *Harness) validate() error {
 		}
 		r, err := regexp.Compile("(?" + p.mode + ")" + p.expr)
 		if err != nil {
-			return fmt.Errorf("invalid pattern for harness %s", h.Name)
+			return configProblem("harnesses", "Fix invalid regular expressions in the harness patterns", fmt.Errorf("invalid pattern for harness %s", h.Name))
 		}
 		*p.field = r
 	}
@@ -192,7 +230,7 @@ func patchEnvironment(e *Environment, name string, raw json.RawMessage) error {
 		return err
 	}
 	if !slices.Contains([]string{"local", "remote", "cloud"}, e.Kind) {
-		return fmt.Errorf("invalid environment")
+		return configRule("Use local, cloud or remote for kind")
 	}
 	e.Name = name
 	e.HasEnvSecret = strings.TrimSpace(e.EnvSecret) != ""
@@ -209,7 +247,7 @@ func patchHost(h *Host, name string, raw json.RawMessage) error {
 	}
 	h.Name = name
 	if (name == "local") != (h.Endpoint == "") {
-		return fmt.Errorf("invalid Rex endpoint")
+		return configRule("Leave endpoint empty for local and set it for remote hosts")
 	}
 	for i, s := range h.Harnesses {
 		h.Harnesses[i] = key(s)
@@ -395,7 +433,11 @@ func (r *Runtime) Resolve(host, env, harness string) (Host, Environment, Harness
 
 // CheckCallback resolves the advertised address without priming the
 // launcher's cached Tailscale address.
-func (r *Runtime) CheckCallback(h Host, e Environment) (string, bool) {
+func (r *Runtime) CheckCallback(h Host, e Environment, agent Harness) (string, bool) {
+	// launch appends harness variables after the default NEST_URL.
+	if override, ok := agent.Env["NEST_URL"]; ok && e.Kind == "local" {
+		return strings.TrimRight(override, "/"), true
+	}
 	base, ok, _ := callback(r.url, r.public, h, e, tailnet)
 	return base, ok
 }
