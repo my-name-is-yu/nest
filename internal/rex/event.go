@@ -107,6 +107,9 @@ func (h Harness) quotaReason(text string) string {
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
 		if line != "" && h.quota.MatchString(line) {
+			if privateText(line) {
+				return "quota"
+			}
 			rs := []rune(line)
 			return string(rs[:min(len(rs), 220)])
 		}
@@ -118,6 +121,9 @@ var authBlocked = regexp.MustCompile(`(?i)sign\s*in|log\s*in|auth`)
 
 func (h Harness) classify(v record) Status {
 	q := h.quotaReason(v.Msg)
+	if privateText(v.Msg) {
+		v.Msg = ""
+	}
 	if v.Kind == "quota" || q != "" {
 		return Status{State: "blocked", BlockedKind: "quota", Reason: cmp.Or(q, v.Msg, "quota")}
 	}

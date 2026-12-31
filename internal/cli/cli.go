@@ -21,7 +21,8 @@ import (
 )
 
 const help = `Nest v4
-  nest init | emit | fork [self|t<ID>|--clean]
+  nest init | fork [self|t<ID>|--clean]
+  nest emit [--dry-run] [--allow-sensitive PATH]...
   nest log [--since T] [--author ID] [--ancestors T] [--leaves] [--unaccessed] [--stat] [--limit N]
   nest search PATTERN [--path GLOB] [--trace T] [--leaves] [--heads] [--fixed] [--ignore-case] [--limit N]
   nest diff A [B] [--stat] [--path PREFIX_OR_GLOB]   (work, seed, parent, self, t<ID>, t<ID>^)
@@ -29,8 +30,9 @@ const help = `Nest v4
   nest claim <code> | bootstrap <code>
   nest group ls | show|resume <id> | stop <id> [--detach-only]
   nest group set <id> [--max-sessions N] [--max-forks N] [--default-env E] [--brief B]
-  nest group seed <id> [--input DIR] [--work DIR]
-  nest spawn --group ID [--id H] [--harness H] [--host X] [--env E] [--model M] [--cwd DIR] [--prompt TEXT]
+  nest group seed <id> [--input DIR] [--work DIR] [--dry-run] [--allow-sensitive PATH]...
+    Use exact paths from --dry-run. Seed paths start with input/ or work/.
+  nest spawn --group ID [--id H] [--harness H] [--host X] [--env E] [--model M] [--cwd DIR] [--prompt TEXT] [--show-token]
   nest ls [--include-retired] | dag | events | deliveries [--group ID] [--json]
   nest harvest <group_id> <dest_dir> [--all-traces]
   nest resume <id> | stop-all | hosts | environments | harnesses | usage
@@ -114,7 +116,7 @@ func Parse(args []string, keys string, min, max int) (object, []string, error) {
 		}
 		name := strings.ReplaceAll(k, "-", "_")
 		switch k {
-		case "stat", "leaves", "heads", "fixed", "unaccessed", "ignore-case", "all-traces", "no-rex", "detach-only", "include-retired", "confirm-stopped":
+		case "stat", "leaves", "heads", "fixed", "unaccessed", "ignore-case", "all-traces", "dry-run", "no-rex", "detach-only", "include-retired", "confirm-stopped", "show-token":
 			if has {
 				return nil, nil, fmt.Errorf("unexpected value for --%s", k)
 			}
@@ -128,6 +130,9 @@ func Parse(args []string, keys string, min, max int) (object, []string, error) {
 				v = args[i]
 			}
 			switch k {
+			case "allow-sensitive":
+				paths, _ := opts[name].([]string)
+				opts[name] = append(paths, v)
 			case "max-sessions", "max-forks", "limit":
 				n, err := strconv.ParseUint(v, 10, 53)
 				if err != nil {
@@ -163,6 +168,9 @@ func dispatch(args []string, service serviceFunc) error {
 	case "bootstrap":
 		// The bootstrap script exchanges the claim and installs its own token.
 	default:
+		if (rest[0] == "emit" || rest[0] == "group" && len(rest) > 1 && rest[1] == "seed") && slices.Contains(rest, "--dry-run") {
+			break // Local snapshot previews require no home or credentials.
+		}
 		if f.Token == "" {
 			f.Token, err = credentials.Load(f.Home, f.Session)
 		}
@@ -312,7 +320,7 @@ func (f Flags) run(cmd string, args []string) error {
 	case "harvest":
 		return f.harvest(args)
 	case "spawn":
-		opts, _, err := Parse(args, "group id harness host env model cwd prompt", 0, 0)
+		opts, _, err := Parse(args, "group id harness host env model cwd prompt show-token", 0, 0)
 		if err != nil {
 			return err
 		}
@@ -321,7 +329,16 @@ func (f Flags) run(cmd string, args []string) error {
 		}
 		rename(opts, "group", "group_id")
 		rename(opts, "env", "environment")
-		return f.send("sessions/spawn", opts)
+		showToken := opts["show_token"] == true
+		delete(opts, "show_token")
+		var result map[string]json.RawMessage
+		if err := f.api("sessions/spawn", opts, &result); err != nil {
+			return err
+		}
+		if !showToken {
+			delete(result, "token")
+		}
+		return f.show(result)
 	case "resume", "retire":
 		key := "prompt"
 		if cmd == "retire" {

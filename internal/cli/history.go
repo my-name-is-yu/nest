@@ -19,7 +19,7 @@ func (f Flags) group(args []string) error {
 		return errors.New("missing group command")
 	}
 	sub := args[0]
-	keys, ok := map[string]string{"set": "max-sessions max-forks default-env brief", "show": "", "stop": "detach-only", "resume": "", "seed": "input work", "ls": ""}[sub]
+	keys, ok := map[string]string{"set": "max-sessions max-forks default-env brief", "show": "", "stop": "detach-only", "resume": "", "seed": "input work dry-run allow-sensitive", "ls": ""}[sub]
 	if !ok {
 		return errors.New("invalid group command")
 	}
@@ -40,15 +40,20 @@ func (f Flags) group(args []string) error {
 		rename(opts, "max_sessions", "session_cap")
 		return f.send(path, opts)
 	case "seed":
+		snaps, err := f.prepareUpload(opts, false)
+		if err != nil || opts["dry_run"] == true {
+			return err
+		}
 		body := object{}
 		for _, key := range []string{"input", "work"} {
-			if dir, ok := opts[key].(string); ok {
-				snap, err := f.upload(dir, false)
-				if err != nil {
-					return err
-				}
-				body[key+"_tree"] = snap.Entries
+			snap, ok := snaps[key]
+			if !ok {
+				continue
 			}
+			if err := f.upload(snap); err != nil {
+				return err
+			}
+			body[key+"_tree"] = snap.Entries
 		}
 		opts = body
 	}

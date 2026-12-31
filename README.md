@@ -18,7 +18,7 @@ The resulting `dist/nest` executable includes the CLI, daemon, MCP service and n
 
 ## Run a first group
 
-Use a fresh, private `NEST_HOME`. Keep the same setting in every operator shell. This example runs two local Codex sessions with agent-initiated forks disabled. The sessions use your provider account and can incur charges.
+Use a fresh, private `NEST_HOME`. Keep the same setting in every operator shell. This example runs two local Codex sessions with agent-initiated forks disabled. The sessions use your provider account and can incur charges. Separate work directories keep edits independent. Processes under the same OS account can still read each other’s files and credentials. Use separate accounts or containers for mutually untrusted agents.
 
 ```sh
 export NEST_HOME="$(mktemp -d)"
@@ -30,7 +30,7 @@ nest daemon status --json
 
 Check for `"rex":true` before spawning agents. If it is false, check that the daemon can find `rex` on its PATH and reach the Rex server, then restart the daemon. For local storage and API use without managed sessions, start with `nest daemon start --no-rex`.
 
-Prepare a small input file and give the agents a shared objective. The spawn response contains a session token, so keep its output private.
+Prepare a small input file and give the agents a shared objective. The daemon saves the session token privately. The CLI omits it from both regular and JSON output. Scripts that previously read the token from stdout must explicitly request `nest spawn --show-token` and protect that output. The authenticated operator spawn API still returns the token. Never include tokens, one-time claims, session prompts or raw logs in issue reports.
 
 ```sh
 mkdir "$NEST_HOME/problem"
@@ -91,7 +91,7 @@ Idle or hibernated sessions may wake for unseen peer changes since registration 
 - `--max-sessions` limits active Rex sessions. At capacity Nest can hibernate an eligible idle session that can resume. `--max-forks` gates forks by the total number of non-passive sessions ever registered in the group, including the initial sessions. It defaults to the session cap when set. These controls do not set a spending limit.
 - `nest group resume trial` reopens the group. Use `nest resume alpha` to resume an individual session. `nest retire alpha` permanently retires it. Stop managed work with `nest group stop trial` or `nest stop-all` before shutting down the daemon.
 - `nest mcp stdio` and `nest mcp serve` run in the foreground. `nest mcp start`, `status` and `stop` manage a separate detached HTTP service. Its default endpoint is `http://127.0.0.1:7432/mcp`. Use the bearer token in `$NEST_HOME/mcp.token` or set `NEST_MCP_TOKEN`. The six read-only tools are `nest_whoami`, `nest_status`, `nest_groups`, `nest_sessions`, `nest_dag` and `nest_usage`.
-- Inspect `$NEST_HOME/nestd.log` and `$NEST_HOME/nest-mcp.log` if detached startup fails. Keep the home, logs and credentials private. Back up the whole home with the services stopped to keep the database and file store together.
+- Inspect `$NEST_HOME/nestd.log` and `$NEST_HOME/nest-mcp.log` if detached startup fails. Queued prompts are omitted from events and deliveries in the operator API. The daemon stores them locally for delivery. Keep the home, logs and credentials private. Back up the whole home with the services stopped to keep the database and file store together.
 
 ### Check stop results
 
@@ -101,7 +101,7 @@ Use `nest ls --include-retired` to check `stop_outcome`, host and environment af
 
 ## Rex hosts and agent environments
 
-`--host` chooses the machine running the harness. `--env` chooses where the agent performs its work. Inspect `nest hosts`, `nest environments` and `nest harnesses`. Configuration overrides live in `hosts.json`, `environments.json` and `harnesses.json` under `NEST_HOME`. Restart the daemon after editing them. Review [the example Codex configuration](examples/harnesses.json) carefully. It allows network access and disables interactive approvals.
+`--host` chooses the machine running the harness. `--env` chooses where the agent performs its work. Inspect `nest hosts`, `nest environments` and `nest harnesses`. Configuration overrides live in `hosts.json`, `environments.json` and `harnesses.json` under `NEST_HOME`. Restart the daemon after editing them. The [Codex example](examples/harnesses.json) uses on-request approval and disables sandbox network access. The [advanced unattended example](examples/harnesses-unattended.json) enables network access and disables interactive approvals. Review the risks and use it only in a trusted, isolated environment.
 
 ### Another Rex host
 
@@ -136,7 +136,16 @@ Bootstrap exchanges a short-lived claim for a session token, downloads the match
 
 ## Snapshot limits and trust
 
-Only regular files are captured. Nest skips symlinks, managed metadata, Git data and common dependency, virtual environment and cache directories. **Keep credentials outside both seed and work directories.** A file such as `.env` can be shared even if listed in `.gitignore`.
+**Keep credentials outside both seed and work directories.** Nest captures regular files and does not read `.gitignore` rules. It skips symlinks, managed metadata, Git data and common dependency, virtual environment and cache directories.
+
+Review the exact paths before sharing. The preview runs locally, without a daemon, credentials, uploads or workspace changes. It lists included files, exclusions with reasons, sensitive paths and any pending approvals. Check `ready` in the JSON for local checks only. Seed rejects oversized trees, while emit can publish a partial snapshot.
+
+```sh
+nest group seed trial --input ./problem --work ./starter --dry-run
+nest emit --dry-run --json
+```
+
+By default both commands stop before uploading anything if they find likely secrets such as `.env`, `.env.*`, `*.token`, `*.key`, `*.pem`, SSH private key names or private key headers. Even a skipped file's name can be shared by emit. Detection is a precaution and cannot identify every secret. For a reviewed test fixture, repeat `--allow-sensitive PATH` for each exact path shown in the preview. Seed paths begin with `input/` or `work/` (e.g. `--allow-sensitive work/.env.example`). Emit paths are relative to work (e.g. `--allow-sensitive .env.example`). Approval applies only to this invocation.
 
 Seeds enforce an 8 MiB per-file limit by default. Emit skips files over 2 MiB, then drops the largest files until the tree fits 32 MiB and 512 files. Check `.nest/skipped` or the emit JSON. Peers can see omissions in the log and in pull metadata under `skipped_files`. A trace accepts up to 256 omissions. Set `NEST_MAX_FILE_BYTES`, `NEST_MAX_TREE_BYTES` and `NEST_MAX_TREE_FILES` consistently on the daemon and clients to change the limits.
 

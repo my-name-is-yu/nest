@@ -208,19 +208,41 @@ func Canonical(tree []Entry) ([]Entry, error) {
 	return entries, nil
 }
 
+// Exclusion records a local omission for previews only. Ignored paths must
+// never be copied to the public skipped-file metadata.
+type Exclusion struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
 type Snap struct {
-	Entries []Entry
-	Blobs   map[string][]byte
-	Skipped []SkippedFile
+	Excluded []Exclusion
+	Entries  []Entry
+	Blobs    map[string][]byte
+	Skipped  []SkippedFile
 }
 
 func Snapshot(root string, autoSkip bool) (Snap, error) {
+	return snapshot(root, autoSkip, false)
+}
+
+// Preview applies the same selection as Snapshot but reports ignored paths
+// and all size-limit omissions, even for a seed that would be rejected.
+func Preview(root string, autoSkip bool) (Snap, error) {
+	return snapshot(root, autoSkip, true)
+}
+
+func snapshot(root string, autoSkip, preview bool) (Snap, error) {
 	l := treeLimits()
 	maxFile := int64(8 << 20)
 	if autoSkip {
 		maxFile = 2 << 20
 	}
 	maxFile = limitEnv("MAX_FILE_BYTES", maxFile)
+	if preview && !autoSkip {
+		maxFile = min(maxFile, l.file)
+	}
+	reportLimits := autoSkip || preview
 	var total int64
 	var files []Entry
 	result := Snap{Blobs: map[string][]byte{}, Skipped: []SkippedFile{}}
@@ -241,12 +263,22 @@ func Snapshot(root string, autoSkip bool) (Snap, error) {
 			return err
 		}
 		if ignored(d.Name()) || lower(p) == ".nest" {
+			if preview {
+				result.Excluded = append(result.Excluded, Exclusion{p, "ignored"})
+			}
 			if d.IsDir() {
 				return fs.SkipDir
 			}
 			return nil
 		}
 		if !d.Type().IsRegular() {
+			if preview && !d.IsDir() {
+				reason := "not_regular"
+				if d.Type()&fs.ModeSymlink != 0 {
+					reason = "symlink"
+				}
+				result.Excluded = append(result.Excluded, Exclusion{p, reason})
+			}
 			return nil
 		}
 		if !SafePath(p) {
@@ -257,7 +289,7 @@ func Snapshot(root string, autoSkip bool) (Snap, error) {
 			return err
 		}
 		if st.Size() > maxFile {
-			if !autoSkip {
+			if !reportLimits {
 				return fmt.Errorf("%s exceeds NEST_MAX_FILE_BYTES", p)
 			}
 			result.Skipped = append(result.Skipped, SkippedFile{p, st.Size(), tooLarge})
@@ -269,7 +301,7 @@ func Snapshot(root string, autoSkip bool) (Snap, error) {
 		}
 		files = append(files, Entry{Path: p, Size: st.Size(), Mode: mode})
 		total += st.Size()
-		if !autoSkip {
+		if !reportLimits {
 			return l.check(p, st.Size(), total, len(files))
 		}
 		return nil
@@ -277,7 +309,7 @@ func Snapshot(root string, autoSkip bool) (Snap, error) {
 	if err != nil {
 		return Snap{}, err
 	}
-	if autoSkip {
+	if reportLimits {
 		slices.SortFunc(files, func(a, b Entry) int {
 			if a.Size != b.Size {
 				return cmp.Compare(a.Size, b.Size)

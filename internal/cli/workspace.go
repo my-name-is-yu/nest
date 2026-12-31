@@ -13,23 +13,22 @@ import (
 	"github.com/my-name-is-yu/nest/internal/workspace"
 )
 
-func (f Flags) upload(root string, autoSkip bool) (workspace.Snap, error) {
-	s, err := workspace.Snapshot(root, autoSkip)
-	if err != nil || len(s.Blobs) == 0 {
-		return s, err
+func (f Flags) upload(s workspace.Snap) error {
+	if len(s.Blobs) == 0 {
+		return nil
 	}
 	var r struct{ Missing []string }
-	if err = f.api("cas/missing", f.session(object{"sha256s": slices.Sorted(maps.Keys(s.Blobs))}), &r); err != nil {
-		return s, err
+	if err := f.api("cas/missing", f.session(object{"sha256s": slices.Sorted(maps.Keys(s.Blobs))}), &r); err != nil {
+		return err
 	}
 	if len(r.Missing) > 0 {
 		blobs := map[string][]byte{}
 		for _, hash := range r.Missing {
 			blobs[hash] = s.Blobs[hash]
 		}
-		err = f.api("cas/put-blobs", f.session(object{"blobs": blobs}), nil)
+		return f.api("cas/put-blobs", f.session(object{"blobs": blobs}), nil)
 	}
-	return s, err
+	return nil
 }
 
 func (f Flags) fetch(tree []workspace.Entry, local map[string][]byte) (func(string) ([]byte, error), error) {
@@ -116,11 +115,14 @@ func readState(file string) (state, error) {
 }
 
 func (f Flags) workspace(cmd string, args []string) error {
-	n := 0
-	if cmd == "pull" {
+	n, keys := 0, ""
+	switch cmd {
+	case "pull":
 		n = 1
+	case "emit":
+		keys = "dry-run allow-sensitive"
 	}
-	_, pos, err := Parse(args, "", n, n)
+	opts, pos, err := Parse(args, keys, n, n)
 	if err != nil {
 		return err
 	}
@@ -147,18 +149,26 @@ func (f Flags) workspace(cmd string, args []string) error {
 	if cmd == "init" {
 		return f.initWorkspace(work, file)
 	}
-	if err := workspace.Directory(managed); err != nil {
+	if cmd == "pull" {
+		if err := workspace.Directory(managed); err != nil {
+			return err
+		}
+		return f.pull(managed, pos[0])
+	}
+	opts["work"] = work
+	snaps, err := f.prepareUpload(opts, true)
+	if err != nil || opts["dry_run"] == true {
 		return err
 	}
-	if cmd == "pull" {
-		return f.pull(managed, pos[0])
+	if err := workspace.Directory(managed); err != nil {
+		return err
 	}
 	current, err := readState(file)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	snap, err := f.upload(work, true)
-	if err != nil {
+	snap := snaps["work"]
+	if err = f.upload(snap); err != nil {
 		return err
 	}
 	if err = writeJSON(filepath.Join(managed, "skipped"), snap.Skipped, 0444); err != nil {

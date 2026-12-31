@@ -2,11 +2,11 @@
   "codex": {
     "permission_args": [
       "-a",
-      "never",
+      "on-request",
       "-s",
       "workspace-write",
       "-c",
-      "sandbox_workspace_write.network_access=true"
+      "sandbox_workspace_write.network_access=false"
     ]
   }
 }

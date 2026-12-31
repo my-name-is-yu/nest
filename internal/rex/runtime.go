@@ -113,7 +113,38 @@ var disconnected = regexp.MustCompile(`(?i)connection refused|connection reset|c
 
 func absent(err error) bool { return err != nil && missing.MatchString(strings.TrimSpace(err.Error())) }
 
-func transport(err error) bool { return err != nil && disconnected.MatchString(err.Error()) }
+var privateTransportError = errors.New("Rex transport failure (private details omitted)")
+
+func transport(err error) bool {
+	return err != nil && (errors.Is(err, privateTransportError) || disconnected.MatchString(err.Error()))
+}
+
+func privateText(text string) bool {
+	return strings.Contains(text, "nest_claim_") || strings.Contains(text, "[nest session]") ||
+		strings.Contains(text, "Entry context:") || strings.Contains(text, "NEST_TOKEN=")
+}
+
+// A Rex error can echo the launch environment or the submitted prompt.
+// Preserve uncertain-delivery handling even when hiding the message.
+func diagnosticError(err error, args []string, input string) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	private := privateText(msg) || input != "" && strings.Contains(msg, input)
+	for _, arg := range args {
+		if token, ok := strings.CutPrefix(arg, "NEST_TOKEN="); ok && token != "" && strings.Contains(msg, token) {
+			private = true
+		}
+	}
+	if !private {
+		return err
+	}
+	if transport(err) {
+		return privateTransportError
+	}
+	return errors.New("Rex request failed (private details omitted)")
+}
 
 func (r *Runtime) run(ctx context.Context, name string, d time.Duration, input string, args ...string) (string, error) {
 	h := r.host(name)
@@ -132,6 +163,7 @@ func (r *Runtime) run(ctx context.Context, name string, d time.Duration, input s
 		return "", err
 	}
 	out, err := r.exec(ctx, args, input)
+	err = diagnosticError(err, args, input)
 	if transport(err) && h.Endpoint != "" {
 		r.mark(h.Name, false, err.Error())
 	}

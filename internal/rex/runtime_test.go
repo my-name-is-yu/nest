@@ -501,3 +501,20 @@ func TestChildExitPreservesCode(t *testing.T) {
 		}
 	}
 }
+
+func TestPrivateDiagnostics(t *testing.T) {
+	for _, message := range []string{"invalid NEST_TOKEN=hidden", "timeout nest_claim_hidden", "invalid: hidden", "Entry context: hidden"} {
+		err := diagnosticError(errors.New(message), []string{"NEST_TOKEN=hidden"}, "")
+		if err == nil || strings.Contains(err.Error(), "hidden") {
+			t.Fatal("launch error exposed private data")
+		}
+	}
+	err := diagnosticError(errors.New("connection reset while sending private text"), nil, "private text")
+	if !transport(err) || strings.Contains(err.Error(), "private text") {
+		t.Fatal("redaction changed delivery certainty or leaked a prompt")
+	}
+	h := Harness{}
+	if st := h.classify(record{State: "blocked", Kind: "permission", Msg: "approve nest_claim_hidden"}); st.BlockedKind != "permission" || strings.Contains(st.Reason, "hidden") {
+		t.Fatal("sensitive status message")
+	}
+}

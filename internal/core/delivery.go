@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"time"
 )
 
@@ -14,6 +15,17 @@ type Event struct {
 	Group   *string `json:"group_id"`
 	Payload M       `json:"payload"`
 	Created string  `json:"created_at"`
+}
+
+// Queued startup prompts can contain both private instructions and a bootstrap
+// claim. Keep them available to the dispatcher but out of all operator views.
+func (e Event) MarshalJSON() ([]byte, error) {
+	type wire Event
+	if _, ok := e.Payload["prompt"]; ok {
+		e.Payload = maps.Clone(e.Payload)
+		delete(e.Payload, "prompt")
+	}
+	return json.Marshal(wire(e))
 }
 
 type Delivery struct {

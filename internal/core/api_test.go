@@ -345,3 +345,26 @@ func TestSpawnValidationAndStopAll(t *testing.T) {
 	}
 	t.Fatalf("missing stop-all reason: %v", events)
 }
+
+func TestPendingPromptIsPrivateUntilDelivered(t *testing.T) {
+	f := newAPI(t, nil)
+	f.post("/api/sessions/register", f.admin, M{"id": "worker", "group_id": "g", "mode": "managed", "transport": "rex", "state": "blocked", "blocked_kind": "quota"}, 201)
+	const prompt = "[nest session] claim=nest_claim_test | Entry context: private-note"
+	if err := f.s.target("session.init", "peer", "untrusted", "worker", M{"prompt": prompt, "reason": "review"}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(result M) {
+		t.Helper()
+		data, err := json.Marshal(result)
+		if err != nil || bytes.Contains(data, []byte("nest_claim_")) || bytes.Contains(data, []byte("private-note")) || !bytes.Contains(data, []byte("review")) {
+			t.Fatal("prompt exposed or useful metadata lost")
+		}
+	}
+	check(f.get("/api/events", f.admin, 200))
+	check(f.get("/api/deliveries", f.admin, 200))
+	check(f.post("/api/deliveries/1/approve", f.admin, M{}, 200))
+	rows, err := f.s.deliveries("g", "worker", "", 0, 10)
+	if err != nil || len(rows) != 1 || rows[0].Event.Payload["prompt"] != prompt {
+		t.Fatal("dispatcher lost private prompt")
+	}
+}
