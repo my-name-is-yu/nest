@@ -29,7 +29,10 @@ type Hooks struct {
 	Mapped   func(ctx context.Context, s model.Session) error
 }
 
-type Status struct{ State, BlockedKind, Reason, Outcome string }
+type Status struct {
+	State, BlockedKind, Reason, Outcome string
+	ExitCode                            json.RawMessage
+}
 
 type Result struct {
 	Status
@@ -46,6 +49,7 @@ type activity struct {
 	epoch                 uint64
 	observed              Status
 	sent, idle, submitted time.Time
+	history               *pendingHistory
 }
 
 type Runtime struct {

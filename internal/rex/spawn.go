@@ -142,6 +142,8 @@ func (r *Runtime) spawn(ctx context.Context, s model.Session, token, prompt, lab
 	}
 	deadline := time.Now().Add(time.Duration(timeout) * time.Millisecond)
 	var pre record
+	var blocked Status
+	ready := false
 	if !h.OSC {
 		if err := wait(ctx, time.Duration(h.Delay)*time.Millisecond); err != nil {
 			return res, err
@@ -153,33 +155,39 @@ func (r *Runtime) spawn(ctx context.Context, s model.Session, token, prompt, lab
 			return res, err
 		}
 		if !live {
-			r.closed(s)
+			r.closed(s, nil)
 			return res, errors.New("process exited during startup")
 		}
 		if !h.OSC {
 			break
 		}
 		pre, _ = r.program(ctx, k)
-		if st := h.classify(pre); st.BlockedKind == "quota" {
-			return Result{Status: st}, nil
+		if st := h.classify(pre); st.State == "blocked" {
+			if st.BlockedKind == "quota" {
+				return Result{Status: st}, nil
+			}
+			blocked = st
 		}
-		if pre.State == "idle" || pre.State == "done" || time.Now().After(deadline) {
+		// A failure ends a turn but does not dismiss a startup modal.
+		ready = pre.State == "idle" || pre.State == "done"
+		if ready || time.Now().After(deadline) {
 			break
 		}
 		if err := wait(ctx, 250*time.Millisecond); err != nil {
 			return res, err
 		}
 	}
-	if !pre.idle() {
+	if !ready {
 		text := r.capture(ctx, k, 25)
 		if q := h.quotaReason(text); q != "" {
 			return Result{Status: Status{State: "blocked", BlockedKind: "quota", Reason: q}}, nil
 		}
-		if st := h.classify(pre); st.State == "blocked" {
-			return Result{Status: st}, nil
+		if blocked.State != "" {
+			return Result{Status: blocked}, nil
 		}
 		if h.blocked != nil && h.blocked.MatchString(text) {
-			return Result{Status: h.classify(record{State: "blocked", Msg: h.blocked.FindString(text)})}, nil
+			reason := "Screen matched blocked prompt (" + h.blocked.FindString(text) + ")"
+			return Result{Status: h.classify(record{State: "blocked", Msg: reason})}, nil
 		}
 	}
 	if h.OSC {
@@ -285,29 +293,37 @@ func (r *Runtime) send(ctx context.Context, s model.Session, text string, h Harn
 	if err := wait(ctx, r.verifyDelay); err != nil {
 		return res, err
 	}
-	post, _ := r.program(ctx, k)
+	post, postErr := r.program(ctx, k)
 	now := r.info(k)
-	changed := now.epoch != before.epoch || post.Updated != "" && post.Updated != pre.Updated || post.failed() || post.State == "working" || post.State == "blocked"
+	moved := func(v record) bool {
+		return v.Updated != "" && v.Updated != pre.Updated || v.failed() || v.State == "working" || v.State == "blocked"
+	}
+	changed := now.epoch != before.epoch || moved(post)
 	if !framed && !changed && post.idle() && r.info(k).epoch == before.epoch {
 		if err := submit(); err != nil {
 			return fail(err)
 		}
 	}
-	if cloud && !post.failed() && (!changed || post.idle() || now.epoch != before.epoch && now.observed.State == "idle") {
+	// A timestamp change confirms delivery now. Only the transition to
+	// idle waits for the Cloud debounce, beyond the delivery's lifetime.
+	if cloud && changed && now.epoch == before.epoch && post.idle() && !post.failed() && r.debounce > 0 && h.classify(post).State == "idle" {
+		r.recheckIdle(cmp.Or(r.ctx, ctx), s, now)
+		return res, nil
+	}
+	if cloud && !changed {
 		if err := wait(ctx, r.debounce-time.Since(a.submitted)); err != nil {
 			return res, err
 		}
-		var err error
-		post, err = r.program(ctx, k)
+		next, err := r.program(ctx, k)
 		now = r.info(k)
-		if err != nil || post.State == "" {
+		accepted := now.epoch != before.epoch || moved(next)
+		if !accepted && (postErr != nil || post.State == "" || err != nil || next.State == "") {
 			return Result{Uncertain: true, Permanent: true}, errors.New("cloud submit confirmation unavailable")
 		}
-		accepted := now.epoch != before.epoch
-		if pre.Updated != "" {
-			accepted = post.Updated != "" && post.Updated != pre.Updated || now.epoch != before.epoch && now.observed.State != "idle"
+		if err == nil && next.State != "" {
+			post = next
 		}
-		if post.idle() && !post.failed() && !accepted && !launch {
+		if post.idle() && !accepted && !launch {
 			if _, err := r.call(ctx, k.host, "send-key", "-s", k.sid, "-b", k.bid, "ctrl+u"); err != nil {
 				return fail(err)
 			}
@@ -354,20 +370,26 @@ func (r *Runtime) Deliver(ctx context.Context, s model.Session, text string, ret
 		return deferInput("Rex process query failed: " + err.Error())
 	}
 	if !live {
-		if s.Mode != "managed" || !explicitResume {
+		// A vanished pane can be recovered by a wake only before its exit
+		// has been recorded. Codex always requires an explicit resume.
+		recoverable := k.sid != "" && k.bid != "" && !h.codex() && s.StopOutcome == "" && s.State != "stopped" && s.State != "retired"
+		if s.Mode != "managed" || !explicitResume && !recoverable {
 			if k.bid != "" {
-				r.closed(s)
+				r.closed(s, nil)
 			}
 			return Result{Permanent: true}, errors.New("Block unavailable; explicit resume required")
 		}
 		token, _ := os.ReadFile(filepath.Join(r.home, "tokens", s.ID+".token"))
 		res, err := r.spawn(ctx, s, strings.TrimSpace(string(token)), text, "", peers, true)
-		if err == nil && !res.Submitted && res.State == "blocked" {
+		if err != nil {
+			return res, fmt.Errorf("Rex reopen failed: %w", err)
+		}
+		if !res.Submitted && res.State == "blocked" {
 			r.hooks.Status(modelWithBlock(s, res), res.Status)
 			res.Deferred = true
 			res.PendingInit = true
 		}
-		return res, err
+		return res, nil
 	}
 	a := r.info(k)
 	if e.Kind != "local" && !explicitResume && time.Since(a.idle) < r.settle {

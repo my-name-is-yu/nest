@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -375,10 +376,14 @@ func TestDeniedForkDoesNotReadSource(t *testing.T) {
 
 func TestSharedCWDGuardCrossesGroupsAndEnvironments(t *testing.T) {
 	f := newWorkspace(t)
+	here, err := filepath.Abs(".")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, b := range []M{
-		{"id": "a", "group_id": "g", "host": "local", "environment": "cloud:a", "harness": "codex", "cwd": "/opt/repo"},
-		{"id": "b", "group_id": "other", "host": "local", "environment": "cloud:b", "harness": "codex", "cwd": "/opt/repo/"},
-		{"id": "c", "group_id": "g", "host": "mb", "environment": "cloud:a", "harness": "codex", "cwd": "/opt/repo"},
+		{"id": "a", "group_id": "g", "host": "local", "environment": "cloud:a", "harness": "codex", "cwd": "."},
+		{"id": "b", "group_id": "other", "host": "local", "environment": "cloud:b", "harness": "codex", "cwd": here + "/"},
+		{"id": "c", "group_id": "g", "host": "mb", "environment": "cloud:a", "harness": "codex", "cwd": here},
 	} {
 		if _, _, err := f.register(b); err != nil {
 			t.Fatal(err)
@@ -388,7 +393,88 @@ func TestSharedCWDGuardCrossesGroupsAndEnvironments(t *testing.T) {
 	if got := d.peers(f.member("a")); got != 1 {
 		t.Fatalf("got %d peers for local", got)
 	}
+	if got := d.peers(f.member("b")); got != 1 {
+		t.Fatalf("got %d peers for absolute path", got)
+	}
 	if got := d.peers(f.member("c")); got != 0 {
 		t.Fatalf("got %d peers on different host", got)
+	}
+}
+
+func TestForkBudgetIncludesPendingWorkspaces(t *testing.T) {
+	f := newWorkspace(t, "parent")
+	g, err := f.setGroup("g", M{"max_forks": 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := f.dispatcher()
+	reserve := func(id string) error {
+		return d.do(func() error {
+			_, err := d.beginSpawn(id, g, true)
+			return err
+		})
+	}
+	if err := reserve("first"); err != nil {
+		t.Fatal(err)
+	}
+	// The first fork is still copying files and has no session row yet.
+	if err := reserve("second"); !hasCode(err, 429) {
+		t.Fatalf("another fork started copying with no slots remaining: %v", err)
+	}
+	if err := d.do(func() error { d.abort("first"); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := reserve("second"); err != nil {
+		t.Fatalf("cancelled fork leaked its slot: %v", err)
+	}
+}
+
+func TestRexAttachAndStatusPayloads(t *testing.T) {
+	f := newWorkspace(t)
+	hooks := f.dispatcher().hooks()
+	a := Session{ID: "imported", GroupID: "g", Host: "local", RexSessionID: "s", RexBlockID: "b",
+		State: "blocked", BlockedKind: "permission", StateReason: "approve access", Description: "approve access"}
+	if err := hooks.Attach(a); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.member(a.ID); got.BlockedKind != a.BlockedKind || got.StateReason != a.StateReason || got.Description != a.Description || got.CreatedBy != "rex" {
+		t.Fatal(got)
+	}
+	hooks.Status(a, rex.Status{State: "idle"})
+	hooks.Status(a, rex.Status{State: "blocked", BlockedKind: "permission", Reason: "Trust project?"})
+	hooks.Status(a, rex.Status{State: "stopped", Outcome: "stopped", ExitCode: []byte("7")})
+	events, err := f.events("", 0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blocked, exit M
+	for _, e := range events {
+		switch e.Type {
+		case "session.blocked":
+			blocked = e.Payload
+		case "rex_block_exit":
+			exit = e.Payload
+		}
+	}
+	if blocked["blocked_kind"] != "permission" || blocked["reason"] != "Trust project?" || exit["exit_code"] != float64(7) || exit["rex_block_id"] != "b" {
+		t.Fatalf("blocked=%v exit=%v", blocked, exit)
+	}
+}
+
+func TestLateHistoryOnlyFillsMissingIdentityForStoppedBlock(t *testing.T) {
+	f := newWorkspace(t)
+	a, _, err := f.register(M{"id": "a", "environment": "cloud", "rex_session_id": "s", "rex_block_id": "b", "state": "stopped"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hooks := f.dispatcher().hooks()
+	stale := a
+	stale.RexBlockID = "old"
+	hooks.Native(stale, "stale")
+	hooks.Native(a, "thread")
+	hooks.Native(a, "other")
+	hooks.Resume(a, []string{"late"})
+	if got := f.member("a"); got.NativeID != "thread" || got.State != "stopped" || len(got.ResumeCommand) != 0 {
+		t.Fatal(got)
 	}
 }

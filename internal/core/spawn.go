@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/my-name-is-yu/nest/internal/credentials"
+	"github.com/my-name-is-yu/nest/internal/rex"
 	"github.com/my-name-is-yu/nest/internal/workspace"
 )
 
@@ -21,7 +22,7 @@ type forkSpec struct {
 	explicit             bool
 }
 
-func (s *Store) forkLimit(g Group) error {
+func (s *Store) forkLimit(g Group, reserved int) error {
 	n := g.MaxForks
 	if n == nil {
 		n = g.SessionCap
@@ -33,7 +34,7 @@ func (s *Store) forkLimit(g Group) error {
 	if err := s.db.QueryRow("SELECT count(*) FROM sessions WHERE group_id=? AND mode!='passive'", g.ID).Scan(&count); err != nil {
 		return err
 	}
-	if count >= *n {
+	if count+reserved >= *n {
 		return fail(429, "Fork limit reached")
 	}
 	return nil
@@ -47,7 +48,7 @@ func (d *dispatcher) fork(id, source string) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	if e = d.s.forkLimit(g); e != nil {
+	if e = d.s.forkLimit(g, 0); e != nil {
 		return nil, e
 	}
 	f := &forkSpec{caller: id, seed: g.SeedWorkTreeHash, source: source}
@@ -129,51 +130,92 @@ func (d *dispatcher) setup(root string, g Group, id, seed string, parent int) er
 	if e := workspace.Directory(meta); e != nil {
 		return e
 	}
-	raw, e := json.Marshal(M{"session_id": id, "group_id": g.ID, "parent_trace_id": nullable(parent), "seq": 0, "input_tree_hash": g.InputTreeHash})
+	raw, e := json.Marshal(M{"session_id": id, "group_id": g.ID, "parent_trace_id": nullable(parent), "seq": 0, "input_tree_hash": g.InputTreeHash, "input_dir": input})
 	if e != nil {
 		return e
 	}
 	return os.WriteFile(filepath.Join(meta, "state.json"), raw, 0600)
 }
 
+// Reserve the fork budget before hibernating a peer or copying a tree.
+// Other launches count this operation until registration or cancellation.
+func (d *dispatcher) beginSpawn(id string, g Group, fork bool) (*operation, error) {
+	if fork {
+		reserved := 0
+		for _, other := range d.busy {
+			if other.group == g.ID && other.fork {
+				reserved++
+			}
+		}
+		if err := d.s.forkLimit(g, reserved); err != nil {
+			return nil, err
+		}
+	}
+	op, err := d.begin(id, g.ID)
+	if err != nil {
+		return nil, err
+	}
+	op.fork = fork
+	return op, nil
+}
+
 func (d *dispatcher) spawn(b M, f *forkSpec) (any, error) {
 	group := or(strings.TrimSpace(str(b["group_id"])), "default")
+	tier := or(str(b["trust_tier"]), "standard")
+	if !groupRE.MatchString(group) {
+		return nil, fail(400, "Invalid group ID")
+	}
+	if trust[tier] == 0 {
+		return nil, fail(400, "Invalid trust tier")
+	}
 	var g Group
-	if e := d.do(func() error { var err error; g, err = d.s.ensure(group); return err }); e != nil {
-		return nil, e
-	}
-	envName := str(b["environment"])
-	if envName == "" && g.DefaultEnv != nil {
-		envName = *g.DefaultEnv
-	}
-	host, env, h, e := d.r.Resolve(or(str(b["host"]), "local"), or(envName, "local"), str(b["harness"]))
+	var host rex.Host
+	var env rex.Environment
+	var h rex.Harness
+	var op *operation
+	var id string
+	e := d.do(func() error {
+		var err error
+		g, err = d.s.group(group)
+		if x, ok := err.(*apiError); err != nil && (!ok || x.code != 404) {
+			return err
+		}
+		envName := str(b["environment"])
+		if envName == "" && g.DefaultEnv != nil {
+			envName = *g.DefaultEnv
+		}
+		host, env, h, err = d.r.Resolve(or(str(b["host"]), "local"), or(envName, "local"), str(b["harness"]))
+		if err != nil {
+			return err
+		}
+		id = strings.ToLower(strings.TrimSpace(or(str(b["id"]), h.Name+"-"+token(3))))
+		if !validID(id) {
+			return fail(400, "Invalid handle "+id)
+		}
+		if _, err := d.s.session(id); err == nil {
+			return fail(409, fmt.Sprintf("Session %q already exists", id))
+		}
+		if g.Stopped {
+			return fail(429, fmt.Sprintf("Group %q is stopped", group))
+		}
+		if !d.r.Available() {
+			return fail(503, "Rex is not available. Start Rex to spawn managed agents.")
+		}
+		if g.ID == "" {
+			g, err = d.s.ensure(group)
+			if err != nil {
+				return err
+			}
+		}
+		op, err = d.beginSpawn(id, g, f != nil)
+		return err
+	})
 	if e != nil {
 		return nil, e
-	}
-	id := strings.ToLower(strings.TrimSpace(or(str(b["id"]), h.Name+"-"+token(3))))
-	if !validID(id) {
-		return nil, fail(400, "Invalid handle "+id)
-	}
-	if !d.r.Available() {
-		return nil, fail(503, "Rex is not available. Start Rex to spawn managed agents.")
 	}
 	creator, seed, parent := "human", g.SeedWorkTreeHash, 0
 	if f != nil {
 		creator, seed, parent = f.caller, f.seed, f.parent
-	}
-	tier := or(str(b["trust_tier"]), "standard")
-	if trust[tier] == 0 {
-		return nil, fail(400, "Invalid trust tier")
-	}
-	var op *operation
-	if e = d.do(func() error {
-		if _, err := d.s.session(id); err == nil {
-			return fail(409, fmt.Sprintf("Session %q already exists", id))
-		}
-		op, e = d.begin(id, group)
-		return e
-	}); e != nil {
-		return nil, e
 	}
 	defer d.schedule()
 	defer func() {
@@ -187,11 +229,27 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (any, error) {
 	if e = d.capacity(op); e != nil {
 		return nil, e
 	}
+	registered := false
 	cwd := str(b["cwd"])
 	if host.Endpoint == "" && env.Kind == "local" {
 		root, e := filepath.Abs(or(cwd, filepath.Join(d.home, "workspaces", group, id)))
 		if e != nil {
 			return nil, e
+		}
+		if f != nil {
+			// Only roll back a private directory created by this fork. A
+			// concurrent group edit can invalidate it during materialization.
+			if e = workspace.Directory(filepath.Dir(root)); e != nil {
+				return nil, e
+			}
+			if e = os.Mkdir(root, 0700); e != nil {
+				return nil, e
+			}
+			defer func() {
+				if !registered {
+					report(workspace.RemoveTree(root))
+				}
+			}()
 		}
 		if e = d.setup(root, g, id, seed, parent); e != nil {
 			return nil, e
@@ -214,12 +272,14 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (any, error) {
 			return fail(409, "Group changed during launch")
 		}
 		if f != nil {
-			if err = d.s.forkLimit(current); err != nil {
+			if err = d.s.forkLimit(current, 0); err != nil {
 				return err
 			}
 		}
 		a, tok, err = d.s.register(M{"id": id, "group_id": group, "host": host.Name, "environment": env.Name, "harness": h.Name, "provider": h.Provider, "mode": "managed", "transport": "rex", "cwd": cwd, "model": b["model"], "description": strings.TrimSpace(str(b["description"])), "trust_tier": tier, "created_by": creator, "seed_tree_hash": seed, "seed_trace_id": parent})
 		op.slot = false
+		op.fork = false
+		registered = err == nil
 		return err
 	})
 	if e != nil {

@@ -302,3 +302,22 @@ func TestAPIProtectedFields(t *testing.T) {
 		t.Fatal(keys)
 	}
 }
+
+func TestSpawnValidationAndStopAll(t *testing.T) {
+	f := newAPI(t, nil)
+	f.post("/api/spawn", f.admin, M{"group_id": "ghost", "harness": "unknown-harness"}, 400)
+	if g := f.get("/api/groups/ghost", f.admin, 200)["group"]; g != nil {
+		t.Fatalf("invalid launch created a group: %v", g)
+	}
+	f.register("agent", "g")
+	f.post("/api/stop-all", f.admin, M{}, 200)
+	f.post("/api/spawn", f.admin, M{"group_id": "g", "harness": "codex"}, 429)
+	events := f.get("/api/events?group=g", f.admin, 200)["events"].([]any)
+	for _, item := range events {
+		event := item.(M)
+		if event["type"] == "group.stopped" && event["payload"].(M)["reason"] == "stop-all" {
+			return
+		}
+	}
+	t.Fatalf("missing stop-all reason: %v", events)
+}

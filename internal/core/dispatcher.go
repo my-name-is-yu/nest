@@ -34,6 +34,7 @@ type operation struct {
 	cancel    context.CancelFunc
 	id, group string
 	slot      bool
+	fork      bool
 }
 
 func start(s *Store, r *rex.Runtime, home string) (*dispatcher, error) {
@@ -101,13 +102,20 @@ func (d *dispatcher) peers(a Session) int {
 	if a.CWD == "" {
 		return 0
 	}
+	target, e := filepath.Abs(a.CWD)
+	if e != nil {
+		return 1 // An ambiguous path cannot safely use the last thread.
+	}
 	all, e := d.s.sessions("", false)
 	if e != nil {
 		return 1
 	}
 	n := 0
 	for _, v := range all {
-		if v.ID != a.ID && v.Host == a.Host && v.Harness == a.Harness && v.CWD != "" && filepath.Clean(v.CWD) == filepath.Clean(a.CWD) {
+		if v.ID == a.ID || v.Host != a.Host || v.Harness != a.Harness || v.CWD == "" {
+			continue
+		}
+		if path, err := filepath.Abs(v.CWD); err != nil || path == target {
 			n++
 		}
 	}
@@ -125,7 +133,7 @@ func (d *dispatcher) hooks() rex.Hooks {
 			if e != nil {
 				return e
 			}
-			if cur.Host != a.Host || cur.RexSessionID != a.RexSessionID || cur.RexBlockID != a.RexBlockID || cur.State == "stopped" || cur.State == "retired" {
+			if cur.Host != a.Host || cur.RexSessionID != a.RexSessionID || cur.RexBlockID != a.RexBlockID || cur.State == "retired" {
 				return nil
 			}
 			return fn(cur)
@@ -172,7 +180,7 @@ func (d *dispatcher) hooks() rex.Hooks {
 		},
 		Status: func(a Session, st rex.Status) {
 			change(a, func(cur Session) error {
-				if d.stopping[cur.GroupID] || st.State == "" {
+				if cur.State == "stopped" || d.stopping[cur.GroupID] || st.State == "" {
 					return nil
 				}
 				if st.State == cur.State && st.BlockedKind == cur.BlockedKind && st.Reason == cur.StateReason && st.Outcome == cur.StopOutcome {
@@ -188,10 +196,10 @@ func (d *dispatcher) hooks() rex.Hooks {
 					return e
 				}
 				if st.State == "blocked" {
-					_, e = d.s.event("session.blocked", "rex", cur.GroupID, M{"session_id": a.ID, "kind": st.BlockedKind, "reason": st.Reason})
+					_, e = d.s.event("session.blocked", "rex", cur.GroupID, M{"session_id": a.ID, "blocked_kind": st.BlockedKind, "reason": st.Reason})
 				}
 				if st.Outcome != "" || st.State == "stopped" {
-					_, e = d.s.event("rex_block_exit", "system", "", M{"session_id": a.ID, "host": a.Host, "rex_block_id": a.RexBlockID})
+					_, e = d.s.event("rex_block_exit", "system", "", M{"host": a.Host, "rex_block_id": a.RexBlockID, "exit_code": st.ExitCode})
 				}
 				if st.State == "idle" || st.State == "stopped" {
 					d.schedule()
@@ -201,7 +209,9 @@ func (d *dispatcher) hooks() rex.Hooks {
 		},
 		Native: func(a Session, id string) {
 			change(a, func(cur Session) error {
-				if cur.NativeID == id {
+				// A history read can finish just after stop. Only fill an
+				// empty identity for the exact block that supplied it.
+				if id == "" || cur.NativeID != "" || a.RexSessionID == "" || a.RexBlockID == "" {
 					return nil
 				}
 				_, e := d.s.update(a.ID, M{"native_id": id}, "rex")
@@ -209,11 +219,24 @@ func (d *dispatcher) hooks() rex.Hooks {
 			})
 		},
 		Resume: func(a Session, cmd []string) {
-			change(a, func(cur Session) error { _, e := d.s.update(a.ID, M{"resume_command": cmd}, "rex"); return e })
+			change(a, func(cur Session) error {
+				if cur.State == "stopped" {
+					return nil
+				}
+				_, e := d.s.update(a.ID, M{"resume_command": cmd}, "rex")
+				return e
+			})
 		},
 		Attach: func(a Session) error {
 			return d.do(func() error {
-				_, _, e := d.s.register(M{"id": a.ID, "group_id": a.GroupID, "host": a.Host, "environment": a.Environment, "harness": a.Harness, "provider": a.Provider, "mode": "attached", "transport": "rex", "rex_session_id": a.RexSessionID, "rex_block_id": a.RexBlockID, "state": a.State, "cwd": a.CWD, "trust_tier": or(a.TrustTier, "human"), "issue_token": false, "created_by": "rex_sync", "resume_command": a.ResumeCommand, "native_id": a.NativeID})
+				_, _, e := d.s.register(M{
+					"id": a.ID, "group_id": a.GroupID, "host": a.Host, "environment": a.Environment,
+					"harness": a.Harness, "provider": a.Provider, "mode": "attached", "transport": "rex",
+					"rex_session_id": a.RexSessionID, "rex_block_id": a.RexBlockID, "cwd": a.CWD,
+					"state": a.State, "blocked_kind": a.BlockedKind, "state_reason": a.StateReason,
+					"description": a.Description, "created_by": "rex", "trust_tier": or(a.TrustTier, "standard"),
+					"issue_token": false, "resume_command": a.ResumeCommand, "native_id": a.NativeID,
+				})
 				return e
 			})
 		},

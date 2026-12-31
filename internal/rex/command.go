@@ -79,7 +79,7 @@ func (h Harness) command(s model.Session, e Environment, bin string, resume bool
 			return nil, nil, errIdentity
 		case len(mode.Last) > 0:
 			if peers > 0 && !h.AllowShared {
-				return nil, nil, errors.New("resume_unavailable: refusing unsafe resume_last_cmd in shared cwd")
+				return nil, nil, fmt.Errorf("Refusing unsafe resume_last_cmd for %q: %d other %s session(s) share cwd %q and no OSC 7577 resume_command or native_id is recorded", s.ID, peers, s.Harness, s.CWD)
 			}
 			tmpl = mode.Last
 		}

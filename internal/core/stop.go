@@ -141,6 +141,7 @@ func (d *dispatcher) stopGroup(group, reason string, detach bool) (groupStop, er
 	return out, err
 }
 func (d *dispatcher) stopAll(reason string) (any, error) {
+	reason = or(reason, "stop-all")
 	gs, e := d.s.groups()
 	if e != nil {
 		return nil, e

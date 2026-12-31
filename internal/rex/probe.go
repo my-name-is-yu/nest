@@ -108,22 +108,69 @@ func (r *Runtime) history(ctx context.Context, s model.Session, prompt string, s
 	return historyID(string(data), s.ID, prompt, start)
 }
 
+type pendingHistory struct {
+	session, prompt string
+	start           time.Time
+}
+
 func (r *Runtime) captureID(ctx context.Context, s model.Session, prompt string, start time.Time) string {
-	id := r.history(ctx, s, prompt, start)
-	if id == "" && r.ctx != nil {
+	if id := r.history(ctx, s, prompt, start); id != "" {
+		return id
+	}
+	// The session prefix is sufficient for Nest prompts. Avoid keeping the
+	// full bootstrap command and claim in memory while history is pending.
+	if strings.HasPrefix(prompt, "[nest session] id="+s.ID+" ") {
+		prompt = ""
+	}
+	k := ref(s)
+	r.mu.Lock()
+	a := r.activity[k]
+	a.history = &pendingHistory{s.ID, prompt, start}
+	r.activity[k] = a
+	r.mu.Unlock()
+	if r.ctx != nil {
 		r.wg.Go(func() {
 			for _, ms := range []time.Duration{1200, 3500, 8000, 16000} {
 				if wait(r.ctx, ms*time.Millisecond-time.Since(start)) != nil {
 					return
 				}
-				if id := r.history(r.ctx, s, prompt, start); id != "" {
-					r.hooks.Native(s, id)
+				if r.retryHistory(r.ctx, s) {
 					return
 				}
 			}
 		})
 	}
-	return id
+	return ""
+}
+
+// Retry on idle and stop even after the timed probes finish. Serialize
+// probes for the same pane so stop waits for an in-flight ID to be saved.
+func (r *Runtime) retryHistory(ctx context.Context, s model.Session) bool {
+	k := ref(s)
+	if s.NativeID != "" || r.info(k).history == nil {
+		return true
+	}
+	release, err := r.reserve(ctx, k)
+	if err != nil {
+		return false
+	}
+	defer release()
+	p := r.info(k).history
+	if p == nil || p.session != s.ID {
+		return true
+	}
+	id := r.history(ctx, s, p.prompt, p.start)
+	if id == "" {
+		return false
+	}
+	r.hooks.Native(s, id)
+	r.mu.Lock()
+	if a := r.activity[k]; a.history == p {
+		a.history = nil
+		r.activity[k] = a
+	}
+	r.mu.Unlock()
+	return true
 }
 
 func codexUsage(ctx context.Context) (json.RawMessage, error) {

@@ -195,29 +195,39 @@ func (r *Runtime) observe(ctx context.Context, s model.Session, v record, syncin
 	r.mu.Unlock()
 	// A cloud idle immediately after paste may still be the previous turn.
 	if !syncing && st.State == "idle" && e.Kind != "local" && !v.failed() && time.Since(a.submitted) < r.debounce {
-		// The initial confirmation may already have returned working.
-		// Recheck delayed idle only if there has not been a newer turn.
-		r.wg.Go(func() {
-			if wait(ctx, r.debounce-time.Since(a.submitted)) != nil {
-				return
-			}
-			v, err := r.program(ctx, k)
-			if err != nil {
-				return
-			}
-			if cur := r.info(k); cur.epoch == a.epoch && cur.submitted == a.submitted {
-				r.observe(ctx, s, v, true)
-			}
-		})
+		r.recheckIdle(ctx, s, a)
 		return
 	}
 	r.hooks.Status(s, st)
+	if st.State == "idle" && a.history != nil {
+		r.wg.Go(func() { r.retryHistory(ctx, s) })
+	}
 }
 
-func (r *Runtime) closed(s model.Session) {
+// Only the turn that scheduled the check may become idle from this poll.
+func (r *Runtime) recheckIdle(ctx context.Context, s model.Session, a activity) {
+	k := ref(s)
+	current := func() bool {
+		cur := r.info(k)
+		return cur.epoch == a.epoch && cur.submitted == a.submitted
+	}
+	r.wg.Go(func() {
+		if wait(ctx, r.debounce-time.Since(a.submitted)) != nil || !current() {
+			return
+		}
+		if v, err := r.program(ctx, k); err == nil && current() {
+			r.observe(ctx, s, v, true)
+		}
+	})
+}
+
+func (r *Runtime) closed(s model.Session, exitCode json.RawMessage) {
 	outcome, reason := "stopped", "exited"
+	if len(exitCode) > 0 && string(exitCode) != "null" {
+		reason = fmt.Sprintf("exited (code %s)", exitCode)
+	}
 	state := "stopped"
-	if r.environment(s.Environment).Kind != "local" {
+	if env := r.environment(s.Environment); env.Kind != "local" {
 		state = "unknown"
 		outcome = "stop_unconfirmed"
 		if s.State == "idle" {
@@ -226,9 +236,13 @@ func (r *Runtime) closed(s model.Session) {
 		if s.StopOutcome != "" {
 			outcome = s.StopOutcome
 		}
-		reason = outcome + ": local CLI exited before remote stop confirmation"
+		if outcome == "detached" {
+			reason = "detached: local CLI " + reason + " while idle; remote status not re-verified"
+		} else {
+			reason = outcome + ": local CLI " + reason + " before remote " + env.Name + " confirmed stop"
+		}
 	}
-	r.hooks.Status(s, Status{State: state, Outcome: outcome, Reason: reason})
+	r.hooks.Status(s, Status{State: state, Outcome: outcome, Reason: reason, ExitCode: exitCode})
 }
 
 func (r *Runtime) syncBlock(ctx context.Context, s model.Session) {
@@ -238,7 +252,7 @@ func (r *Runtime) syncBlock(ctx context.Context, s model.Session) {
 		return
 	}
 	if !alive {
-		r.closed(s)
+		r.closed(s, nil)
 		return
 	}
 	if cmd := r.resumeCommand(ctx, k); len(cmd) > 0 {
@@ -272,7 +286,7 @@ func (r *Runtime) event(ctx context.Context, stream block, line []byte) {
 	if ev.Type == "session_removed" && sid != "" {
 		for _, s := range r.hooks.Sessions() {
 			if s.Host == stream.host && s.RexSessionID == sid && s.State != "stopped" && s.State != "retired" {
-				r.closed(s)
+				r.closed(s, nil)
 			}
 		}
 		return
@@ -322,7 +336,7 @@ func (r *Runtime) event(ctx context.Context, stream block, line []byte) {
 		case data.Record != nil:
 			r.observe(ctx, s, *data.Record, false)
 		case ev.Type == "block_closed" || strings.Contains(kind, "exited") || len(data.Exit) > 0:
-			r.closed(s)
+			r.closed(s, data.Exit)
 		}
 	}
 }

@@ -33,6 +33,9 @@ func (r *Runtime) Stop(ctx context.Context, s model.Session, detachOnly bool) (s
 	if cmd := r.resumeCommand(ctx, k); len(cmd) > 0 {
 		r.hooks.Resume(s, cmd)
 	}
+	if e.Kind == "cloud" {
+		r.retryHistory(ctx, s)
+	}
 	closeBlock := func() (string, string) {
 		_, err := r.call(ctx, k.host, "block", "close", k.bid, "-s", k.sid)
 		if err != nil && !absent(err) {

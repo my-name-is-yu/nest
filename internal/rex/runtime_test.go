@@ -294,7 +294,7 @@ func TestStopOutcomesAndCloudConfirmation(t *testing.T) {
 	if res, err := f.deliver(t); err != nil || !res.Submitted {
 		t.Fatal(res, err)
 	}
-	f.closed(f.s)
+	f.closed(f.s, nil)
 	if f.s.StopOutcome != "stop_unconfirmed" || f.s.State != "unknown" {
 		t.Fatal(f.s)
 	}
@@ -486,5 +486,18 @@ func TestCloudIdleAfterWorkingRechecked(t *testing.T) {
 	f.Wait()
 	if f.s.State != "idle" {
 		t.Fatal(f.s)
+	}
+}
+
+func TestChildExitPreservesCode(t *testing.T) {
+	for _, code := range []string{"0", "7"} {
+		f := setupTerm(t)
+		var got Status
+		f.hooks.Status = func(_ model.Session, st Status) { got = st }
+		raw := `{"payload":{"session_id":"s","event":{"type":"child_exited","payload":{"block_id":"b","data":{"exit_code":` + code + `}}}}}`
+		f.event(t.Context(), block{"local", "s", ""}, []byte(raw))
+		if got.State != "stopped" || string(got.ExitCode) != code || got.Reason != "exited (code "+code+")" {
+			t.Fatal(got)
+		}
 	}
 }
