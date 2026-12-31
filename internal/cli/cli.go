@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -87,13 +86,6 @@ func globals(args []string) (Flags, []string, error) {
 		*dst = args[i]
 		flags[a] = nil
 	}
-	if f.Home == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return f, nil, err
-		}
-		f.Home = filepath.Join(home, ".local", "share", "nest")
-	}
 	f.URL = strings.TrimRight(f.URL, "/")
 	return f, rest, nil
 }
@@ -150,26 +142,39 @@ func Parse(args []string, keys string, min, max int) (object, []string, error) {
 	return opts, pos, nil
 }
 
-func Main(args []string, service serviceFunc) int {
+func dispatch(args []string, service serviceFunc) error {
 	f, rest, err := globals(args)
-	if err == nil {
-		switch {
-		case len(rest) == 0 || rest[0] == "help" || rest[0] == "-h" || slices.Contains(rest, "--help"):
-			fmt.Println(help)
-			if service != nil {
-				fmt.Println(serviceHelp)
-			}
-		case service != nil && (rest[0] == "daemon" || rest[0] == "mcp"):
-			err = service(f, rest[0], rest[1:])
-		default:
-			if f.Token == "" {
-				f.Token, err = credentials.Load(f.Home, f.Session)
-			}
-			if err == nil {
-				err = f.run(rest[0], rest[1:])
-			}
+	if err != nil {
+		return err
+	}
+	if len(rest) == 0 || rest[0] == "help" || rest[0] == "-h" || slices.Contains(rest, "--help") {
+		fmt.Println(help)
+		if service != nil {
+			fmt.Println(serviceHelp)
+		}
+		return nil
+	}
+	switch rest[0] {
+	case "daemon", "mcp", "claim":
+		f.Home, err = credentials.ResolveHome(f.Home)
+	case "bootstrap":
+		// The bootstrap script exchanges the claim and installs its own token.
+	default:
+		if f.Token == "" {
+			f.Token, err = credentials.Load(f.Home, f.Session)
 		}
 	}
+	if err != nil {
+		return err
+	}
+	if service != nil && (rest[0] == "daemon" || rest[0] == "mcp") {
+		return service(f, rest[0], rest[1:])
+	}
+	return f.run(rest[0], rest[1:])
+}
+
+func Main(args []string, service serviceFunc) int {
+	err := dispatch(args, service)
 	if err == nil {
 		return 0
 	}

@@ -64,6 +64,8 @@ Choose a fresh harvest directory. Open `latest/alpha/result.txt` and `latest/bet
 
 Seed a group before spawning. Both `--input DIR` for shared inputs and `--work DIR` for starter files are optional. Local sessions start in `work/` under `$NEST_HOME/workspaces/<group>/<id>/`. An explicit `--cwd DIR` selects a fresh root with no existing `input/` or `work/`. The harness receives `NEST_INPUT_DIR` and `NEST_WORK_DIR`. Local managed workspaces are initialized at spawn.
 
+`nest init` can refresh a nonempty input directory only if `work/.nest/state.json` identifies it as the input for this session and group. Keep personal files outside that directory. `nest emit` requires an existing work directory. Emptying it publishes the deletions.
+
 Use `nest help` for options and `--json` for machine-readable results. References accept `12` or `t12`. A group member can inspect any trace in the group, including traces from retired sessions.
 
 | Command | Effect |

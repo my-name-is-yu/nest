@@ -62,6 +62,18 @@ func Ensure(home string, mcp bool) (string, error) {
 	return token, save(home, name, token)
 }
 
+// ResolveHome is only needed for local state or a stored credential.
+func ResolveHome(home string) (string, error) {
+	if home != "" {
+		return home, nil
+	}
+	dir, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, ".local", "share", "nest"), nil
+}
+
 func Load(home, session string) (string, error) {
 	for _, key := range []string{"NEST_TOKEN", "NEST_SESSION_TOKEN"} {
 		if value := os.Getenv(key); value != "" {
@@ -70,6 +82,13 @@ func Load(home, session string) (string, error) {
 	}
 	if file := os.Getenv("NEST_TOKEN_FILE"); file != "" {
 		return read(file)
+	}
+	if token := os.Getenv("NEST_ADMIN_TOKEN"); session == "" && token != "" {
+		return strings.TrimSpace(token), nil
+	}
+	home, err := ResolveHome(home)
+	if err != nil {
+		return "", err
 	}
 	if session != "" {
 		if filepath.Base(session) != session {
@@ -80,9 +99,6 @@ func Load(home, session string) (string, error) {
 			return token, err
 		}
 		return read("/tmp/.nest-session-" + session + ".token")
-	}
-	if token := os.Getenv("NEST_ADMIN_TOKEN"); token != "" {
-		return strings.TrimSpace(token), nil
 	}
 	return read(filepath.Join(home, "admin.token"))
 }

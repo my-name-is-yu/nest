@@ -279,6 +279,138 @@ func TestCLIWorkspace(t *testing.T) {
 	f.run("group", "resume", "g")
 }
 
+func TestInitRequiresMatchingWorkspaceBeforeReplacingInput(t *testing.T) {
+	f := prepare(t)
+	f.base = f.start("daemon").URL
+	f.peer("alice")
+	work := filepath.Join(f.home, "work")
+	input := filepath.Join(f.home, "input")
+	initWork := func(ok bool) {
+		t.Helper()
+		c := f.cmd("--as", "alice", "init")
+		c.Env = append(c.Env, "NEST_WORK_DIR="+work)
+		if out, err := c.CombinedOutput(); (err == nil) != ok {
+			t.Fatalf("init: %s %v", out, err)
+		}
+	}
+	initWork(true)
+	other := t.TempDir()
+	mustWrite(t, filepath.Join(other, "sentinel"), "unmanaged")
+	redirect := f.cmd("--as", "alice", "init")
+	redirect.Env = append(redirect.Env, "NEST_WORK_DIR="+work, "NEST_INPUT_DIR="+other)
+	if err := redirect.Run(); err == nil {
+		t.Fatal("allowed managed input to be redirected to a non-empty directory")
+	}
+	requireFile(t, filepath.Join(other, "sentinel"), "unmanaged")
+	state := filepath.Join(work, ".nest", "state.json")
+	valid, err := os.ReadFile(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(input, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(input, "sentinel")
+	mustWrite(t, sentinel, "keep")
+	if err := os.Remove(state); err != nil {
+		t.Fatal(err)
+	}
+	initWork(false)
+	requireFile(t, sentinel, "keep")
+	mustWrite(t, filepath.Join(filepath.Dir(state), "copy"), string(valid))
+	for _, target := range []string{"missing", "copy"} {
+		if err := os.Symlink(target, state); err != nil {
+			t.Fatal(err)
+		}
+		initWork(false)
+		requireFile(t, sentinel, "keep")
+		if err := os.Remove(state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, invalid := range []string{
+		"{", "null", `{"session_id":"alice","group_id":"g"}`,
+		strings.Replace(string(valid), `"alice"`, `"bob"`, 1),
+		strings.Replace(string(valid), `"g"`, `"other"`, 1),
+	} {
+		mustWrite(t, state, invalid)
+		initWork(false)
+		requireFile(t, sentinel, "keep")
+	}
+	// Publishing here cannot turn the other group's input into Alice's.
+	mustWrite(t, filepath.Join(work, "result"), "one")
+	c := f.cmd("--as", "alice", "emit")
+	c.Env = append(c.Env, "NEST_WORK_DIR="+work)
+	if out, err := c.CombinedOutput(); err != nil {
+		t.Fatalf("emit: %s %v", out, err)
+	}
+	initWork(false)
+	requireFile(t, sentinel, "keep")
+	mustWrite(t, state, string(valid))
+	initWork(true)
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		t.Fatalf("expected managed input to be refreshed, got %v", err)
+	}
+	checkMode(t, input, 0555)
+}
+
+func TestEmitDistinguishesMissingWorkFromEmptyWork(t *testing.T) {
+	f := prepare(t)
+	f.base = f.start("daemon").URL
+	f.peer("alice")
+	work := filepath.Join(f.home, "work")
+	if err := os.Mkdir(work, 0700); err != nil {
+		t.Fatal(err)
+	}
+	emit := func(ok bool) string {
+		t.Helper()
+		c := f.cmd("--as", "alice", "emit", "--json")
+		c.Env = append(c.Env, "NEST_WORK_DIR="+work)
+		out, err := c.CombinedOutput()
+		if (err == nil) != ok {
+			t.Fatalf("emit: %s %v", out, err)
+		}
+		return string(out)
+	}
+	mustWrite(t, filepath.Join(work, "file"), "one")
+	if out := emit(true); !strings.Contains(out, `"files_count":1`) {
+		t.Fatal(out)
+	}
+	if err := os.Rename(work, work+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	emit(false)
+	if _, err := os.Lstat(work); !os.IsNotExist(err) {
+		t.Fatalf("emit recreated missing work: %v", err)
+	}
+	if out := f.run("--as", "alice", "log"); !strings.Contains(out, "total=1 latest=t1") {
+		t.Fatal(out)
+	}
+	if err := os.Mkdir(work, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if out := emit(true); !strings.Contains(out, `"files_count":0`) || !strings.Contains(out, `"seq":2`) {
+		t.Fatal(out)
+	}
+}
+
+func TestRemoteClientWithoutHome(t *testing.T) {
+	f := prepare(t)
+	f.base = f.start("daemon").URL
+	f.peer("alice")
+	c := f.cmd("--url", f.base, "log", "--json")
+	c.Env = []string{"NEST_TOKEN_FILE=" + filepath.Join(f.home, "tokens", "alice.token")}
+	if out, err := c.CombinedOutput(); err != nil || !bytes.Contains(out, []byte(`"group":"g"`)) {
+		t.Fatalf("log: %s %v", out, err)
+	}
+	// No default home must never cause a lookup under the working directory.
+	c = f.cmd("--url", f.base, "--as", "alice", "log")
+	c.Env = []string{}
+	if out, err := c.CombinedOutput(); err == nil || !bytes.Contains(out, []byte("HOME")) {
+		t.Fatalf("unexpected fallback to local credentials: %s %v", out, err)
+	}
+}
+
 func TestMCPTransport(t *testing.T) {
 	f := prepare(t)
 	f.base = f.start("daemon").URL

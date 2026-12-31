@@ -64,7 +64,8 @@ func TestNativeBootstrap(t *testing.T) {
 	bootstrap := func(secret string, ok bool) {
 		t.Helper()
 		c := f.cmd("bootstrap", claim)
-		c.Env = append(c.Env, "NEST_ENV_SECRET="+secret, "NEST_BOOTSTRAP_DIR="+f.home)
+		// Remote shells may have no HOME or local Nest installation.
+		c.Env = []string{"PATH=/usr/bin:/bin", "NEST_URL=" + f.base, "NEST_ENV_SECRET=" + secret, "NEST_BOOTSTRAP_DIR=" + f.home}
 		out, err := c.CombinedOutput()
 		if (err == nil) != ok {
 			t.Fatalf("bootstrap: %s %v", out, err)
@@ -88,7 +89,7 @@ func TestNativeBootstrap(t *testing.T) {
 		t.Helper()
 		c := exec.Command(filepath.Join(f.home, "nest"), args...)
 		c.Dir = f.home
-		c.Env = []string{"HOME=" + f.home, "PATH=/usr/bin:/bin"}
+		c.Env = []string{"PATH=/usr/bin:/bin"}
 		out, err := c.CombinedOutput()
 		if err != nil {
 			t.Fatalf("%v: %s %v", args, out, err)

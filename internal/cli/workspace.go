@@ -95,6 +95,24 @@ type state struct {
 	Parent    *int   `json:"parent_trace_id"`
 	Seq       int    `json:"seq"`
 	InputHash string `json:"input_tree_hash,omitempty"`
+	InputDir  string `json:"input_dir,omitempty"`
+}
+
+func readState(file string) (state, error) {
+	var s state
+	info, err := os.Lstat(file)
+	if err != nil {
+		return s, err
+	}
+	if !info.Mode().IsRegular() {
+		return s, errors.New("expected a regular workspace state file")
+	}
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return s, err
+	}
+	err = json.Unmarshal(raw, &s)
+	return s, err
 }
 
 func (f Flags) workspace(cmd string, args []string) error {
@@ -113,7 +131,15 @@ func (f Flags) workspace(cmd string, args []string) error {
 	if work == filepath.Dir(work) {
 		return errors.New("cannot use filesystem root as workspace")
 	}
-	if err := workspace.Directory(work); err != nil {
+	if cmd == "emit" {
+		info, err := os.Lstat(work)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("expected directory %s", work)
+		}
+	} else if err := workspace.Directory(work); err != nil {
 		return err
 	}
 	managed := filepath.Join(work, ".nest")
@@ -127,15 +153,9 @@ func (f Flags) workspace(cmd string, args []string) error {
 	if cmd == "pull" {
 		return f.pull(managed, pos[0])
 	}
-	var current state
-	if st, err := os.Lstat(file); err == nil && st.Mode().IsRegular() {
-		raw, err := os.ReadFile(file)
-		if err != nil {
-			return err
-		}
-		if err = json.Unmarshal(raw, &current); err != nil {
-			return err
-		}
+	current, err := readState(file)
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
 	snap, err := f.upload(work, true)
 	if err != nil {
@@ -159,6 +179,9 @@ func (f Flags) workspace(cmd string, args []string) error {
 		return err
 	}
 	t := emitted.Trace
+	if current.ID != t.Author || current.Group != t.Group {
+		current.InputHash, current.InputDir = "", ""
+	}
 	current.ID, current.Group, current.Seq, current.Parent = t.Author, t.Group, t.Seq, &t.ID
 	if err = writeJSON(file, current, 0600); err != nil {
 		return err
@@ -181,15 +204,6 @@ func (f Flags) initWorkspace(work, file string) error {
 	if info, err := os.Lstat(filepath.Dir(file)); err == nil && !info.IsDir() {
 		return errors.New("unsafe metadata directory")
 	}
-	if _, err := os.Lstat(file); os.IsNotExist(err) {
-		files, err := os.ReadDir(input)
-		if err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		if len(files) != 0 {
-			return errors.New("input directory already in use")
-		}
-	}
 	var r struct {
 		state
 		Seq   int               `json:"emit_seq"`
@@ -198,6 +212,18 @@ func (f Flags) initWorkspace(work, file string) error {
 	}
 	if err = f.api("workspace/init", f.session(object{}), &r); err != nil {
 		return err
+	}
+	inputFiles, err := os.ReadDir(input)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if len(inputFiles) != 0 {
+		// Only a prior init for this session can authorize replacing input.
+		// An emit alone creates state without an input tree.
+		current, err := readState(file)
+		if err != nil || current.ID != r.ID || current.Group != r.Group || current.InputDir != input || !workspace.ValidDigest(current.InputHash) {
+			return errors.New("Input directory already in use")
+		}
 	}
 	if len(files) == 0 && len(r.Work) != 0 {
 		if err = f.seedEmptyWork(work, r.Work); err != nil {
@@ -211,7 +237,9 @@ func (f Flags) initWorkspace(work, file string) error {
 		return err
 	}
 	r.state.Seq = r.Seq
-	if err = writeJSON(file, r.state, 0600); err != nil {
+	local := r.state
+	local.InputDir = input
+	if err = writeJSON(file, local, 0600); err != nil {
 		return err
 	}
 	return f.show(r.state)
