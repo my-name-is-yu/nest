@@ -57,7 +57,7 @@ func TestDoctorUsesDaemonTarget(t *testing.T) {
 	// Only the daemon can see the fake executables.
 	f = startDoctorDaemon(t, f, doctorEnv(t, f))
 	local := f.run("doctor", "--json", "--host", "local", "--harness", "codex", "--env", "local")
-	checkDoctor(t, local, true, map[string]string{"target": "pass", "rex": "pass", "cli": "pass", "provider_auth": "unknown"})
+	checkDoctor(t, local, true, map[string]string{"admin": "pass", "target": "pass", "rex": "pass", "cli": "pass"})
 	// Local is still online, and build was online at daemon startup.
 	remote := f.fail("doctor", "--json", "--host", "build")
 	checkDoctor(t, remote, false, map[string]string{"target": "pass", "rex": "fail", "cli": "unknown", "callback_http": "unknown"})

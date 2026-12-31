@@ -139,7 +139,7 @@ func Diagnose(ctx context.Context, r *rex.Runtime, home, host, env, harness stri
 	} else {
 		checks = append(checks, Check{"rex", "pass", message})
 	}
-	checks = append(checks, executableCheck(h, e, agent), Check{"provider_auth", "unknown", "Verify provider sign-in on the harness host"})
+	checks = append(checks, executableCheck(h, e, agent))
 	if h.Endpoint == "" && e.Kind == "local" {
 		checks = append(checks, directoryCheck("workspace", filepath.Join(home, "workspaces")))
 	}

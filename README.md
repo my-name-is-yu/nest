@@ -28,7 +28,7 @@ nest daemon start
 nest doctor --host local --harness codex
 ```
 
-Resolve any `FAIL` rows before spawning agents. Verify your provider sign-in separately. [Doctor](#check-a-spawn-target) leaves that check marked `UNKNOWN` because it never runs the agent CLI. For local storage and API use without managed sessions, start with `nest daemon start --no-rex`.
+Resolve any `FAIL` rows from [doctor](#check-a-spawn-target) before spawning agents. Sign in to Codex on the host running this example. Doctor checks that the executable is available without running it. For local storage and API use without managed sessions, start with `nest daemon start --no-rex`.
 
 Prepare a small input file and give the agents a shared objective. The daemon saves the session token privately. The CLI omits it from both regular and JSON output. Scripts that previously read the token from stdout must explicitly request `nest spawn --show-token` and protect that output. The authenticated operator spawn API still returns the token. Never include tokens, one-time claims, session prompts or raw logs in issue reports.
 
