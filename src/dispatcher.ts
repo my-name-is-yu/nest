@@ -49,8 +49,17 @@ export interface CustomTransportHandler {
 class WorkspaceRex extends RexRuntime {
   override spawn(...args: Parameters<RexRuntime["spawn"]>) {
     const [session, cfg, prompt, opts] = args;
-    if (session.mode === "managed" && session.host === "local" && session.environment === "local" && session.cwd) {
-      const env = { ...cfg.env, NEST_WORK_DIR: session.cwd, NEST_INPUT_DIR: join(dirname(session.cwd), "input") };
+    if (
+      session.mode === "managed" &&
+      session.host === "local" &&
+      session.environment === "local" &&
+      session.cwd
+    ) {
+      const env = {
+        ...cfg.env,
+        NEST_WORK_DIR: session.cwd,
+        NEST_INPUT_DIR: join(dirname(session.cwd), "input"),
+      };
       return super.spawn(session, { ...cfg, env }, prompt, opts);
     }
     return super.spawn(...args);
@@ -189,7 +198,6 @@ export class Dispatcher {
 
     this.unsubStore = this.store.onEvent((ev) => {
       if (
-        ev.type === "workspace.wake" ||
         ev.type === "workspace.emit" ||
         ev.type === "session.init" ||
         ev.type === "session.resume" ||
@@ -274,18 +282,18 @@ export class Dispatcher {
     const run = async () => {
       this.draining = true;
       let passes = 0;
+      const staged = new Map<string, number>();
+      const failedTargets = new Set<string>();
       try {
         do {
           this.drainAgain = false;
           passes++;
-          const needsRetry = await this.runSingleDrainPass();
-          if (needsRetry && !this.stopped) {
-            this.scheduleRetry();
-          } else if (this.retryTimer) {
-            clearTimeout(this.retryTimer);
-            this.retryTimer = null;
-          }
+          const retryAt = await this.runSingleDrainPass(staged, failedTargets);
+          if (this.retryTimer) clearTimeout(this.retryTimer);
+          this.retryTimer = null;
+          if (Number.isFinite(retryAt)) this.scheduleRetry(Math.max(0, retryAt - Date.now()));
         } while (!this.stopped && this.drainAgain && passes < 5);
+        if (this.drainAgain && !this.stopped && !this.retryTimer) this.scheduleRetry(250);
       } finally {
         this.draining = false;
         this.activeDrain = null;
@@ -339,7 +347,9 @@ export class Dispatcher {
       try {
         const fresh = this.store.getSession(victim.id);
         if (!fresh || fresh.state !== "idle") continue;
-        if (this.store.listDeliveries({ target_session: victim.id, status: "pending", limit: 1 }).length > 0) {
+        if (
+          this.store.listDeliveries({ target_session: victim.id, status: "pending", limit: 1 }).length > 0
+        ) {
           continue;
         }
         if (this.customHandler?.stop) {
@@ -374,36 +384,24 @@ export class Dispatcher {
     return null;
   }
 
-  private async drainTargetSession(targetId: string): Promise<boolean> {
+  private async drainTargetSession(
+    targetId: string,
+    failedTargets: Set<string>,
+    capacityLocked = false,
+  ): Promise<boolean> {
     if (this.stopped) return false;
     let session = this.store.getSession(targetId);
     if (!session || session.state === "retired" || session.transport === "none") return false;
 
     if (this.busySessions.has(targetId)) return false;
-    const retryQuota = this.quotaRetries.delete(targetId);
-    if (session.state === "blocked" && session.blocked_kind === "quota" && !retryQuota) return false;
 
     const isHibernated = session.state === "stopped" && session.stop_outcome === "hibernated";
-    if (isHibernated) {
-      const targetGroup = this.store.getGroup(session.group_id);
-      if (targetGroup?.stopped) return false;
-      if (targetGroup?.session_cap != null && targetGroup.session_cap > 0) {
-        const hasSlot = await this.withCapLock(async () => {
-          let active = this.store.countActiveRexSessions(session!.group_id);
-          if (active >= targetGroup.session_cap!) {
-            await this.hibernateOneIdlePeer(
-              session!.group_id,
-              `hibernated (LRU idle) to auto-resume ${session!.id}`,
-              [session!.id],
-            );
-            active = this.store.countActiveRexSessions(session!.group_id);
-          }
-          return active < targetGroup.session_cap!;
-        });
-        if (!hasSlot) return true;
-      }
-    }
+    // Keep the slot locked through reopen, including the first active state update.
+    if (!capacityLocked && session.state === "stopped" && this.store.getGroup(session.group_id)?.session_cap)
+      return this.withCapLock(() => this.drainTargetSession(targetId, failedTargets, true));
 
+    const retryQuota = this.quotaRetries.delete(targetId);
+    if (session.state === "blocked" && session.blocked_kind === "quota" && !retryQuota) return false;
     const batch = this.store.claimPendingBatch(targetId, 10);
     if (batch.length === 0) return false;
 
@@ -411,27 +409,26 @@ export class Dispatcher {
     const explicitResume = batch.some((d) => d.event?.type === "session.resume");
     const effectiveResume = explicitResume || isHibernated;
 
-    if (session.state === "stopped" && !isHibernated && explicitResume) {
+    if (session.state === "stopped" && effectiveResume) {
       const targetGroup = this.store.getGroup(session.group_id);
       if (targetGroup?.session_cap != null && targetGroup.session_cap > 0) {
-        const hasSlot = await this.withCapLock(async () => {
-          let active = this.store.countActiveRexSessions(session!.group_id);
-          if (active >= targetGroup.session_cap!) {
-            await this.hibernateOneIdlePeer(session!.group_id, `hibernated (LRU idle) to resume ${session!.id}`, [
-              session!.id,
-            ]);
-            active = this.store.countActiveRexSessions(session!.group_id);
-          }
-          return active < targetGroup.session_cap!;
-        });
-        if (!hasSlot) {
+        let active = this.store.countActiveRexSessions(session!.group_id);
+        if (active >= targetGroup.session_cap!) {
+          await this.hibernateOneIdlePeer(
+            session!.group_id,
+            `hibernated (LRU idle) to resume ${session!.id}`,
+            [session!.id],
+          );
+          active = this.store.countActiveRexSessions(session!.group_id);
+        }
+        if (active >= targetGroup.session_cap) {
           const tx = this.store.db.transaction(() => {
             for (const id of ids) {
               this.store.db
                 .query(
                   `UPDATE deliveries SET status = 'pending', attempts = MAX(0, attempts - 1), last_error = ? WHERE id = ?`,
                 )
-                .run(`waiting for group "${session!.group_id}" session_cap slot`, id);
+                .run(`waiting for group "${session!.group_id}" session_cap capacity`, id);
             }
           });
           tx();
@@ -526,12 +523,16 @@ export class Dispatcher {
       tx();
       return !parked;
     }
+    failedTargets.add(targetId);
     this.store.requeueOrFailDeliveries(ids, result.reason || "delivery error", Boolean(result.permanent));
     return !result.permanent && !parked;
   }
 
-  private async runSingleDrainPass(): Promise<boolean> {
+  private async runSingleDrainPass(staged: Map<string, number>, failedTargets: Set<string>): Promise<number> {
     let needsRetry = false;
+    const retryAt =
+      Date.now() +
+      (this.store.stageWakes(new Set([...this.busySessions.keys(), ...failedTargets]), staged) ?? Infinity);
     const targets = this.store.pendingTargetSessions();
     if (targets.length > 0) {
       let nextIdx = 0;
@@ -540,7 +541,7 @@ export class Dispatcher {
         while (!this.stopped) {
           const i = nextIdx++;
           if (i >= targets.length) break;
-          if (await this.drainTargetSession(targets[i])) {
+          if (await this.drainTargetSession(targets[i], failedTargets)) {
             needsRetry = true;
           }
         }
@@ -548,16 +549,7 @@ export class Dispatcher {
       await Promise.all(workers);
     }
 
-    if (this.stopped) return false;
-    for (const group of this.store.listGroups()) {
-      if (this.stopped) break;
-      if (
-        !group.stopped &&
-        ![...this.busySessions.keys()].some((id) => this.store.getSession(id)?.group_id === group.id)
-      )
-        this.store.rematch(group.id);
-    }
-    return needsRetry;
+    return needsRetry ? Math.min(retryAt, Date.now() + 2000) : retryAt;
   }
 
   private resolveSessionCliContext(session: SessionRecord): {
@@ -596,14 +588,19 @@ export class Dispatcher {
       return String(batch[0].event.payload.prompt ?? "");
     }
 
-    const reasons = batch.map((d) => d.event?.payload.reason ?? d.event?.payload.prompt ?? d.event?.type);
-    return this.wakeMessage(session, reasons.join(", "));
+    const prompts = batch.flatMap(({ event }) =>
+      event?.type === "session.resume" && typeof event.payload.prompt === "string"
+        ? [event.payload.prompt]
+        : [],
+    );
+    if (!batch.some((d) => d.event?.type === "workspace.wake"))
+      return prompts.length ? prompts.join("\n") : this.resumeMessage(session);
+    const { context } = this.resolveSessionCliContext(session);
+    return [`[nest] wake: environment changed (${session.id} ${context})`, ...prompts].join("\n");
   }
 
-  private wakeMessage(session: SessionRecord, reason: string) {
-    const { command, context } = this.resolveSessionCliContext(session);
-    const sync = command.startsWith("'") ? `${command} sync` : `'${command} sync'`;
-    return `[nest] wake: ${reason} | run ${sync} to update work/.nest/horizon and work/.nest/peers/ (${session.id} ${context})`;
+  private resumeMessage(s: SessionRecord) {
+    return `[nest] session resumed (${s.id} ${this.resolveSessionCliContext(s).context})`;
   }
 
   private checkForkLimit(g: GroupRecord) {
@@ -618,33 +615,28 @@ export class Dispatcher {
 
   async forkSession(id: string, source = "self") {
     const s = this.store.session(id);
-    if (!s.emit_seq) throw new HttpError(409, "Emit your initial work/ snapshot before forking");
-    if (s.last_fork_emit_seq >= s.emit_seq) throw new HttpError(409, "Only one fork per emit");
     const g = this.store.getGroup(s.group_id)!;
-    const parent =
-      source === "clean" ? null : source === "self" ? s.latest_trace_id : this.store.slot(id, source).trace_id;
-    const seed = parent ? this.store.trace(parent).tree_hash : g.seed_work_tree_hash;
     this.checkForkLimit(g);
-    this.store.db.query("UPDATE sessions SET last_fork_emit_seq=emit_seq WHERE id=?").run(id);
-    try {
-      await this.spawnSession(
-        {
-          group_id: g.id,
-          host: s.host,
-          harness: s.harness,
-          environment: s.environment,
-          model: s.model ?? undefined,
-        },
-        { kind: "session", sessionId: id, trustTier: s.trust_tier },
-        { seed, parent },
-      );
-      return { forked: true, source };
-    } catch (err) {
-      this.store.db
-        .query("UPDATE sessions SET last_fork_emit_seq=? WHERE id=? AND last_fork_emit_seq=?")
-        .run(s.last_fork_emit_seq, id, s.emit_seq);
-      throw err;
-    }
+    const t = source === "clean" || source === "self" ? null : this.store.workspaceTrace(id, source);
+    const parent = source === "clean" ? null : (t?.id ?? s.latest_trace_id ?? s.seed_trace_id);
+    const seed =
+      source === "clean"
+        ? g.seed_work_tree_hash
+        : (t?.tree_hash ??
+          (s.latest_trace_id ? this.store.trace(s.latest_trace_id).tree_hash : s.seed_tree_hash));
+    await this.spawnSession(
+      {
+        group_id: g.id,
+        host: s.host,
+        harness: s.harness,
+        environment: s.environment,
+        model: s.model ?? undefined,
+      },
+      { kind: "session", sessionId: id, trustTier: s.trust_tier },
+      { seed, parent },
+    );
+    if (t) this.store.pullWorkspace(id, t.id);
+    return { forked: true, source };
   }
 
   async spawnSession(
@@ -758,21 +750,6 @@ export class Dispatcher {
     if (targetGroup.stopped) {
       throw new HttpError(429, `Group "${groupId}" is stopped`);
     }
-    if (targetGroup.session_cap != null && targetGroup.session_cap > 0) {
-      let active = this.store.countActiveRexSessions(groupId);
-      if (active >= targetGroup.session_cap) {
-        await this.hibernateOneIdlePeer(groupId, `hibernated (LRU idle) to free slot for ${id}`);
-        active = this.store.countActiveRexSessions(groupId);
-      }
-      if (active >= targetGroup.session_cap) {
-        throw new HttpError(
-          429,
-          `Group "${groupId}" reached session cap (${active}/${targetGroup.session_cap}) with no hibernatable idle peers yet`,
-        );
-      }
-    }
-
-    if (fork) this.checkForkLimit(targetGroup);
     const requestedTier = req.trust_tier || (principal.trustTier === "untrusted" ? "untrusted" : "standard");
     const effectiveTier =
       principal.trustTier === "untrusted"
@@ -788,145 +765,171 @@ export class Dispatcher {
       throw new HttpError(503, "Rex is not available. Start Rex to spawn managed agents.");
     }
 
-    const seed = fork?.seed ?? targetGroup.seed_work_tree_hash;
-    if (local) {
-      const input = join(root, "input");
-      if (existsSync(input) || existsSync(defaultCwd)) throw new HttpError(409, "Workspace already exists");
-      directory(root);
-      materialize(input, this.store.cas.tree(targetGroup.input_tree_hash), (h) => this.store.cas.read(h));
-      materialize(defaultCwd, this.store.cas.tree(seed), (h) => this.store.cas.read(h), false);
-      directory(join(defaultCwd, ".nest", "peers"));
-      const managed = join(defaultCwd, ".nest");
-      writeFileSync(join(managed, "horizon"), "");
-      writeFileSync(
-        join(managed, "state.json"),
-        JSON.stringify({
-          session_id: id,
-          group_id: groupId,
-          parent_trace_id: fork?.parent ?? null,
-          seq: 0,
-          input_tree_hash: targetGroup.input_tree_hash,
-          slots: [],
-        }),
-      );
-      if (hostName !== "local" || environment !== "local")
-        harnessCfg = {
-          ...harnessCfg,
-          env: { ...harnessCfg.env, NEST_INPUT_DIR: input, NEST_WORK_DIR: defaultCwd },
-        };
-    }
-    const { session, token } = this.store.registerSession({
-      seed_tree_hash: seed,
-      seed_trace_id: fork?.parent,
-      id,
-      group_id: groupId,
-      host: hostCfg.name,
-      environment,
-      harness: harnessCfg.name,
-      provider: harnessCfg.provider ?? null,
-      mode: "managed",
-      transport: "rex",
-      cwd: defaultCwd,
-      model: req.model ?? null,
-      description: req.description !== undefined ? req.description.trim() : "",
-      state: "idle",
-      trust_tier: effectiveTier,
-      created_by: creator,
-      issue_token: true,
-      create_only: true,
-    });
-
-    if (token) saveSessionToken(this.paths, session.id, token);
-    const cliCtx = this.resolveSessionCliContext(session);
-    const hostFlag = hostCfg.name !== "local" ? ` host=${hostCfg.name}` : "";
-    const envFlag = environment !== "local" ? ` env=${environment}` : "";
-    const claimInfo =
-      isNonLocalEnv && cliCtx.callbackReachable
-        ? this.store.createSessionClaim(session.id, { envSecret: envCfg.env_secret })
-        : null;
-    const claimFlag = claimInfo ? ` claim=${claimInfo.code}` : "";
-    const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag} ${cliCtx.context}${claimFlag}`;
-    const briefPart = targetGroup.brief
-      ? ` | Shared objective: ${targetGroup.brief.replace(/[\r\n]+/g, " ").trim()}`
-      : "";
-    const bootstrapPart =
-      isNonLocalEnv && claimInfo && cliCtx.nestUrl
-        ? `Bootstrap: curl -fsSL '${cliCtx.nestUrl.replace(/\/+$/, "")}/cli/bootstrap?url=${encodeURIComponent(cliCtx.nestUrl)}' | sh -s -- ${claimInfo.code} | `
-        : "";
-    const help = `Workspace: input/ (read-only problem & tools), work/ (your mutable workspace), work/.nest/peers/ (read-only snapshots of up to ${targetGroup.aperture_k} peer workspaces + .diff, unlocked after your first '${cliCtx.command} emit') | Primitives: ${cliCtx.command} emit (snapshot work/) · ${cliCtx.command} sync (refresh work/.nest/peers/ and work/.nest/horizon) · ${cliCtx.command} pin <slot> / ${cliCtx.command} unpin <slot> · ${cliCtx.command} fork [self|<slot>|--clean] (spawn equal peer from snapshot, no prompt). Finish turn to rest at zero compute; resting sessions wake automatically when a pinned slot updates or an unseen peer lineage rotates into encounter.`;
-    const fullPrompt =
-      factualHeader +
-      briefPart +
-      " | " +
-      bootstrapPart +
-      help +
-      (!fork && req.prompt ? " | Entry context: " + req.prompt.trim() : "");
-    const signal = this.beginOperation(session.id);
-    try {
-      const warnings: string[] = [];
-      const spawnRes = this.customHandler?.spawn
-        ? await this.customHandler.spawn(session, fullPrompt)
-        : await this.rex.spawn(session, harnessCfg, fullPrompt, {
-            signal,
-            onWarning: (message) => warnings.push(message),
-            rexSessionLabel: req.rex_session,
-            mode: "start",
-            token,
-          });
-
-      signal.throwIfAborted();
-      if (this.store.getSession(session.id)?.state === "stopped") {
-        throw new HttpError(409, "Session closed during launch");
-      }
-      const updated = this.store.updateSession(
-        session.id,
-        {
-          ...(spawnRes.native_id ? { native_id: spawnRes.native_id } : {}),
-          ...(spawnRes.rex_session_id ? { rex_session_id: spawnRes.rex_session_id } : {}),
-          ...(spawnRes.rex_block_id ? { rex_block_id: spawnRes.rex_block_id } : {}),
-          state: spawnRes.state,
-          blocked_kind: spawnRes.state === "blocked" ? (spawnRes.blocked_kind ?? "other") : null,
-          state_reason: spawnRes.blocked_reason ?? null,
-        },
-        creator,
-      );
-
-      if (spawnRes.state === "blocked" && spawnRes.submitted === false) {
-        this.store.emitTargetedEvent({
-          type: "session.init",
-          source: creator,
-          source_trust_tier: principal.trustTier,
-          target_session: session.id,
-          payload: { prompt: fullPrompt, reason: spawnRes.blocked_reason ?? "blocked on startup" },
-        });
-      }
-
-      return {
-        session: updated,
-        token: token!,
-        callback_reachable: cliCtx.callbackReachable,
-        ...(cliCtx.callbackNote ? { callback_note: cliCtx.callbackNote } : {}),
-        ...(warnings.length ? { warnings } : {}),
-        ...(claimInfo ? { claim_expires_at: claimInfo.expires_at } : {}),
-        ...(spawnRes.blocked_reason ? { blocked_reason: spawnRes.blocked_reason } : {}),
+    if (local && (hostName !== "local" || environment !== "local"))
+      harnessCfg = {
+        ...harnessCfg,
+        env: { ...harnessCfg.env, NEST_INPUT_DIR: join(root, "input"), NEST_WORK_DIR: defaultCwd },
       };
-    } catch (err) {
+    const seed = fork?.seed ?? targetGroup.seed_work_tree_hash;
+    if (this.busySessions.has(id)) throw new HttpError(409, "Session launch in progress");
+    const signal = this.beginOperation(id);
+    try {
+      const register = async () => {
+        signal.throwIfAborted();
+        if (targetGroup.session_cap != null && targetGroup.session_cap > 0) {
+          let active = this.store.countActiveRexSessions(groupId);
+          if (active >= targetGroup.session_cap) {
+            await this.hibernateOneIdlePeer(groupId, `hibernated (LRU idle) to free capacity for ${id}`);
+            active = this.store.countActiveRexSessions(groupId);
+          }
+          if (active >= targetGroup.session_cap) {
+            throw new HttpError(
+              429,
+              `Group "${groupId}" reached session cap (${active}/${targetGroup.session_cap}) with no hibernatable idle peers yet`,
+            );
+          }
+        }
+
+        if (fork) this.checkForkLimit(targetGroup);
+        signal.throwIfAborted();
+        if (this.store.getGroup(groupId)?.stopped) throw new HttpError(429, "Group stopped during launch");
+        if (local) {
+          const input = join(root, "input");
+          if (existsSync(input) || existsSync(defaultCwd))
+            throw new HttpError(409, "Workspace already exists");
+          directory(root);
+          materialize(input, this.store.cas.tree(targetGroup.input_tree_hash), (h) => this.store.cas.read(h));
+          materialize(defaultCwd, this.store.cas.tree(seed), (h) => this.store.cas.read(h), false);
+          const managed = join(defaultCwd, ".nest");
+          directory(managed);
+          writeFileSync(
+            join(managed, "state.json"),
+            JSON.stringify({
+              session_id: id,
+              group_id: groupId,
+              parent_trace_id: fork?.parent ?? null,
+              seq: 0,
+              input_tree_hash: targetGroup.input_tree_hash,
+            }),
+          );
+        }
+        return this.store.registerSession({
+          seed_tree_hash: seed,
+          seed_trace_id: fork?.parent,
+          id,
+          group_id: groupId,
+          host: hostCfg.name,
+          environment,
+          harness: harnessCfg.name,
+          provider: harnessCfg.provider ?? null,
+          mode: "managed",
+          transport: "rex",
+          cwd: defaultCwd,
+          model: req.model ?? null,
+          description: req.description !== undefined ? req.description.trim() : "",
+          state: "idle",
+          trust_tier: effectiveTier,
+          created_by: creator,
+          issue_token: true,
+          create_only: true,
+        });
+      };
+      const { session, token } = targetGroup.session_cap
+        ? await this.withCapLock(register)
+        : await register();
       signal.throwIfAborted();
-      const current = this.store.getSession(session.id);
-      if (current && current.state !== "retired" && current.state !== "stopped") {
-        this.store.updateSession(
+
+      if (token) saveSessionToken(this.paths, session.id, token);
+      const cliCtx = this.resolveSessionCliContext(session);
+      const hostFlag = hostCfg.name !== "local" ? ` host=${hostCfg.name}` : "";
+      const envFlag = environment !== "local" ? ` env=${environment}` : "";
+      const claimInfo =
+        isNonLocalEnv && cliCtx.callbackReachable
+          ? this.store.createSessionClaim(session.id, { envSecret: envCfg.env_secret })
+          : null;
+      const claimFlag = claimInfo ? ` claim=${claimInfo.code}` : "";
+      const factualHeader = `[nest session] id=${session.id} group=${session.group_id}${hostFlag}${envFlag} ${cliCtx.context}${claimFlag}`;
+      const briefPart = targetGroup.brief
+        ? ` | Shared objective: ${targetGroup.brief.replace(/[\r\n]+/g, " ").trim()}`
+        : "";
+      const bootstrapPart =
+        isNonLocalEnv && claimInfo && cliCtx.nestUrl
+          ? `Bootstrap: curl -fsSL '${cliCtx.nestUrl.replace(/\/+$/, "")}/cli/bootstrap?url=${encodeURIComponent(cliCtx.nestUrl)}' | sh -s -- ${claimInfo.code} | `
+          : "";
+      const help = `Workspace: input/ (read-only), work/ (private). Use ${cliCtx.command} emit to publish a snapshot, ${cliCtx.command} log to inspect history, search to find files, diff to compare, pull t<ID> to read under .nest/traces/, or fork [self|t<ID>|--clean] to start a peer. Resting sessions can wake on unseen peer changes.`;
+      const fullPrompt =
+        factualHeader +
+        briefPart +
+        " | " +
+        bootstrapPart +
+        help +
+        (!fork && req.prompt ? " | Entry context: " + req.prompt.trim() : "");
+      try {
+        const warnings: string[] = [];
+        const spawnRes = this.customHandler?.spawn
+          ? await this.customHandler.spawn(session, fullPrompt)
+          : await this.rex.spawn(session, harnessCfg, fullPrompt, {
+              signal,
+              onWarning: (message) => warnings.push(message),
+              rexSessionLabel: req.rex_session,
+              mode: "start",
+              token,
+            });
+
+        signal.throwIfAborted();
+        if (this.store.getSession(session.id)?.state === "stopped") {
+          throw new HttpError(409, "Session closed during launch");
+        }
+        const updated = this.store.updateSession(
           session.id,
           {
-            state: this.stateAfterFailedLaunch(current, err),
-            state_reason: err instanceof UncertainSubmitError ? err.message : "Spawn failed",
+            ...(spawnRes.native_id ? { native_id: spawnRes.native_id } : {}),
+            ...(spawnRes.rex_session_id ? { rex_session_id: spawnRes.rex_session_id } : {}),
+            ...(spawnRes.rex_block_id ? { rex_block_id: spawnRes.rex_block_id } : {}),
+            state: spawnRes.state,
+            blocked_kind: spawnRes.state === "blocked" ? (spawnRes.blocked_kind ?? "other") : null,
+            state_reason: spawnRes.blocked_reason ?? null,
           },
-          "system",
+          creator,
         );
+
+        if (spawnRes.state === "blocked" && spawnRes.submitted === false) {
+          this.store.emitTargetedEvent({
+            type: "session.init",
+            source: creator,
+            source_trust_tier: principal.trustTier,
+            target_session: session.id,
+            payload: { prompt: fullPrompt, reason: spawnRes.blocked_reason ?? "blocked on startup" },
+          });
+        }
+
+        return {
+          session: updated,
+          token: token!,
+          callback_reachable: cliCtx.callbackReachable,
+          ...(cliCtx.callbackNote ? { callback_note: cliCtx.callbackNote } : {}),
+          ...(warnings.length ? { warnings } : {}),
+          ...(claimInfo ? { claim_expires_at: claimInfo.expires_at } : {}),
+          ...(spawnRes.blocked_reason ? { blocked_reason: spawnRes.blocked_reason } : {}),
+        };
+      } catch (err) {
+        signal.throwIfAborted();
+        const current = this.store.getSession(session.id);
+        if (current && current.state !== "retired" && current.state !== "stopped") {
+          this.store.updateSession(
+            session.id,
+            {
+              state: this.stateAfterFailedLaunch(current, err),
+              state_reason: err instanceof UncertainSubmitError ? err.message : "Spawn failed",
+            },
+            "system",
+          );
+        }
+        const detail = err instanceof Error ? err.message : String(err);
+        throw err instanceof HttpError ? err : new HttpError(502, `Spawn failed: ${detail}`);
       }
-      const detail = err instanceof Error ? err.message : String(err);
-      throw err instanceof HttpError ? err : new HttpError(502, `Spawn failed: ${detail}`);
     } finally {
-      this.busySessions.delete(session.id);
+      this.busySessions.delete(id);
       this.scheduleDrain();
     }
   }
@@ -973,17 +976,6 @@ export class Dispatcher {
       return { session: this.store.updateSession(s.id, { state: "idle" }, principal.sessionId || "human") };
     }
 
-    if (s.state === "stopped" && g.session_cap != null && g.session_cap > 0) {
-      let active = this.store.countActiveRexSessions(s.group_id);
-      if (active >= g.session_cap) {
-        await this.hibernateOneIdlePeer(s.group_id, `hibernated (LRU idle) to resume ${s.id}`, [s.id]);
-        active = this.store.countActiveRexSessions(s.group_id);
-      }
-      if (active >= g.session_cap && principal.kind === "admin") {
-        throw new HttpError(429, `Group "${s.group_id}" reached session cap (${active}/${g.session_cap})`);
-      }
-    }
-
     const quota = s.state === "blocked" && s.blocked_kind === "quota";
     if (
       quota &&
@@ -1008,20 +1000,41 @@ export class Dispatcher {
       return { session: this.store.getSession(s.id)!, queued: true };
     }
 
-    const msg = prompt || this.wakeMessage(s, "session.resume(from=human)");
+    const msg = prompt || this.resumeMessage(s);
 
-    this.store.endWakeTurn(s.id);
     const signal = this.beginOperation(s.id);
     let res: DeliverResult;
     try {
-      if (this.customHandler) {
-        if (s.state === "stopped") {
-          this.store.updateSession(s.id, { state: "idle", stop_outcome: null, state_reason: null }, "human");
+      const deliver = async () => {
+        signal.throwIfAborted();
+        if (s.state === "stopped" && g.session_cap != null && g.session_cap > 0) {
+          let active = this.store.countActiveRexSessions(s.group_id);
+          if (active >= g.session_cap) {
+            await this.hibernateOneIdlePeer(s.group_id, `hibernated (LRU idle) to resume ${s.id}`, [s.id]);
+            active = this.store.countActiveRexSessions(s.group_id);
+          }
+          if (active >= g.session_cap && principal.kind === "admin") {
+            throw new HttpError(
+              429,
+              `Group "${s.group_id}" reached session cap (${active}/${g.session_cap})`,
+            );
+          }
         }
-        res = await this.customHandler.deliver(this.store.getSession(s.id)!, msg, []);
-      } else {
-        res = await this.rex.deliver(s, msg, quota, signal, true);
-      }
+
+        if (this.customHandler) {
+          if (s.state === "stopped") {
+            this.store.updateSession(
+              s.id,
+              { state: "idle", stop_outcome: null, state_reason: null },
+              "human",
+            );
+          }
+          return this.customHandler.deliver(this.store.getSession(s.id)!, msg, []);
+        } else {
+          return this.rex.deliver(s, msg, quota, signal, true);
+        }
+      };
+      res = s.state === "stopped" && g.session_cap ? await this.withCapLock(deliver) : await deliver();
     } finally {
       this.busySessions.delete(s.id);
       this.scheduleDrain();
@@ -1068,24 +1081,26 @@ export class Dispatcher {
     this.abortGroupOperations(sessions);
     const stopResults: SessionStopResult[] = [];
 
-    const outcomes = await Promise.all(sessions.map(async (s) => {
-      let outcome: StopOutcomeKind = "stopped";
-      let errMsg: string | undefined;
+    const outcomes = await Promise.all(
+      sessions.map(async (s) => {
+        let outcome: StopOutcomeKind = "stopped";
+        let errMsg: string | undefined;
 
-      if (this.customHandler?.stop) {
-        const res = await this.customHandler.stop(s);
-        if (res && res.ok === false) {
-          outcome = "stop_failed";
-          errMsg = res.error || "custom stop failed";
+        if (this.customHandler?.stop) {
+          const res = await this.customHandler.stop(s);
+          if (res && res.ok === false) {
+            outcome = "stop_failed";
+            errMsg = res.error || "custom stop failed";
+          }
+        } else if (s.transport === "rex") {
+          const res = await this.rex.stopSession(s, opts);
+          outcome = res.outcome;
+          errMsg = res.error;
         }
-      } else if (s.transport === "rex") {
-        const res = await this.rex.stopSession(s, opts);
-        outcome = res.outcome;
-        errMsg = res.error;
-      }
 
-      return { s, outcome, errMsg };
-    }));
+        return { s, outcome, errMsg };
+      }),
+    );
 
     for (const { s, outcome, errMsg } of outcomes) {
       if (s.mode !== "managed") continue;
@@ -1153,7 +1168,9 @@ export class Dispatcher {
     }
 
     const reasons = (kind: "stop_unconfirmed" | "status_unavailable") =>
-      stopResults.flatMap((r) => (r.outcome === kind ? [{ session_id: r.session_id, reason: r.reason }] : []));
+      stopResults.flatMap((r) =>
+        r.outcome === kind ? [{ session_id: r.session_id, reason: r.reason }] : [],
+      );
     return {
       ...groupStop,
       stopped_sessions: stopResults.filter((r) => r.outcome === "stopped").map((r) => r.session_id),
@@ -1234,9 +1251,9 @@ export class Dispatcher {
     };
   }
 
-  syncAll(opts?: { host?: string; importRex?: boolean; groupId?: string }) {
+  refreshAll(opts?: { host?: string; importRex?: boolean; groupId?: string }) {
     return {
-      rex: this.rex.syncLiveBlocks({
+      rex: this.rex.refreshLiveBlocks({
         host: opts?.host,
         importNew: opts?.importRex !== false,
         groupId: opts?.groupId,

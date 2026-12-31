@@ -1,4 +1,4 @@
-import { genesis } from "./workspace.ts";
+import { workspaceDefaults } from "./workspace.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -52,7 +52,7 @@ function makeDummySession(overrides: Partial<SessionRecord>): SessionRecord {
     stop_outcome: null,
     trust_tier: "standard",
     created_by: "human",
-    ...genesis,
+    ...workspaceDefaults,
     last_activity_at: now,
     created_at: now,
     updated_at: now,
@@ -435,7 +435,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       expect(runner.sentInputs[0].text).toContain("url=https://nest.example.ts.net:8445");
       expect(runner.sentInputs[0].text).toContain("cli='/tmp/nest'");
       expect(runner.sentInputs[0].text).toContain("/tmp/nest emit");
-      expect(runner.sentInputs[0].text).toContain("/tmp/nest sync");
+      expect(runner.sentInputs[0].text).toContain("/tmp/nest log");
 
       // 4. Stopping a cloud session BEFORE native_id is captured -> resume MUST return HTTP 409 resume_unavailable (NEVER --last!)
       const stopResp = await fetch(`${baseUrl}/api/groups/g-cloud/stop`, {
@@ -495,7 +495,7 @@ describe("Phase 5 — Environments, Codex Cloud & Host/Harness/Environment Separ
       const resumeMsg = runner.sentInputs[runner.sentInputs.length - 1].text;
       expect(resumeMsg).toContain("url=https://nest.example.ts.net:8445");
       expect(resumeMsg).toContain("cli='/tmp/nest'");
-      expect(resumeMsg).toContain("run '/tmp/nest sync'");
+      expect(resumeMsg).toContain("[nest] session resumed");
     } finally {
       srv.stop(true);
       dispatcher.stop();

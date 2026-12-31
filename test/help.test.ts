@@ -4,16 +4,18 @@ test("portable CLI help covers workspace and operator commands", () => {
   const result = Bun.spawnSync(["bun", join(import.meta.dir, "../src/cli.ts"), "help"]);
   expect(result.exitCode).toBe(0);
   for (const command of [
-    "sync",
+    "log",
+    "diff",
     "emit",
-    "pin",
+    "pull",
+    "search",
     "fork",
     "harvest",
     "dag",
     "spawn",
     "group seed",
     "--max-forks",
-    "--aperture",
+    "--unaccessed",
   ])
     expect(result.stdout.toString()).toContain(command);
 });

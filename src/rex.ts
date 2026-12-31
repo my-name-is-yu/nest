@@ -234,7 +234,7 @@ export class RexRuntime {
       preUpdatedAt: string | null;
     }
   >();
-  private unconfirmedWakeBlocks = new Set<string>();
+
   private blockStatusEpoch = new Map<string, number>();
   private pendingCloudHistory = new Map<
     string,
@@ -627,7 +627,7 @@ export class RexRuntime {
   /** Reconcile Rex sessions & watchers when a host reconnects (e.g. after MacBook sleep). */
   reconcileHost(hostName: string): void {
     const key = hostName.trim().toLowerCase() || "local";
-    this.syncLiveBlocks({ host: key, importNew: false });
+    this.refreshLiveBlocks({ host: key, importNew: false });
     this.startGlobalEventStream(key);
     for (const s of this.store.listSessions({ host: key })) {
       if (s.rex_session_id && s.state !== "retired") {
@@ -876,11 +876,8 @@ export class RexRuntime {
 
         const mapped = this.mapOscState(rawSt);
         if (mapped) {
-          if (this.unconfirmedWakeBlocks.has(blockId)) {
-            if ((rawSt === "idle" || rawSt === "done") && rsid && this.store.inWakeTurn(session.id) &&
-                this.getBlockProgramStatus(rsid, blockId, sessHost).state === "working") return;
-            this.unconfirmedWakeBlocks.delete(blockId);
-          }
+          if (mapped==="idle" && prev==="working" && rsid && this.store.inWakeTurn(session.id) &&
+              this.getBlockProgramStatus(rsid,blockId,sessHost).state==="working") return;
           if (mapped === "blocked") {
             this.clearIdleDebounce(blockId);
             this.confirmPendingCloudDelivery(blockId);
@@ -1878,68 +1875,6 @@ export class RexRuntime {
     return { submitted: true, rex_session_id: sessionId, rex_block_id: blockId, state: "unknown" };
   }
 
-  canWake(s: SessionRecord): boolean {
-    return this.inspectWakeTarget(s) !== null;
-  }
-
-  private inspectWakeTarget(s: SessionRecord) {
-    if (!this.available || !s.rex_session_id || !s.rex_block_id || !this.resolveHostStrict(s.host)) return null;
-    if (!this.getBlockProcess(s.rex_session_id, s.rex_block_id, s.host).alive) return null;
-    const st = this.getBlockProgramStatus(s.rex_session_id, s.rex_block_id, s.host);
-    const cfg = this.harnesses.get(s.harness);
-    if (st.status !== "ok" || (this.harnesses.isCodex(s.harness) && !st.state)) return null;
-    // A late OSC event must not let us wake a different worker during work or human approval.
-    if (st.state === "working" || st.state === "blocked") {
-      this.cb.onStateChange(s.id, st.state, "rex_osc7501", st.state === "blocked" ? {
-        blockedKind: this.classifyBlockedKind(st.kind, st.msg, cfg), stateReason: st.msg,
-      } : undefined);
-      return null;
-    }
-    if (st.rawState && !["done", "idle"].includes(st.rawState)) return null;
-    if (!st.rawState && Date.now() - (this.lastSentAt.get(s.id) ?? 0) < (cfg?.send_cooldown_ms ?? 2500)) return null;
-    const tail = this.captureTail(s.rex_session_id, s.rex_block_id, 25, s.host);
-    const blocked = this.matchBlockedPattern(tail, cfg);
-    if (blocked) {
-      const kind = this.classifyBlockedKind(null, blocked, cfg);
-      if (kind === "permission" || kind === "auth" || kind === "question") {
-        this.cb.onStateChange(s.id, "blocked", "rex_capture", { blockedKind: kind, stateReason: blocked });
-      }
-      return null;
-    }
-    if (s.mode === "attached" && (!tail || this.isPromptInputNonEmpty(tail, cfg))) return null;
-    return st;
-  }
-
-  tryWake(
-    s: SessionRecord,
-    prompt: string,
-    epoch: number,
-    isStillValid?: (s: SessionRecord) => boolean,
-  ): DeliverResult | { status: "unsent" } {
-    const status = this.inspectWakeTarget(s);
-    if (!status) return { status: "unsent" };
-    const sid = s.rex_session_id!, bid = s.rex_block_id!;
-    const key = this.harnesses.get(s.harness)?.submit_key ?? "enter";
-    const submit = key === "enter" || key === "ctrl+m" ? "\r" : key === "ctrl+j" ? "\n" : null;
-    if (!submit) return { status: "unsent" };
-    const bracketed = this.bracketedPasteMode(s.host, sid, bid);
-    if (bracketed === null) return { status: "unsent" };
-    this.watchSession(sid, s.host);
-    const valid = isStillValid ? isStillValid(s) : this.store.wakeIsCurrent(s, epoch);
-    if (!valid) return { status: "unsent" };
-    // Paste and submit in a single terminal write. Never clear or edit the user's input.
-    const input = (bracketed ? "\x1b[200~" + prompt + "\x1b[201~" : prompt) + submit;
-    const sent = this.execHost(s.host, ["send", "-s", sid, "-b", bid], { input, timeout: 5000 });
-    if (sent.status !== 0) {
-      this.cb.onStateChange(s.id, "unknown", "rex_wake");
-      return { status: "failed", uncertain: true, reason: "Wake write unconfirmed" };
-    }
-    this.lastSentAt.set(s.id, Date.now());
-    if (status.rawState) this.unconfirmedWakeBlocks.add(bid);
-    this.cb.onStateChange(s.id, status.rawState ? "working" : "unknown", "rex_wake");
-    return { status: "delivered" };
-  }
-
   async deliver(
     session: SessionRecord,
     line: string,
@@ -2656,7 +2591,7 @@ export class RexRuntime {
     return reports;
   }
 
-  syncLiveBlocks(opts?: { host?: string; importNew?: boolean; groupId?: string }): {
+  refreshLiveBlocks(opts?: { host?: string; importNew?: boolean; groupId?: string }): {
     synced: number;
     imported: string[];
     offline_hosts: string[];

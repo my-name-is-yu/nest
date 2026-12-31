@@ -1,6 +1,17 @@
+import { RE2JS } from "re2js";
 import type { SkippedFile } from "./types.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, renameSync, chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  renameSync,
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join, dirname, resolve } from "node:path";
 import { structuredPatch } from "diff";
 
@@ -33,7 +44,9 @@ export function digest(h: string) {
   return h;
 }
 function hardFileLimit() {
-  return Number(process.env.NEST_HARD_MAX_FILE_BYTES || Math.max(8 << 20, Number(process.env.NEST_MAX_FILE_BYTES || 0)));
+  return Number(
+    process.env.NEST_HARD_MAX_FILE_BYTES || Math.max(8 << 20, Number(process.env.NEST_MAX_FILE_BYTES || 0)),
+  );
 }
 export function safePath(path: string) {
   if (typeof path !== "string" || /^[a-z]:/i.test(path) || /[\\\x00-\x1f]/.test(path)) return false;
@@ -46,7 +59,8 @@ function cap(path: string, size: number, total: number, count: number) {
     ["TREE_BYTES", total, 32 << 20],
     ["TREE_FILES", count, 512],
   ] as const)
-    if (n > (key === "FILE_BYTES" ? limit : Number(process.env["NEST_MAX_" + key] || limit))) throw Error(path + " exceeds NEST_MAX_" + key);
+    if (n > (key === "FILE_BYTES" ? limit : Number(process.env["NEST_MAX_" + key] || limit)))
+      throw Error(path + " exceeds NEST_MAX_" + key);
 }
 export function canonical(entries: CasTreeEntry[]) {
   let total = 0;
@@ -110,7 +124,7 @@ export function snapshot(root: string, opts?: { autoSkip?: boolean }) {
       skipped.push({ path, size, reason });
       total -= size;
     }
-    skipped.sort((a, b) => a.path < b.path ? -1 : 1);
+    skipped.sort((a, b) => (a.path < b.path ? -1 : 1));
   }
   for (const file of files) {
     const buf = readFileSync(join(root, file.path));
@@ -200,8 +214,8 @@ export function materialize(root: string, entries: CasTreeEntry[], read: (h: str
   }
   if (ro) for (const d of dirs) chmodSync(d, 0o555);
 }
-function text(buf: Buffer, max: number) {
-  if (buf.length > max || buf.subarray(0, 8192).includes(0)) return null;
+export function text(buf: Buffer, max: number) {
+  if (buf.length > max || buf.includes(0)) return null;
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(buf);
   } catch {
@@ -209,46 +223,43 @@ function text(buf: Buffer, max: number) {
   }
 }
 const index = (t: CasTreeEntry[]) => new Map(t.map((e) => [e.path, e]));
-export function minhash(tree: CasTreeEntry[], base: CasTreeEntry[], cas: Cas) {
-  const old = index(base),
-    features = new Set<string>();
-  for (const e of tree) {
-    const same = old.get(e.path)?.sha256 === e.sha256;
-    old.delete(e.path);
-    if (same) continue;
-    const str = text(cas.read(e.sha256), 512 << 10);
-    if (str === null) {
-      features.add("B:" + e.sha256);
-      continue;
+// Cache only the most recent filter. A scan normally uses one glob for every entry.
+let lastGlob: { pattern: string; regex: RE2JS } | undefined;
+export function matchPath(filePath: string, filter: string, ignoreCase = false) {
+  const path = ignoreCase ? filePath.toLowerCase() : filePath;
+  const pattern = (ignoreCase ? filter.toLowerCase() : filter).replace(/\/+$/, "");
+  if (!/[*?[]/.test(pattern)) return path === pattern || path.startsWith(pattern + "/");
+  if (lastGlob?.pattern !== pattern) {
+    let source = "^";
+    for (let i = 0; i < pattern.length; i++) {
+      const c = pattern[i];
+      if (pattern.startsWith("**/", i)) {
+        source += "(?:.*/)?";
+        i += 2;
+      } else if (pattern.startsWith("**", i)) {
+        source += ".*";
+        i++;
+      } else if (c === "*") source += "[^/]*";
+      else if (c === "?") source += "[^/]";
+      else if (c === "[" && pattern.indexOf("]", i + 1) > i + 1) {
+        const end = pattern.indexOf("]", i + 1);
+        source += "[" + pattern.slice(i + 1, end).replace(/^!/, "^") + "]";
+        i = end;
+      } else source += /[.\\+^$|(){}[\]]/.test(c) ? "\\" + c : c;
     }
-    const lines = str
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => l && (l.length >= 4 || !/^(#|\/\/)/.test(l)));
-    if (lines.length < 3) features.add("F:" + e.sha256);
-    lines.forEach((l, i) => {
-      features.add("L:" + l);
-      if (i) features.add("L:" + lines[i - 1] + "\n" + l);
-    });
+    try {
+      lastGlob = { pattern, regex: RE2JS.compile(source + "$") };
+    } catch {
+      return false;
+    }
   }
-  for (const p of old.keys()) features.add("D:" + p);
-  if (!features.size) features.add("TREE:" + sha256(JSON.stringify(canonical(tree))));
-  const sig = Array<number>(64).fill(0xffffffff);
-  // Eight disjoint uint32 words per seeded SHA-256 digest.
-  for (const f of features)
-    for (let i = 0; i < 64; i += 8) {
-      const hash = createHash("sha256")
-        .update(i + ":" + f)
-        .digest();
-      for (let j = 0; j < 8; j++) sig[i + j] = Math.min(sig[i + j], hash.readUInt32LE(j * 4));
-    }
-  return sig;
+  return lastGlob.regex.test(path);
 }
-export function similarity(a: number[], b: number[]) {
-  return a.filter((v, i) => v === b[i]).length / 64;
+export function filterTree(tree: CasTreeEntry[], path?: string) {
+  return path ? tree.filter((e) => matchPath(e.path, path)) : tree;
 }
 
-export function diffSummary(before: CasTreeEntry[], after: CasTreeEntry[], cas: Cas, slot = "slot-0") {
+export function diffSummary(before: CasTreeEntry[], after: CasTreeEntry[], cas: { read(h: string): Buffer }) {
   const a = index(before),
     b = index(after),
     stats: string[] = [],
@@ -270,7 +281,8 @@ export function diffSummary(before: CasTreeEntry[], after: CasTreeEntry[], cas: 
       lines.push(`Binary/large file ${p} (${x?.size ?? 0}B -> ${y?.size ?? 0}B)`);
       stats.push(lines[0]);
     } else {
-      if (x?.mode !== y?.mode) lines.push(`mode ${x?.mode.toString(8) ?? "-"} -> ${y?.mode.toString(8) ?? "-"}`);
+      if (x?.mode !== y?.mode)
+        lines.push(`mode ${x?.mode.toString(8) ?? "-"} -> ${y?.mode.toString(8) ?? "-"}`);
       lines.push("--- a/" + p, "+++ b/" + p);
       const patch = structuredPatch("a/" + p, "b/" + p, from, to, "", "", { context: 3 });
       for (const h of patch.hunks) {
@@ -297,9 +309,6 @@ export function diffSummary(before: CasTreeEntry[], after: CasTreeEntry[], cas: 
       output.push(l);
     }
   }
-  if (truncated) output.push(`... (diff truncated; inspect full raw files in .nest/peers/${slot}/)`);
+  if (truncated) output.push(`... (diff truncated)`);
   return { diff: output.join("\n") + "\n", stat: stats.join("\n"), files: stats.length, added, removed };
 }
-export const renderTreeDiff = (a: CasTreeEntry[], b: CasTreeEntry[], cas: Cas, opts?: { slot?: string }) =>
-  diffSummary(a, b, cas, opts?.slot).diff;
-export const renderDiffStat = (a: CasTreeEntry[], b: CasTreeEntry[], cas: Cas) => diffSummary(a, b, cas).stat;

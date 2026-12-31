@@ -1,6 +1,17 @@
+import { RE2JS } from "re2js";
+import safeRegex from "safe-regex2";
 import { randomBytes } from "node:crypto";
-import { Cas, safePath, EMPTY_TREE_HASH, minhash, similarity, diffSummary, type CasTreeEntry } from "./cas.ts";
-import type { Trace, SkippedFile, PeerSlot } from "./types.ts";
+import {
+  Cas,
+  safePath,
+  EMPTY_TREE_HASH,
+  matchPath,
+  filterTree,
+  text,
+  diffSummary,
+  type CasTreeEntry,
+} from "./cas.ts";
+import type { Trace, SkippedFile } from "./types.ts";
 import { resolveNestHome } from "./paths.ts";
 import { Database } from "bun:sqlite";
 import { chmodSync, mkdtempSync, rmSync } from "node:fs";
@@ -37,7 +48,10 @@ const RESERVED_HANDLES = new Set(["all", "system", "admin", "nest"]);
 export function validateHandle(id: string): string {
   const clean = id.trim().toLowerCase();
   if (!HANDLE_RE.test(clean) || RESERVED_HANDLES.has(clean)) {
-    throw new HttpError(400, `Invalid handle "${id}". Must match [a-z0-9][a-z0-9._-]{0,47} and not be reserved.`);
+    throw new HttpError(
+      400,
+      `Invalid handle "${id}". Must match [a-z0-9][a-z0-9._-]{0,47} and not be reserved.`,
+    );
   }
   return clean;
 }
@@ -58,13 +72,17 @@ export class NestStore {
   constructor(dbPath: string, homeDir?: string) {
     this.db = new Database(dbPath, { create: true });
     if (
-      (this.db.query("SELECT 1 FROM pragma_table_info('sessions')").get() &&
-        !this.db.query("SELECT 1 FROM pragma_table_info('sessions') WHERE name='emit_seq'").get()) ||
-      (this.db.query("SELECT 1 FROM pragma_table_info('peer_slots')").get() &&
-        !this.db.query("SELECT 1 FROM pragma_table_info('peer_slots') WHERE name='staged_trace_id'").get())
+      this.db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name GLOB 'peer_*'").get() ||
+      ["sessions", "traces"].some(
+        (table, i) =>
+          this.db.query("SELECT 1 FROM pragma_table_info(?)").get(table) &&
+          !this.db
+            .query("SELECT 1 FROM pragma_table_info(?) WHERE name=?")
+            .get(table, i ? "accessed_trace_ids_json" : "env_cursor_trace_id"),
+      )
     ) {
       this.db.close();
-      throw new Error("Use a fresh NEST_HOME for Nest v3");
+      throw new Error("Use a fresh NEST_HOME for Nest v4");
     }
     if (dbPath !== ":memory:") {
       try {
@@ -122,13 +140,10 @@ export class NestStore {
       CREATE TABLE IF NOT EXISTS groups (
         id TEXT PRIMARY KEY,
         stopped INTEGER NOT NULL DEFAULT 0,
-        aperture_k INTEGER NOT NULL DEFAULT 2,
         max_forks INTEGER,
-        encounter_cooldown_ms INTEGER NOT NULL DEFAULT 30000,
         input_tree_hash TEXT NOT NULL DEFAULT '${EMPTY_TREE_HASH}',
         seed_work_tree_hash TEXT NOT NULL DEFAULT '${EMPTY_TREE_HASH}',
         last_trace_id INTEGER NOT NULL DEFAULT 0,
-        last_quiescence_trace_id INTEGER NOT NULL DEFAULT 0,
         session_cap INTEGER,
         brief TEXT,
         default_env TEXT,
@@ -161,10 +176,9 @@ export class NestStore {
         seed_trace_id INTEGER,
         latest_trace_id INTEGER,
         emit_seq INTEGER NOT NULL DEFAULT 0,
-        last_fork_emit_seq INTEGER NOT NULL DEFAULT 0,
         empty_wake_streak INTEGER NOT NULL DEFAULT 0,
         emitted_in_current_turn INTEGER NOT NULL DEFAULT 0,
-        last_encounter_rotated_at INTEGER NOT NULL DEFAULT 0,
+        env_cursor_trace_id INTEGER NOT NULL DEFAULT 0,
         last_wake_at INTEGER NOT NULL DEFAULT 0,
         wake_turn INTEGER NOT NULL DEFAULT 0,
         auth_token_hash TEXT,
@@ -226,49 +240,40 @@ export class NestStore {
         seq INTEGER NOT NULL,
         tree_hash TEXT NOT NULL,
         parent_id INTEGER,
-        seen_trace_ids_json TEXT NOT NULL,   -- JSON number[] of peer trace IDs mounted in author's slots at emit time
+        accessed_trace_ids_json TEXT NOT NULL DEFAULT '[]',
         skipped_json TEXT NOT NULL DEFAULT '[]',
-        minhash_json TEXT NOT NULL,          -- JSON number[64] Diff-MinHash signature vs group.seed_work_tree_hash
         files_count INTEGER NOT NULL,
         total_bytes INTEGER NOT NULL,
         created_at TEXT NOT NULL,
         UNIQUE(group_id, author, seq)
       );
 
-      CREATE TABLE IF NOT EXISTS peer_slots (
-        session_id TEXT NOT NULL,
-        slot_index INTEGER NOT NULL,         -- 0 .. aperture_k - 1 ("slot-0", "slot-1", ...)
-        kind TEXT NOT NULL,                  -- 'encounter' | 'pin'
-        target_author TEXT,                  -- Locked peer session_id when kind='pin', current trace author when 'encounter'
-        trace_id INTEGER,                    -- Last materialized snapshot
-        staged_trace_id INTEGER,
-        prev_trace_id INTEGER,               -- Previous trace_id seen in this slot/author for .diff baseline
-        mounted_at_emit_seq INTEGER NOT NULL DEFAULT 0, -- Caller's emit_seq when this encounter trace was mounted
-        pending_wake_rotation INTEGER NOT NULL DEFAULT 0, -- 1 if server staged a wake/quiescence update
-        updated_at TEXT NOT NULL,
-        PRIMARY KEY (session_id, slot_index)
+      CREATE TABLE IF NOT EXISTS session_trace_access (
+        session_id TEXT NOT NULL, trace_id INTEGER NOT NULL, kind TEXT NOT NULL,
+        first_accessed_at TEXT NOT NULL, last_accessed_at TEXT NOT NULL,
+        access_count INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(session_id,trace_id,kind)
       );
-
-      CREATE TABLE IF NOT EXISTS session_seen_traces (
-        session_id TEXT NOT NULL,
-        trace_id INTEGER NOT NULL,
-        author TEXT NOT NULL,
-        tree_hash TEXT NOT NULL,
-        first_seen_at TEXT NOT NULL,
-        PRIMARY KEY (session_id, trace_id)
-      );
-
       CREATE TABLE IF NOT EXISTS session_allowed_blobs (
-        session_id TEXT NOT NULL,
-        sha256 TEXT NOT NULL,
-        PRIMARY KEY (session_id, sha256)
+        session_id TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY(session_id,sha256)
       );
-
-      CREATE INDEX IF NOT EXISTS seen_author ON session_seen_traces(session_id,author,trace_id);
       CREATE INDEX IF NOT EXISTS trace_group ON traces(group_id,id);
     `);
-    if (!this.db.query("SELECT 1 FROM pragma_table_info('traces') WHERE name='skipped_json'").get())
-      this.db.exec("ALTER TABLE traces ADD COLUMN skipped_json TEXT NOT NULL DEFAULT '[]'");
+    if (this.db.query("SELECT 1 FROM sqlite_schema WHERE name='session_uploaded_blobs'").get()) {
+      this.db.transaction(() => {
+        this.db.exec("INSERT OR IGNORE INTO session_allowed_blobs SELECT * FROM session_uploaded_blobs");
+        for (const s of this.listSessions({ include_retired: true })) this.initWorkspace(s.id);
+        // A prior pull granted its entire tree. A filtered diff may have returned only part of one.
+        for (const [id, hash] of this.db
+          .query(
+            `SELECT a.session_id,t.tree_hash FROM session_trace_access a
+          JOIN traces t ON t.id=a.trace_id JOIN sessions s ON s.id=a.session_id AND s.group_id=t.group_id
+          WHERE a.kind='pull'`,
+          )
+          .values())
+          this.grantTree(String(id), this.cas.tree(String(hash)));
+        this.db.exec("DROP TABLE session_uploaded_blobs; DROP TABLE IF EXISTS group_blobs");
+      })();
+    }
   }
   setHostState(
     name: string,
@@ -321,7 +326,11 @@ export class NestStore {
     const key = name.trim().toLowerCase() || "local";
     const row = this.db
       .query(`SELECT online, last_seen_at, last_error FROM host_states WHERE name = ?`)
-      .get(key) as { online: number; last_seen_at: string | null; last_error: string | null } | null;
+      .get(key) as {
+      online: number;
+      last_seen_at: string | null;
+      last_error: string | null;
+    } | null;
     if (!row) return { online: true, last_seen_at: null, last_error: null };
     return { online: Boolean(row.online), last_seen_at: row.last_seen_at, last_error: row.last_error };
   }
@@ -337,7 +346,10 @@ export class NestStore {
   }
 
   getGroup(groupId: string): GroupRecord | null {
-    const row = this.db.query(`SELECT * FROM groups WHERE id = ?`).get(groupId) as Record<string, unknown> | null;
+    const row = this.db.query(`SELECT * FROM groups WHERE id = ?`).get(groupId) as Record<
+      string,
+      unknown
+    > | null;
     return row ? this.mapGroup(row) : null;
   }
 
@@ -351,9 +363,7 @@ export class NestStore {
     patch: Partial<{
       stopped: boolean;
       session_cap: number | null;
-      aperture_k: number;
       max_forks: number | null;
-      encounter_cooldown_ms: number;
       input_tree_hash: string;
       seed_work_tree_hash: string;
       brief: string | null;
@@ -366,20 +376,17 @@ export class NestStore {
     const sessionCap = patch.session_cap !== undefined ? patch.session_cap : cur.session_cap;
 
     const g = { ...cur, ...patch };
-    for (const n of [g.aperture_k, g.encounter_cooldown_ms, g.session_cap ?? 0, g.max_forks ?? 0])
+    for (const n of [g.session_cap ?? 0, g.max_forks ?? 0])
       if (!Number.isSafeInteger(n) || n < 0) throw new HttpError(400, "Expected nonnegative integer");
-    if (g.aperture_k < 1 || g.aperture_k > 8) throw new HttpError(400, "Aperture must be 1..8");
     this.db.transaction(() => {
       this.db
         .query(
-          "UPDATE groups SET stopped=?,session_cap=?,max_forks=?,aperture_k=?,encounter_cooldown_ms=?,brief=?,default_env=?,input_tree_hash=?,seed_work_tree_hash=?,updated_at=? WHERE id=?",
+          "UPDATE groups SET stopped=?,session_cap=?,max_forks=?,brief=?,default_env=?,input_tree_hash=?,seed_work_tree_hash=?,updated_at=? WHERE id=?",
         )
         .run(
           stopped,
           sessionCap,
           g.max_forks,
-          g.aperture_k,
-          g.encounter_cooldown_ms,
           g.brief,
           g.default_env,
           g.input_tree_hash,
@@ -387,15 +394,12 @@ export class NestStore {
           now,
           groupId,
         );
-      if (g.aperture_k !== cur.aperture_k)
-        for (const session of this.listSessions({ group_id: groupId })) {
-          this.db
-            .query("DELETE FROM peer_slots WHERE session_id=? AND slot_index>=?")
-            .run(session.id, g.aperture_k);
-          const pins = this.slots(session.id).filter((s) => s.kind === "pin");
-          for (const slot of pins.slice(Math.max(1, g.aperture_k - 1)))
-            this.pin(session.id, slot.slot_index, false);
+      if (patch.input_tree_hash || patch.seed_work_tree_hash) {
+        for (const s of this.listSessions({ group_id: groupId, include_retired: true })) {
+          if (patch.input_tree_hash) this.grantTree(s.id, this.cas.tree(g.input_tree_hash));
+          if (patch.seed_work_tree_hash) this.grantTree(s.id, this.cas.tree(g.seed_work_tree_hash));
         }
+      }
     })();
     return this.getGroup(groupId)!;
   }
@@ -442,16 +446,15 @@ export class NestStore {
       id: String(r.id),
       stopped: Boolean(r.stopped),
       session_cap: r.session_cap != null ? Number(r.session_cap) : null,
-      aperture_k: r.aperture_k as GroupRecord["aperture_k"],
       max_forks: r.max_forks as GroupRecord["max_forks"],
-      encounter_cooldown_ms: r.encounter_cooldown_ms as GroupRecord["encounter_cooldown_ms"],
       last_trace_id: r.last_trace_id as GroupRecord["last_trace_id"],
-      last_quiescence_trace_id: r.last_quiescence_trace_id as GroupRecord["last_quiescence_trace_id"],
       input_tree_hash: r.input_tree_hash as GroupRecord["input_tree_hash"],
       seed_work_tree_hash: r.seed_work_tree_hash as GroupRecord["seed_work_tree_hash"],
       brief: r.brief != null && String(r.brief).length > 0 ? String(r.brief) : null,
       default_env:
-        r.default_env != null && String(r.default_env).trim().length > 0 ? String(r.default_env).trim() : null,
+        r.default_env != null && String(r.default_env).trim().length > 0
+          ? String(r.default_env).trim()
+          : null,
       updated_at: String(r.updated_at),
     };
   }
@@ -497,7 +500,7 @@ export class NestStore {
     let ev: EventRecord | null = null;
 
     const tx = this.db.transaction(() => {
-      this.ensureGroup(groupId);
+      const group = this.ensureGroup(groupId);
       const existing = this.getSession(id);
       if (existing) {
         if (input.group_id && existing.group_id !== groupId)
@@ -560,6 +563,7 @@ export class NestStore {
             .run(hashToken(token), now, id);
         }
       } else {
+        if (input.seed_trace_id != null) this.ref(groupId, input.seed_trace_id);
         created = true;
         token = input.issue_token !== false ? generateToken() : undefined;
         const tokenHash = token ? hashToken(token) : null;
@@ -570,9 +574,9 @@ export class NestStore {
               id, group_id, host, environment, harness, provider, mode, transport, native_id, resume_command_json,
               rex_session_id, rex_block_id, cwd, model, description,
               state, blocked_kind, state_reason, trust_tier, created_by,
-              seed_tree_hash, seed_trace_id, auth_token_hash,
+              seed_tree_hash, seed_trace_id, env_cursor_trace_id, auth_token_hash,
               last_activity_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             id,
@@ -595,17 +599,16 @@ export class NestStore {
             input.state_reason ?? null,
             input.trust_tier ?? "standard",
             input.created_by ?? "human",
-            input.seed_tree_hash ?? this.getGroup(groupId)!.seed_work_tree_hash,
+            input.seed_tree_hash ?? group.seed_work_tree_hash,
             input.seed_trace_id ?? null,
+            group.last_trace_id,
             tokenHash,
             now,
             now,
             now,
           );
 
-        const seed = input.seed_tree_hash ?? this.getGroup(groupId)!.seed_work_tree_hash;
-        this.grantTree(id, seed);
-        this.grantTree(id, this.getGroup(groupId)!.input_tree_hash);
+        this.initWorkspace(id);
         ev = this.insertEventTx("session.registered", input.created_by ?? id, groupId, {
           session_id: id,
           host,
@@ -624,7 +627,10 @@ export class NestStore {
   }
 
   getSession(id: string): SessionRecord | null {
-    const row = this.db.query(`SELECT * FROM sessions WHERE id = ?`).get(id) as Record<string, unknown> | null;
+    const row = this.db.query(`SELECT * FROM sessions WHERE id = ?`).get(id) as Record<
+      string,
+      unknown
+    > | null;
     return row ? this.mapSession(row) : null;
   }
 
@@ -678,7 +684,10 @@ export class NestStore {
    * Atomically consume a single-use claim code and mint a fresh per-session scoped Bearer token.
    * Rejects expired, replayed, or env-secret-mismatched requests with HTTP 401.
    */
-  exchangeSessionClaim(rawCode: string, envSecret?: string | null): { session: SessionRecord; token: string } {
+  exchangeSessionClaim(
+    rawCode: string,
+    envSecret?: string | null,
+  ): { session: SessionRecord; token: string } {
     const code = (rawCode || "").trim();
     if (!code) throw new HttpError(401, "Missing claim code");
     const h = hashToken(code);
@@ -814,7 +823,7 @@ export class NestStore {
     const now = nowIso();
     let ev: EventRecord | null = null;
     const tx = this.db.transaction(() => {
-      if (patch.group_id && patch.group_id !== cur.group_id)
+      if (patch.group_id !== undefined && patch.group_id !== cur.group_id)
         throw new HttpError(409, "Workspace group is immutable");
       const nextState = patch.state ?? cur.state;
       const nextGroup = patch.group_id ?? cur.group_id;
@@ -911,7 +920,8 @@ export class NestStore {
           ...(nextBlockedKind ? { blocked_kind: nextBlockedKind } : {}),
           ...(nextStateReason ? { reason: nextStateReason } : {}),
         });
-        if (nextState !== "working" && nextState !== "unknown") this.endWakeTurn(id);
+        if (cur.state === "working" && ["idle", "stopped", "retired"].includes(nextState))
+          this.endWakeTurn(id);
       }
     });
     tx();
@@ -948,10 +958,9 @@ export class NestStore {
       latest_trace_id: r.latest_trace_id as SessionRecord["latest_trace_id"],
       seed_trace_id: r.seed_trace_id as SessionRecord["seed_trace_id"],
       emit_seq: r.emit_seq as SessionRecord["emit_seq"],
-      last_fork_emit_seq: r.last_fork_emit_seq as SessionRecord["last_fork_emit_seq"],
       empty_wake_streak: r.empty_wake_streak as SessionRecord["empty_wake_streak"],
       emitted_in_current_turn: r.emitted_in_current_turn as SessionRecord["emitted_in_current_turn"],
-      last_encounter_rotated_at: r.last_encounter_rotated_at as SessionRecord["last_encounter_rotated_at"],
+      env_cursor_trace_id: r.env_cursor_trace_id as SessionRecord["env_cursor_trace_id"],
       last_wake_at: r.last_wake_at as SessionRecord["last_wake_at"],
       seed_tree_hash: r.seed_tree_hash as SessionRecord["seed_tree_hash"],
       last_activity_at: String(r.last_activity_at || r.updated_at),
@@ -998,7 +1007,7 @@ export class NestStore {
     return Boolean(this.db.query("SELECT 1 FROM sessions WHERE id = ? AND wake_turn = 1").get(id));
   }
 
-  endWakeTurn(id: string): void {
+  private endWakeTurn(id: string): void {
     this.db.query("UPDATE sessions SET wake_turn = 0 WHERE id = ? AND wake_turn = 1").run(id);
   }
 
@@ -1027,7 +1036,9 @@ export class NestStore {
         target &&
         target.state !== "retired" &&
         target.transport !== "none" &&
-        (input.type !== "workspace.wake" || target.state !== "stopped" || target.stop_outcome === "hibernated")
+        (input.type !== "workspace.wake" ||
+          target.state !== "stopped" ||
+          target.stop_outcome === "hibernated")
       ) {
         const status = shouldHoldDelivery(input.source_trust_tier, target.trust_tier) ? "held" : "pending";
         this.insertDeliveryTx(event.seq, target.id, status);
@@ -1133,8 +1144,11 @@ export class NestStore {
       });
       if (pending.length === 0) return;
 
-      if (!pending.some((d) => d.event?.type === "workspace.wake")) this.endWakeTurn(targetSession);
       for (const d of pending) {
+        if (d.event?.type === "workspace.wake" && !this.hasUnseenPeer(s.id)) {
+          this.cancelDeliveries([d.id], "Peer changes already observed");
+          continue;
+        }
         this.db
           .query(`UPDATE deliveries SET status = 'delivering', attempts = attempts + 1 WHERE id = ?`)
           .run(d.id);
@@ -1146,12 +1160,24 @@ export class NestStore {
   }
 
   completeDeliveries(ids: number[], _groupId?: string) {
-    for (const id of ids)
-      this.db
-        .query(
-          "UPDATE deliveries SET status='delivered', delivered_at=?, last_error=NULL WHERE id=? AND status='delivering'",
-        )
-        .run(nowIso(), id);
+    this.db.transaction(() => {
+      for (const id of ids) {
+        const row = this.db
+          .query(
+            `UPDATE deliveries SET status='delivered', delivered_at=?, last_error=NULL
+          WHERE id=? AND status='delivering' RETURNING target_session,event_seq`,
+          )
+          .get(nowIso(), id) as { target_session: string; event_seq: number } | null;
+        if (row)
+          this.db
+            .query(
+              `UPDATE sessions SET env_cursor_trace_id=max(env_cursor_trace_id,
+          (SELECT last_trace_id FROM groups WHERE id=sessions.group_id)),last_wake_at=?,wake_turn=1,emitted_in_current_turn=0
+          WHERE id=? AND EXISTS(SELECT 1 FROM events WHERE seq=? AND type='workspace.wake')`,
+            )
+            .run(Date.now(), row.target_session, row.event_seq);
+      }
+    })();
   }
   requeueOrFailDeliveries(ids: number[], error: string, permanent = false): void {
     if (ids.length === 0) return;
@@ -1188,7 +1214,10 @@ export class NestStore {
   }
 
   approveHeldDelivery(id: number): DeliveryRecord {
-    const row = this.db.query(`SELECT * FROM deliveries WHERE id = ?`).get(id) as Record<string, unknown> | null;
+    const row = this.db.query(`SELECT * FROM deliveries WHERE id = ?`).get(id) as Record<
+      string,
+      unknown
+    > | null;
     if (!row) throw new HttpError(404, `Delivery #${id} not found`);
     if (row.status !== "held") {
       throw new HttpError(400, `Delivery #${id} is "${row.status}", not "held"`);
@@ -1270,10 +1299,6 @@ export class NestStore {
     return out;
   }
 
-  wakeIsCurrent(s: SessionRecord, epoch: number) {
-    const g = this.getGroup(s.group_id);
-    return !!g && !g.stopped && g.last_trace_id === epoch && this.getSession(s.id)?.state === "idle";
-  }
   session(id: string) {
     const s = this.getSession(id);
     if (!s) throw new HttpError(404, "Unknown session");
@@ -1283,26 +1308,23 @@ export class NestStore {
     this.db.query("INSERT OR IGNORE INTO session_allowed_blobs VALUES (?,?)").run(id, hash);
   }
   allowed(id: string, hash: string) {
-    return !!this.db.query("SELECT 1 FROM session_allowed_blobs WHERE session_id=? AND sha256=?").get(id, hash);
+    return !!this.db
+      .query("SELECT 1 FROM session_allowed_blobs WHERE session_id=? AND sha256=?")
+      .get(id, hash);
   }
-  grantTree(id: string, hash: string) {
-    const tree = this.cas.tree(hash);
-    for (const e of tree) this.grant(id, e.sha256);
-    return tree;
+  private grantTree(id: string, entries: CasTreeEntry[]) {
+    const insert = this.db.query("INSERT OR IGNORE INTO session_allowed_blobs VALUES (?,?)");
+    for (const e of entries) insert.run(id, e.sha256);
   }
   private traces(where: string, ...args: (number | string)[]) {
-    return this.traceQuery("WHERE " + where + " ORDER BY t.id", ...args);
-  }
-  private traceQuery(clause: string, ...args: (number | string)[]) {
-    const rows = this.db.query("SELECT t.* FROM traces t " + clause).all(...args) as (Omit<
+    const rows = this.db.query("SELECT * FROM traces WHERE " + where + " ORDER BY id").all(...args) as (Omit<
       Trace,
-      "minhash" | "seen_trace_ids" | "skipped"
-    > & { skipped_json: string; minhash_json: string; seen_trace_ids_json: string })[];
-    return rows.map(({ skipped_json, minhash_json, seen_trace_ids_json, ...t }): Trace => ({
+      "skipped" | "accessed_trace_ids"
+    > & { skipped_json: string; accessed_trace_ids_json: string })[];
+    return rows.map(({ skipped_json, accessed_trace_ids_json, ...t }): Trace => ({
       ...t,
       skipped: JSON.parse(skipped_json),
-      minhash: JSON.parse(minhash_json),
-      seen_trace_ids: JSON.parse(seen_trace_ids_json),
+      accessed_trace_ids: JSON.parse(accessed_trace_ids_json),
     }));
   }
   trace(id: number) {
@@ -1310,191 +1332,302 @@ export class NestStore {
     if (!t) throw new HttpError(404, "Unknown trace");
     return t;
   }
-  latest(group: string) {
-    return this.traces(
-      "id IN (SELECT latest_trace_id FROM sessions WHERE group_id=?) AND group_id=?",
-      group,
-      group,
-    );
-  }
-  private seen(id: string) {
-    return this.traceQuery(
-      "JOIN session_seen_traces s ON s.trace_id=t.id WHERE s.session_id=? ORDER BY s.first_seen_at DESC, s.trace_id DESC",
-      id,
-    );
-  }
-  slots(id: string) {
-    return this.db.query("SELECT * FROM peer_slots WHERE session_id=? ORDER BY slot_index").all(id) as PeerSlot[];
-  }
-  private ensureSlots(s: SessionRecord, g: GroupRecord) {
-    if (s.emit_seq)
-      for (let i = 0; i < g.aperture_k; i++)
-        this.db
-          .query(
-            "INSERT OR IGNORE INTO peer_slots(session_id,slot_index,kind,updated_at) VALUES (?,?,'encounter',?)",
-          )
-          .run(s.id, i, nowIso());
-    return this.slots(s.id);
-  }
-  slot(id: string, value: string | number) {
-    if (!["string", "number"].includes(typeof value) || !/^(slot-)?[0-7]$/.test(String(value)))
-      throw new HttpError(400, "Invalid slot");
-    const slot = this.slots(id).find((p) => p.slot_index === Number(String(value).replace("slot-", "")));
-    if (!slot?.trace_id) throw new HttpError(409, "No snapshot mounted");
-    return slot;
-  }
-  pin(id: string, value: string | number, on = true) {
-    const s = this.session(id),
-      k = this.getGroup(s.group_id)!.aperture_k;
-    const slot = this.slot(id, value);
-    if (on && slot.kind !== "pin" && this.slots(id).filter((p) => p.kind === "pin").length >= Math.max(1, k - 1))
-      throw new HttpError(409, "At least 1 slot must remain unpinned for encounter drift; unpin a slot first");
-    const kind = on ? "pin" : "encounter";
-    if (slot.kind === kind) return slot;
-    // A change of subscription supersedes the old pending rotation.
-    this.db
-      .query(
-        "UPDATE peer_slots SET kind=?,staged_trace_id=NULL,pending_wake_rotation=0,updated_at=? WHERE session_id=? AND slot_index=?",
-      )
-      .run(kind, nowIso(), id, slot.slot_index);
-    return this.slot(id, value);
-  }
-  private stage(p: PeerSlot, t: Trace) {
-    this.db
-      .query("UPDATE peer_slots SET staged_trace_id=?,pending_wake_rotation=1 WHERE session_id=? AND slot_index=?")
-      .run(t.id, p.session_id, p.slot_index);
-  }
-  private mount(s: SessionRecord, p: PeerSlot, t: Trace) {
-    this.db
-      .query(
-        "UPDATE peer_slots SET target_author=?,prev_trace_id=trace_id,trace_id=?,mounted_at_emit_seq=?,staged_trace_id=NULL,pending_wake_rotation=0,updated_at=? WHERE session_id=? AND slot_index=?",
-      )
-      .run(t.author, t.id, s.emit_seq, nowIso(), s.id, p.slot_index);
-    this.db
-      .query("INSERT OR IGNORE INTO session_seen_traces VALUES(?,?,?,?,?)")
-      .run(s.id, t.id, t.author, t.tree_hash, nowIso());
-    if (p.kind === "encounter")
-      this.db.query("UPDATE sessions SET last_encounter_rotated_at=? WHERE id=?").run(Date.now(), s.id);
-    this.grantTree(s.id, t.tree_hash);
-  }
-  private view(s: SessionRecord, g: GroupRecord) {
-    const horizon: string[] = [];
-    const seen = this.seen(s.id);
-    const slots = this.slots(s.id)
-      .filter((p) => s.emit_seq && p.trace_id)
-      .map((p) => {
-        const t = this.trace(p.trace_id!),
-          slot = "slot-" + p.slot_index;
-        const tree = this.grantTree(s.id, t.tree_hash);
-        const previous = p.kind === "pin"
-          ? p.prev_trace_id ? this.trace(p.prev_trace_id) : undefined
-          : seen.find((x) => x.id !== t.id && similar(x, t));
-        const base = this.grantTree(s.id, previous?.tree_hash ?? g.seed_work_tree_hash);
-        const { diff, stat, files, added, removed } = diffSummary(base, tree, this.cas, slot);
-        horizon.push(slot + "\n" + stat);
-        if (t.skipped.length)
-          horizon.push("[skipped: " + t.skipped.map((f) => f.path + " (" + f.size + "B)").join(", ") + "]");
-        return {
-          ...p,
-          slot,
-          tree,
-          diff,
-          meta: {
-            slot,
-            kind: p.kind,
-            lineage: t.author,
-            diff_base: previous ? "trace:" + previous.id : "seed",
-            skipped_files: t.skipped,
-            trace_id: t.id,
-            seq: t.seq,
-            tree_hash: t.tree_hash,
-            files,
-            added,
-            removed,
-          },
-        };
-      });
-    return {
-      session_id: s.id,
-      group_id: g.id,
-      aperture_k: g.aperture_k,
-      emit_seq: s.emit_seq,
-      parent_trace_id: s.latest_trace_id ?? s.seed_trace_id,
-      input_tree_hash: g.input_tree_hash,
-      genesis_locked: !s.emit_seq,
-      horizon: horizon.join("\n"),
-      slots,
-    };
-  }
   initWorkspace(id: string) {
     const s = this.session(id),
       g = this.getGroup(s.group_id)!;
+    const input_tree = this.cas.tree(g.input_tree_hash),
+      work_seed_tree = this.cas.tree(s.seed_tree_hash);
+    this.grantTree(id, input_tree);
+    this.grantTree(id, work_seed_tree);
     return {
-      ...this.view(s, g),
-      input_tree: this.grantTree(id, g.input_tree_hash),
-      work_seed_tree: this.grantTree(id, s.seed_tree_hash),
+      session_id: id,
+      group_id: g.id,
+      emit_seq: s.emit_seq,
+      parent_trace_id: s.latest_trace_id ?? s.seed_trace_id,
+      input_tree_hash: g.input_tree_hash,
+      input_tree,
+      work_seed_tree,
     };
   }
-  syncWorkspace(id: string) {
-    return this.db.transaction(() => {
-      const s = this.session(id),
-        g = this.getGroup(s.group_id)!;
-      if (!s.emit_seq) return this.view(s, g);
-      const history = this.traces("group_id=? AND author<>?", g.id, id);
-      const heads = new Map(history.map((t) => [t.author, t]));
-      const ready =
-        Date.now() - s.last_encounter_rotated_at >= g.encounter_cooldown_ms ||
-        this.db
-          .query("SELECT 1 FROM session_seen_traces WHERE trace_id=? AND session_id<>?")
-          .get(s.latest_trace_id, id);
-      for (const p of this.ensureSlots(s, g)) {
-        if (p.kind === "pin") {
-          const t = p.target_author && heads.get(p.target_author);
-          if (t && t.id !== p.trace_id) this.mount(s, p, t);
-          continue;
-        }
-        // A staged trace is already assigned. Consume it without sampling a second time.
-        if (p.staged_trace_id) {
-          this.mount(s, p, this.trace(p.staged_trace_id));
-          continue;
-        }
-        if (p.trace_id && (!ready || s.emit_seq <= p.mounted_at_emit_seq)) continue;
-        const { pool, others } = candidates(history, this.slots(id), p);
-        // Keep a distinct slot if every replacement would duplicate another slot.
-        const current = history.find((t) => t.id === p.trace_id);
-        if (current && !others.some((o) => similar(o, current)) &&
-          pool.every((t) => others.some((o) => similar(o, t)))) continue;
-        const pick = choose(pool, this.seen(id), others);
-        if (pick) this.mount(s, p, pick.trace);
-      }
-      this.db
-        .query(
-          "UPDATE deliveries SET status='cancelled',last_error='synced' WHERE target_session=? AND status='pending' AND event_seq IN (SELECT seq FROM events WHERE type='workspace.wake')",
-        )
-        .run(id);
-      return this.view(s, g);
+  private resolveRef(group: string, value: unknown, session?: SessionRecord): Trace | null {
+    if (typeof value !== "string" && typeof value !== "number") throw new HttpError(404, "Unknown trace");
+    const match = /^(t?\d+|parent|self|seed)(\^*)$/.exec(String(value));
+    if (!match) throw new HttpError(404, "Unknown trace");
+    const [, base, carets] = match;
+    if (base === "self" && !session?.latest_trace_id) throw new HttpError(409, "No emission yet");
+    let id =
+      base === "seed"
+        ? null
+        : base === "parent"
+          ? (session?.latest_trace_id ?? session?.seed_trace_id ?? null)
+          : base === "self"
+            ? session!.latest_trace_id
+            : Number(base.replace(/^t/, ""));
+    for (let i = 0; ; i++) {
+      if (id === null && i === carets.length) return null;
+      if (id === null) throw new HttpError(404, "Unknown trace");
+      const t = this.trace(id);
+      if (t.group_id !== group) throw new HttpError(404, "Unknown trace");
+      if (i === carets.length) return t;
+      id = t.parent_id;
+    }
+  }
+  private ref(group: string, value: unknown, session?: SessionRecord) {
+    const t = this.resolveRef(group, value, session);
+    if (!t) throw new HttpError(404, "Unknown trace");
+    return t;
+  }
+  workspaceTrace(id: string, value: unknown) {
+    const s = this.session(id);
+    return this.ref(s.group_id, value, s);
+  }
+  private contentIds(id: string) {
+    return this.db
+      .query(
+        `SELECT DISTINCT trace_id FROM session_trace_access WHERE session_id=?
+      AND kind IN ('search','diff','pull') ORDER BY trace_id`,
+      )
+      .values(id)
+      .map(([n]) => Number(n));
+  }
+  private record(
+    s: SessionRecord,
+    kind: "log" | "search" | "diff" | "pull",
+    ids: number[],
+    payload: Record<string, unknown>,
+    grants: CasTreeEntry[] = [],
+  ) {
+    const now = nowIso();
+    this.db.transaction(() => {
+      const insert = this.db.query(`INSERT INTO session_trace_access VALUES (?,?,?,?,?,1)
+        ON CONFLICT(session_id,trace_id,kind) DO UPDATE SET last_accessed_at=excluded.last_accessed_at,access_count=access_count+1`);
+      this.grantTree(s.id, grants);
+      for (const tid of new Set(ids)) insert.run(s.id, tid, kind, now, now);
+      this.emitRawEvent("workspace." + kind, s.id, s.group_id, payload);
     })();
   }
+  pullWorkspace(id: string, ref: unknown) {
+    const s = this.session(id),
+      trace = this.workspaceTrace(id, ref),
+      tree = this.cas.tree(trace.tree_hash);
+    this.record(s, "pull", [trace.id], { trace_id: trace.id }, tree);
+    return { trace, tree };
+  }
+  logWorkspace(
+    id: string,
+    filters: {
+      since?: string | number;
+      ancestors?: string | number;
+      author?: string;
+      leaves?: boolean;
+      unaccessed?: boolean;
+      stat?: boolean;
+      limit?: number;
+    } = {},
+  ) {
+    const s = this.session(id),
+      g = this.getGroup(s.group_id)!,
+      all = this.traces("group_id=?", g.id);
+    const byId = new Map(all.map((t) => [t.id, t]));
+    const parents = new Set(all.map((t) => t.parent_id));
+    const seen = new Set(filters.unaccessed ? this.contentIds(id) : []);
+    const since = filters.since === undefined ? 0 : this.workspaceTrace(id, filters.since).id;
+    const ancestors = new Set<number>();
+    if (filters.ancestors !== undefined) {
+      let t: Trace | undefined = this.workspaceTrace(id, filters.ancestors);
+      while (t) {
+        ancestors.add(t.id);
+        t = byId.get(t.parent_id ?? 0);
+      }
+    }
+    const traces = all
+      .filter(
+        (t) =>
+          t.id > since &&
+          (filters.author === undefined || filters.author === t.author) &&
+          (!ancestors.size || ancestors.has(t.id)) &&
+          (!filters.leaves || !parents.has(t.id)) &&
+          (!filters.unaccessed || (t.author !== id && !seen.has(t.id))),
+      )
+      .slice(-limit(filters.limit, 50, 500))
+      .map((t) => ({
+        ...t,
+        stat: filters.stat
+          ? diffSummary(
+              this.cas.tree(byId.get(t.parent_id ?? 0)?.tree_hash ?? g.seed_work_tree_hash),
+              this.cas.tree(t.tree_hash),
+              this.cas,
+            ).stat
+          : undefined,
+      }));
+    this.record(
+      s,
+      "log",
+      traces.map((t) => t.id),
+      { filters, count: traces.length },
+    );
+    // --stat exposes metadata only. Log access suppresses wakes but is not content provenance.
+    if (!this.hasUnseenPeer(id))
+      this.db
+        .query("UPDATE sessions SET env_cursor_trace_id=max(env_cursor_trace_id,?) WHERE id=?")
+        .run(g.last_trace_id, id);
+    return { group: g.id, total: all.length, latest_trace_id: g.last_trace_id, traces };
+  }
+  searchWorkspace(
+    id: string,
+    f: {
+      pattern: string;
+      path?: string;
+      trace?: string | number;
+      leaves?: boolean;
+      heads?: boolean;
+      fixed?: boolean;
+      ignore_case?: boolean;
+      limit?: number;
+    },
+  ) {
+    const s = this.session(id),
+      max = limit(f.limit, 40, 200);
+    if (typeof f.pattern !== "string") throw new HttpError(400, "Expected pattern");
+    if (f.pattern.length > 256) throw new HttpError(400, "Pattern exceeds 256 characters");
+    const deadline = performance.now() + 250;
+    const checkTime = () => {
+      if (performance.now() > deadline)
+        throw new HttpError(400, "Search timed out; narrow --path/--trace or use --fixed");
+    };
+    const literal = f.ignore_case ? f.pattern.toLowerCase() : f.pattern;
+    let matchesPattern = (value: string) => (f.ignore_case ? value.toLowerCase() : value).includes(literal);
+    if (!f.fixed) {
+      try {
+        if (/\\[1-9]/.test(f.pattern) || !safeRegex(f.pattern)) throw Error();
+        const regex = RE2JS.compile(f.pattern, f.ignore_case ? RE2JS.CASE_INSENSITIVE : 0);
+        matchesPattern = (value) => regex.test(value);
+      } catch {
+        throw new HttpError(400, "Invalid or unsafe regex; simplify regex or pass --fixed");
+      }
+    }
+    const explicit = f.trace === undefined ? null : this.workspaceTrace(id, f.trace);
+    const all = this.traces("group_id=?", s.group_id),
+      parents = new Set(all.map((t) => t.parent_id)),
+      heads = new Map(all.map((t) => [t.author, t.id]));
+    const blobs = new Map<string, { entry: CasTreeEntry; origin: Trace; latest: Trace }>();
+    for (const t of explicit ? [explicit] : all) {
+      checkTime();
+      if ((f.leaves && parents.has(t.id)) || (f.heads && heads.get(t.author) !== t.id)) continue;
+      for (const entry of this.cas.tree(t.tree_hash)) {
+        checkTime();
+        if (f.path && !matchPath(entry.path, f.path, f.ignore_case)) continue;
+        const key = entry.sha256 + entry.path,
+          old = blobs.get(key);
+        if (old) old.latest = t;
+        else blobs.set(key, { entry, origin: t, latest: t });
+      }
+    }
+    const matches: {
+      origin_trace_id: number;
+      origin_author: string;
+      latest_trace_id: number;
+      author: string;
+      path: string;
+      line: number | null;
+      text: string;
+    }[] = [];
+    for (const { entry, origin, latest } of blobs.values()) {
+      const hit = (line: number | null, value: string) =>
+        matches.push({
+          origin_trace_id: origin.id,
+          origin_author: origin.author,
+          latest_trace_id: latest.id,
+          author: latest.author,
+          path: entry.path,
+          line,
+          text: value.slice(0, 200),
+        });
+      checkTime();
+      if (matchesPattern(entry.path) && hit(null, "[path match]") === max) break;
+      if (entry.size > 512 << 10) continue;
+      const lines = text(this.cas.read(entry.sha256), 512 << 10)?.split(/\r?\n/);
+      if (!lines) continue;
+      if (lines.at(-1) === "") lines.pop();
+      for (const [i, line] of lines.entries()) {
+        checkTime();
+        if (matchesPattern(line) && hit(i + 1, line) === max) break;
+      }
+      if (matches.length === max) break;
+    }
+    checkTime();
+    const trace_ids = explicit
+      ? [explicit.id]
+      : [...new Set(matches.flatMap((m) => [m.origin_trace_id, m.latest_trace_id]))];
+    this.record(s, "search", trace_ids, {
+      pattern: f.pattern,
+      path: f.path,
+      trace: f.trace,
+      hits: matches.length,
+      trace_ids,
+    });
+    return { matches };
+  }
+  diffWorkspace(id: string, f: { from: string; to: string; stat?: boolean; path?: string }, local = false) {
+    const s = this.session(id),
+      g = this.getGroup(s.group_id)!,
+      ids: number[] = [];
+    const endpoint = (ref: string) => {
+      if (ref === "work" && local) return { label: "work", tree: null };
+      const t = this.resolveRef(g.id, ref, s);
+      if (t) ids.push(t.id);
+      return {
+        label: t ? "t" + t.id : "seed",
+        tree: filterTree(this.cas.tree(t?.tree_hash ?? g.seed_work_tree_hash), f.path),
+      };
+    };
+    const a = endpoint(f.from),
+      b = endpoint(f.to),
+      labels = { from: a.label, to: b.label };
+    if (local && !!a.tree === !!b.tree) throw new HttpError(400, "Expected one work endpoint");
+    const result = a.tree && b.tree ? diffSummary(a.tree, b.tree, this.cas) : { tree: a.tree ?? b.tree! };
+    this.record(
+      s,
+      "diff",
+      ids,
+      { ...labels, stat_only: !!f.stat, path: f.path },
+      local ? (a.tree ?? b.tree!) : [],
+    );
+    return { ...labels, ...result };
+  }
+
   emitWorkspace(id: string, entries: CasTreeEntry[], skipped: SkippedFile[] = []) {
-    if (!Array.isArray(skipped) || skipped.length > 256 || skipped.some((f) =>
-      !f || !safePath(f.path) || !Number.isSafeInteger(f.size) || f.size < 0 ||
-      !["exceeds_max_file_bytes", "exceeds_max_tree_bytes", "exceeds_max_tree_files"].includes(f.reason)
-    )) throw new HttpError(400, "Invalid skipped files (maximum 256)");
+    if (
+      !Array.isArray(skipped) ||
+      skipped.length > 256 ||
+      skipped.some(
+        (f) =>
+          !f ||
+          !safePath(f.path) ||
+          !Number.isSafeInteger(f.size) ||
+          f.size < 0 ||
+          !["exceeds_max_file_bytes", "exceeds_max_tree_bytes", "exceeds_max_tree_files"].includes(f.reason),
+      )
+    )
+      throw new HttpError(400, "Invalid skipped files (maximum 256)");
     skipped = skipped.map(({ path, size, reason }) => ({ path, size, reason }));
     return this.db.transaction(() => {
       const s = this.session(id),
         g = this.getGroup(s.group_id)!;
       if (g.stopped) throw new HttpError(409, "Group stopped");
+      if (entries.some((e) => !this.allowed(id, e.sha256) || !this.cas.has(e.sha256)))
+        throw new HttpError(403, "Upload blobs before emitting");
       const hash = this.cas.putTree(entries);
       const parent = s.latest_trace_id ?? s.seed_trace_id;
       if (hash === (s.latest_trace_id ? this.trace(s.latest_trace_id).tree_hash : s.seed_tree_hash))
-        throw new HttpError(409, skipped.length ? `Empty diff (skipped ${skipped.length} oversized files)` : "Empty diff");
-      const seen = this.slots(id).flatMap((p) => (p.trace_id ? [p.trace_id] : []));
-      if (seen.some((n) => this.trace(n).tree_hash === hash)) throw new HttpError(409, "Exact peer clone");
-      const sig = minhash(entries, this.cas.tree(g.seed_work_tree_hash), this.cas);
+        throw new HttpError(
+          409,
+          skipped.length ? `Empty diff (skipped ${skipped.length} oversized files)` : "Empty diff",
+        );
+      const accessed = this.contentIds(id);
       const result = this.db
         .query(
-          "INSERT INTO traces(group_id,author,seq,tree_hash,parent_id,seen_trace_ids_json,minhash_json,skipped_json,files_count,total_bytes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+          "INSERT INTO traces(group_id,author,seq,tree_hash,parent_id,accessed_trace_ids_json,skipped_json,files_count,total_bytes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
         )
         .run(
           g.id,
@@ -1502,8 +1635,7 @@ export class NestStore {
           s.emit_seq + 1,
           hash,
           parent,
-          JSON.stringify(seen),
-          JSON.stringify(sig),
+          JSON.stringify(accessed),
           JSON.stringify(skipped),
           entries.length,
           entries.reduce((n, e) => n + e.size, 0),
@@ -1515,167 +1647,85 @@ export class NestStore {
           "UPDATE sessions SET latest_trace_id=?,emit_seq=emit_seq+1,empty_wake_streak=0,emitted_in_current_turn=1,last_activity_at=? WHERE id=?",
         )
         .run(trace.id, nowIso(), id);
-      this.db.query("UPDATE groups SET last_trace_id=?,updated_at=? WHERE id=?").run(trace.id, nowIso(), g.id);
-      this.grantTree(id, hash);
-      this.ensureSlots(this.session(id), g);
-      this.stageWakes(g, trace);
+      this.db
+        .query("UPDATE groups SET last_trace_id=?,updated_at=? WHERE id=?")
+        .run(trace.id, nowIso(), g.id);
+
       this.emitRawEvent("workspace.emit", id, g.id, { trace_id: trace.id });
-      return { trace, skipped, genesis_unlocked: s.emit_seq === 0 };
+      return { trace, skipped, skipped_files: skipped };
     })();
   }
-  private wakeable(s: SessionRecord) {
-    return (
-      s.transport === "rex" &&
-      (s.state === "idle" || (s.state === "stopped" && s.stop_outcome === "hibernated")) &&
-      !this.db
-        .query("SELECT 1 FROM deliveries WHERE target_session=? AND status IN ('pending','delivering')")
-        .get(s.id)
-    );
+  private readonly unseenPeer = `EXISTS (
+    SELECT 1 FROM traces t WHERE t.group_id=s.group_id AND t.id>s.env_cursor_trace_id AND t.author<>s.id
+    AND NOT EXISTS (SELECT 1 FROM session_trace_access WHERE session_id=s.id AND trace_id=t.id))`;
+  private hasUnseenPeer(id: string) {
+    return !!this.db.query(`SELECT 1 FROM sessions s WHERE s.id=? AND ${this.unseenPeer}`).get(id);
   }
-  private wake(s: SessionRecord, p: PeerSlot, reason: string) {
-    this.db
-      .query("UPDATE sessions SET last_wake_at=?,wake_turn=1,emitted_in_current_turn=0 WHERE id=?")
-      .run(Date.now(), s.id);
-    this.emitTargetedEvent({
-      type: "workspace.wake",
-      source: "system",
-      source_trust_tier: "human",
-      target_session: s.id,
-      payload: { reason: reason + "(slot-" + p.slot_index + ")", delivery_mode: "queue" },
-    });
-  }
-  // Pin subscriptions are level-triggered. Only speculative encounters share the two-wake budget.
-  private stageWakes(g: GroupRecord, emitted?: Trace) {
-    const history = this.traces("group_id=?", g.id);
-    const peers = this.listSessions({ group_id: g.id })
-      .filter((s) => s.emit_seq && s.id !== emitted?.author)
-      .sort((a, b) => a.last_wake_at - b.last_wake_at);
-    let remaining = 2;
-    for (const s of peers) {
-      const slots = this.ensureSlots(s, g);
-      const pin = slots.find((p) => p.kind === "pin" && p.target_author === emitted?.author);
-      if (pin && emitted) {
-        this.stage(pin, emitted);
-        if (this.wakeable(s)) this.wake(s, pin, "pin_updated");
-        continue;
-      }
-      const streak = s.empty_wake_streak;
-      if (
-        !remaining ||
-        !this.wakeable(s) ||
-        streak >= (emitted ? 3 : 2) ||
-        (streak && Date.now() - s.last_wake_at < 30000 * 2 ** (streak - 1))
-      )
-        continue;
-      const encounters = slots.filter((p) => p.kind === "encounter" && !p.pending_wake_rotation);
-      const p =
-        encounters.find((q) => q.target_author === emitted?.author) ??
-        encounters.find((q) => !q.trace_id) ??
-        encounters.sort((a, b) => a.updated_at.localeCompare(b.updated_at))[0];
-      if (!p) continue;
-      const seen = this.seen(s.id);
-      const { pool, others } = candidates(history.filter((x) => x.author !== s.id), slots, p);
-      let t = emitted;
-      if (emitted) {
-        if (p.trace_id) {
-          const cluster = clusters(pool).find((c) => c.some((x) => x.id === emitted.id));
-          if (!cluster || seen.some((x) => similar(x, cluster[0]))) continue;
-        }
-      } else {
-        t = choose(pool, seen, others, true)?.trace;
-      }
-      if (!t) continue;
-      this.stage(p, t);
-      this.wake(s, p, emitted ? "encounter_rotated" : "quiescence_rematch");
-      remaining--;
-    }
-  }
-  rematch(group: string) {
+  stageWakes(busyIds: ReadonlySet<string> = new Set(), counts = new Map<string, number>()): number | null {
+    let delay = Infinity;
     this.db.transaction(() => {
-      const g = this.getGroup(group)!;
-      if (
-        g.stopped ||
-        g.last_trace_id <= g.last_quiescence_trace_id ||
-        this.countOnlineWorkingSessions(group) ||
-        this.db
-          .query(
-            "SELECT 1 FROM deliveries d JOIN sessions s ON s.id=d.target_session WHERE group_id=? AND status IN ('pending','delivering','held')",
-          )
-          .get(group)
-      )
-        return;
-      this.db.query("UPDATE groups SET last_quiescence_trace_id=last_trace_id WHERE id=?").run(group);
-      this.stageWakes(g);
+      const now = Date.now();
+      // An ambiguous submit may already have reached Rex. Retry only after the group advances.
+      const peers = this.db
+        .query(
+          `SELECT s.id,s.group_id,g.last_trace_id,s.empty_wake_streak,s.last_wake_at
+        FROM sessions s JOIN groups g ON g.id=s.group_id
+        WHERE NOT g.stopped AND s.transport='rex'
+          AND (s.state='idle' OR (s.state='stopped' AND s.stop_outcome='hibernated'))
+          AND s.env_cursor_trace_id < g.last_trace_id AND s.empty_wake_streak < 3
+          AND NOT EXISTS (SELECT 1 FROM deliveries WHERE target_session=s.id AND status IN ('pending','delivering'))
+          AND NOT EXISTS (
+            SELECT 1 FROM deliveries d JOIN events e ON e.seq=d.event_seq
+            WHERE d.target_session=s.id AND d.status='failed' AND e.type='workspace.wake'
+              AND d.last_error LIKE 'Delivery uncertain%' AND json_extract(e.payload_json,'$.trace_id')=g.last_trace_id)
+          AND ${this.unseenPeer}
+        ORDER BY s.last_wake_at,s.id`,
+        )
+        .all() as (Pick<SessionRecord, "id" | "group_id" | "empty_wake_streak" | "last_wake_at"> & {
+        last_trace_id: number;
+      })[];
+      for (const s of peers) {
+        if (busyIds.has(s.id)) continue;
+        const remaining = s.empty_wake_streak
+          ? s.last_wake_at + 30000 * 2 ** (s.empty_wake_streak - 1) - now
+          : 0;
+        if (remaining > 0) {
+          delay = Math.min(delay, remaining);
+          continue;
+        }
+        const count = counts.get(s.group_id) ?? 0;
+        if (count >= 2) {
+          delay = Math.min(delay, 250);
+          continue;
+        }
+        counts.set(s.group_id, count + 1);
+        this.emitTargetedEvent({
+          type: "workspace.wake",
+          source: "system",
+          source_trust_tier: "human",
+          target_session: s.id,
+          payload: { delivery_mode: "queue", trace_id: s.last_trace_id },
+        });
+      }
     })();
+    return Number.isFinite(delay) ? delay : null;
   }
   dag(group: string) {
     const g = this.getGroup(group);
     if (!g) throw new HttpError(404, "Unknown group");
     const sessions = this.listSessions({ group_id: group, include_retired: true });
-    const history = this.traces("group_id=?", group);
-    const cs = clusters(history);
-    const ids = new Map(cs.flatMap((c) => c.map((t) => [t.id, c[0].id] as const)));
-    const traces = history.map((t) => ({ ...t, cluster_id: ids.get(t.id)! }));
-    return {
-      group: g,
-      sessions,
-      traces,
-      slots: sessions.flatMap((s) => this.slots(s.id)),
-      clusters: cs.map((c) => ({ cluster_id: c[0].id, trace_ids: c.map((t) => t.id) })),
-    };
+    const traces = this.traces("group_id=?", group);
+    const accesses = this.db
+      .query(
+        `SELECT a.* FROM session_trace_access a JOIN sessions s ON s.id=a.session_id
+      WHERE s.group_id=? ORDER BY session_id,trace_id,kind`,
+      )
+      .all(group);
+    return { group: g, sessions, traces, accesses };
   }
 }
-
-function similar(a: Trace, b: Trace) {
-  return similarity(a.minhash, b.minhash) > 0.8;
-}
-function candidates(history: Trace[], slots: PeerSlot[], slot: PeerSlot) {
-  const occupied = new Set(slots.flatMap((p) => [p.trace_id, p.staged_trace_id]));
-  const pool = history.filter((t) => !occupied.has(t.id));
-  const others = history.filter((t) => occupied.has(t.id) && t.id !== slot.trace_id);
-  return { pool, others };
-}
-
-export function clusters(traces: Trace[]) {
-  const parts: Trace[][] = [];
-  for (const t of [...traces].sort((a, b) => a.id - b.id)) {
-    let best: Trace[] | undefined;
-    let score = 0.8;
-    for (const c of parts) {
-      const value = similarity(t.minhash, c[0].minhash);
-      if (value > score) {
-        best = c;
-        score = value;
-      }
-    }
-    if (best) best.push(t);
-    else parts.push([t]);
-  }
-  return parts;
-}
-
-export function choose(pool: Trace[], seen: Trace[], mounted: Trace[], unseenOnly = false) {
-  const seenIds = new Set(seen.map((t) => t.id));
-  let rank = Infinity;
-  const best: { cluster: number; eligible: Trace[] }[] = [];
-  for (const c of clusters(pool)) {
-    const fresh = c.filter((t) => !seenIds.has(t.id));
-    if (unseenOnly && !fresh.length) continue;
-    const known = fresh.length < c.length || seen.some((s) => similar(s, c[0]));
-    const tier = !known ? 0 : fresh.length ? 1 : 2;
-    const value = tier + (mounted.some((m) => similar(m, c[0])) ? 3 : 0);
-    if (value > rank) continue;
-    if (value < rank) best.length = 0;
-    rank = value;
-    best.push({ cluster: c[0].id, eligible: fresh.length ? fresh : c });
-  }
-  if (!best.length) return;
-  const { cluster, eligible } = best[Math.floor(Math.random() * best.length)];
-  const newest = eligible.reverse();
-  let draw = Math.random() * newest.reduce((sum, _, i) => sum + 1 / (i + 1), 0);
-  for (let i = 0; i < newest.length - 1; i++) {
-    draw -= 1 / (i + 1);
-    if (draw < 0) return { trace: newest[i], cluster, rank };
-  }
-  return { trace: newest[newest.length - 1], cluster, rank };
+function limit(value: number | undefined, fallback: number, max: number) {
+  const n = Number(value ?? fallback);
+  if (!Number.isSafeInteger(n) || n < 1) throw new HttpError(400, "Expected positive limit");
+  return Math.min(n, max);
 }

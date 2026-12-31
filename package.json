@@ -1,6 +1,6 @@
 {
   "name": "nest",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "private": true,
   "type": "module",
   "bin": {
@@ -18,6 +18,8 @@
     "typescript": "5"
   },
   "dependencies": {
-    "diff": "8"
+    "diff": "8",
+    "re2js": "^2.13.1",
+    "safe-regex2": "^5.1.2"
   }
 }

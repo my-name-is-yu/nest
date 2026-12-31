@@ -43,7 +43,7 @@ export async function rpc(
       ...header,
       result: {
         protocolVersion: "2025-11-25",
-        serverInfo: { name: "nest", version: "3.0.0" },
+        serverInfo: { name: "nest", version: "4.0.0" },
         capabilities: { tools: {} },
       },
     };

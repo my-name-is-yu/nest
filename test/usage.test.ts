@@ -58,6 +58,7 @@ describe("Pull-only Provider Usage (OpenAI, Google, Harness/Provider Independenc
       resets_at: new Date(1798591819 * 1000).toISOString(),
     });
     expect(pool.windows[1].window).toBe("5h");
+    expect(pool.windows[1].id).toBe("codex-secondary");
     expect(pool.windows[1].remaining_percent).toBe(0);
     expect(pool.credits?.balance).toBe("7163.5661035000");
     // Private accountId is hashed into an 8-char account_key and raw ID is never leaked

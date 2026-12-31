@@ -4,7 +4,7 @@ import type { Dispatcher } from "./dispatcher.ts";
 import { saveSessionToken, type NestPaths } from "./paths.ts";
 import { HttpError, type NestStore } from "./store.ts";
 import type { SessionRecord } from "./types.ts";
-import { digest, type CasTreeEntry } from "./cas.ts";
+import { digest } from "./cas.ts";
 /** Redact raw OSC 7577 resume_command argv from HTTP responses (per Rex spec, commands may hold secrets). */
 function publicSession(s: SessionRecord) {
   const { resume_command, ...rest } = s;
@@ -92,13 +92,13 @@ export function createNestServer(cfg: ServerConfig) {
         const bearer = req.headers.get("authorization")?.match(/^Bearer (.+)$/i)?.[1] ?? "";
         const isAdmin = !!bearer && constantTimeHexEqual(hashToken(bearer), hashToken(cfg.adminToken));
         const actor = bearer && !isAdmin ? store.getSessionByToken(bearer) : null;
-        const ws = post && path.match(/^\/api\/workspace\/(init|sync|emit|pin|unpin|fork)$/);
+        const ws = post && path.match(/^\/api\/workspace\/(init|emit|log|search|pull|tree|diff|fork)$/);
         const blob = req.method === "PUT" && path.match(/^\/api\/cas\/blob\/([a-f0-9]{64})$/);
         const batch = post && path.match(/^\/api\/cas\/(missing|put-blobs|fetch-blobs)$/);
         const cli = get && path === "/cli/nest.mjs";
         if (actor && ((!ws && !blob && !batch && !cli) || actor.state === "retired"))
           throw new HttpError(403, "Forbidden");
-        if (get && path === "/api/health") return json({ ok: true, version: "3.0.0", rex: d.rex.isAvailable() });
+        if (get && path === "/api/health") return json({ ok: true, version: "4.0.0", rex: d.rex.isAvailable() });
         if (get && path === "/cli/bootstrap")
           return new Response(bootstrap(q.get("url") || url.origin), {
             headers: { "Content-Type": "text/plain" },
@@ -112,8 +112,7 @@ export function createNestServer(cfg: ServerConfig) {
           return json({ session_id: session.id, token });
         }
         if (!actor && !isAdmin) throw new HttpError(401, "Authentication required");
-        if (cli)
-          return new Response(await (bundle ??= buildCli()), { headers: { "Content-Type": "text/javascript" } });
+        if (cli) return new Response(await (bundle ??= buildCli()), { headers: { "Content-Type": "text/javascript" } });
         const body = post ? JSON.parse((await req.text()) || "{}") : {};
         if (!body || typeof body !== "object" || Array.isArray(body)) throw new HttpError(400, "Expected object");
         if (actor && body.session_id !== undefined && body.session_id !== actor.id)
@@ -135,8 +134,7 @@ export function createNestServer(cfg: ServerConfig) {
           const hashes: string[] = body.sha256s.map(digest);
           if (batch && batch[1] === "missing")
             return json({ missing: hashes.filter((h) => (actor ? !store.allowed(actor.id, h) : !cas.has(h))) });
-          if (actor && hashes.some((h) => !store.allowed(actor.id, h)))
-            throw new HttpError(403, "Blob not granted");
+          if (actor && hashes.some((h) => !store.allowed(actor.id, h))) throw new HttpError(403, "Blob not granted");
           return json({ blobs: Object.fromEntries(hashes.map((h) => [h, cas.read(h).toString("base64")])) });
         }
         if (ws) {
@@ -144,14 +142,16 @@ export function createNestServer(cfg: ServerConfig) {
           switch (ws[1]) {
             case "init":
               return json(store.initWorkspace(id));
-            case "sync":
-              return json(store.syncWorkspace(id));
-            case "pin":
-            case "unpin":
-              return json(store.pin(id, body.slot, ws[1] === "pin"));
+            case "log":
+              return json(store.logWorkspace(id, body));
+            case "search":
+              return json(store.searchWorkspace(id, body));
+            case "pull":
+              return json(store.pullWorkspace(id, body.trace));
+            case "tree":
+            case "diff":
+              return json(store.diffWorkspace(id, body, ws[1] === "tree"));
             case "emit":
-              if (actor && body.entries.some((e: CasTreeEntry) => !store.allowed(actor.id, digest(e.sha256))))
-                throw new HttpError(403, "Upload blobs before emitting");
               return json(store.emitWorkspace(id, body.entries, body.skipped));
             case "fork":
               if (
@@ -236,8 +236,7 @@ export function createNestServer(cfg: ServerConfig) {
         if (get && tree) return json({ tree: cas.tree(store.trace(Number(tree[1])).tree_hash) });
         if (get && path === "/api/events")
           return json({ events: store.listEvents(Number(q.get("since")), Number(q.get("limit") || 100), group) });
-        if (get && path === "/api/deliveries")
-          return json({ deliveries: store.listDeliveries({ group_id: group }) });
+        if (get && path === "/api/deliveries") return json({ deliveries: store.listDeliveries({ group_id: group }) });
         const dm = path.match(/^\/api\/deliveries\/(\d+)\/(approve|reject)$/);
         if (post && dm)
           return json(
@@ -249,7 +248,7 @@ export function createNestServer(cfg: ServerConfig) {
         if (get && path === "/api/environments") return json({ environments: d.environments.listPublic() });
         if (get && path === "/api/harnesses") return json({ harnesses: d.harnesses.listPublic() });
         if (get && path === "/api/usage") return json(await d.usage.query(q.get("provider") || undefined));
-        if (post && path === "/api/admin/sync-rex") return json(await d.syncAll(body));
+        if (post && path === "/api/admin/refresh-rex") return json(await d.refreshAll(body));
         throw new HttpError(404, "Not found");
       } catch (e) {
         return json(

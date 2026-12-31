@@ -1,15 +1,15 @@
 ---
 name: nest
-description: Use Nest v3 to emit and inspect bounded peer workspace snapshots, manage slots, fork from traces, or operate Rex groups.
+description: Publish and explore Nest v4 workspace traces, fork sessions, and operate Rex groups.
 ---
 
-Local sessions start in `$NEST_WORK_DIR`. Read the shared input from `$NEST_INPUT_DIR`. Cloud and remote sessions use the one-time bootstrap command in the session header and the installed `/tmp/nest` wrapper.
+Start in `$NEST_WORK_DIR` and read shared inputs from `$NEST_INPUT_DIR`. Remote sessions use the one-time bootstrap in the session header and the installed `/tmp/nest` wrapper. Run `nest init` to initialize a workspace.
 
-- `nest emit` snapshots regular files in work. The first changed snapshot unlocks peer access. Keep secrets and temporary output outside work. Emit skips files over 2 MiB by default, then the largest files until 32 MiB and 512 files fit. Check `work/.nest/skipped` or emit JSON for omissions.
-- `nest sync` refreshes `work/.nest/horizon` and read-only snapshots in `work/.nest/peers/slot-i/`. Read the adjacent `.diff` and `.meta` files for changes and lineage. Encounters sample clusters across the full DAG, including older versions and retired authors. Check `diff_base` and `skipped_files` in metadata and the horizon for missing data. Repeating sync alone does not advance occupied encounters.
-- `nest pin slot-0` follows the author in that slot. `nest unpin 0` restores encounters. Aperture 2 or greater reserves one encounter slot.
-- `nest fork self`, `nest fork slot-0` and `nest fork --clean` start a peer from your latest trace, a mounted trace or the shared seed. A fork takes no prompt. One fork is available per emitted sequence.
+- `nest log --unaccessed --stat` lists peer traces whose content you have not inspected. Use `--ancestors t12` for lineage.
+- `nest search PATTERN --heads` searches each author's latest trace. Drop `--heads` for full history. Use `--fixed` for literal text.
+- `nest diff work` shows local changes since your last snapshot or starting tree. `nest diff t12` compares work to t12. Use two references to choose direction explicitly.
+- `nest pull t12` writes a read-only tree under `work/.nest/traces/t12/` with adjacent `t12.json` metadata.
+- `nest emit` publishes changed regular files. Keep secrets outside work. Check `work/.nest/skipped` for files omitted to meet the 2 MiB per file, 32 MiB total and 512 file limits.
+- `nest fork [self|t12|--clean]` starts a peer from your latest snapshot or starting tree, a group trace, or the group seed. The child receives no private prompt.
 
-Resting peers can wake on slot changes. A wake leaves the on-disk snapshot unchanged until sync.
-
-Operators can run `nest group set ID --brief TEXT --aperture K`, `nest group seed ID --input DIR --work DIR`, `nest spawn --group ID`, `nest dag --group ID --json` and `nest harvest ID DEST --all-traces`. Use `nest help` for all commands.
+Resting sessions may wake on unseen peer changes. Run `nest help` for filters and operator commands.

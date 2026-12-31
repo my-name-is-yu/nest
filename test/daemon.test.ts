@@ -51,7 +51,7 @@ test("only the home owner can recover in-flight deliveries or report startup suc
       expect(result.out).toBe("");
       expect(store.listDeliveries()).toEqual(before);
       expect(readFileSync(pidPath, "utf8").trim()).toBe(String(pid));
-      expect((await fetch(`${url}/api/health`)).ok).toBe(true);
+      expect(await (await fetch(`${url}/api/health`)).json()).toMatchObject({ok:true,version:"4.0.0"});
     }
     writeFileSync(pidPath, String(process.pid));
     const refused = await cli("stop");

@@ -1,4 +1,4 @@
-import { genesis, queueWake } from "./workspace.ts";
+import { workspaceDefaults, queueWake } from "./workspace.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -292,7 +292,7 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
       stop_outcome: null,
       trust_tier: "untrusted" as const,
       created_by: "human",
-      ...genesis,
+      ...workspaceDefaults,
       last_activity_at: "",
       created_at: "",
       updated_at: "",
@@ -404,7 +404,7 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     );
     await dispatcher.drainOnce();
     expect(blk1.sentTexts.length).toBe(2);
-    expect(blk1.sentTexts[1]).toContain("[nest] wake: pin_updated(");
+    expect(blk1.sentTexts[1]).toContain("[nest] wake: environment changed (");
     expect(blk1.sentTexts[1]).not.toContain("Follow-up task 2");
 
     // 3. Official Rex OSC 7577 program_resume_changed (no command in event) -> calls program_resume_records!
@@ -505,7 +505,7 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     expect(monBlk.sentTexts.some((t) => t.includes("[nest] wake:"))).toBe(false);
 
     // Regression P1: Rex reconciliation MUST preserve blocked:quota & state_reason while OSC stays done/idle
-    dispatcher.syncAll({ importRex: false });
+    dispatcher.refreshAll({ importRex: false });
     const afterSync = store.getSession("agy-trust")!;
     expect(afterSync.state).toBe("blocked");
     expect(afterSync.blocked_kind).toBe("quota");
@@ -520,7 +520,7 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
 
     // Once the block actually starts working again, Rex reconciliation reflects recovery cleanly
     blk1.oscState = "working";
-    dispatcher.syncAll({ importRex: false });
+    dispatcher.refreshAll({ importRex: false });
     expect(store.getSession("agy-trust")!.state).toBe("working");
     expect(store.getSession("agy-trust")!.blocked_kind).toBeNull();
 
@@ -570,9 +570,9 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
       sentKeys: [],
       cmd: ["codex"],
     });
-    const syncRes = dispatcher.syncAll({ importRex: true, groupId: "human-grp" });
-    expect(syncRes.rex.imported.length).toBe(1);
-    const attachedId = syncRes.rex.imported[0];
+    const refreshRes = dispatcher.refreshAll({ importRex: true, groupId: "human-grp" });
+    expect(refreshRes.rex.imported.length).toBe(1);
+    const attachedId = refreshRes.rex.imported[0];
 
     queueWake(store, attachedId);
     await dispatcher.drainOnce();
@@ -606,7 +606,7 @@ describe("Unified Rex Runtime & Config-Driven Harnesses", () => {
     expect(reopened.rex_block_id).not.toBe(plainBlk.blockId);
     const newBlk = mock.blocks.get(reopened.rex_block_id!)!;
     expect(newBlk.cmd).toContain("--continue");
-    expect(newBlk.sentTexts[0]).toContain("[nest] wake: pin_updated(");
+    expect(newBlk.sentTexts[0]).toContain("[nest] wake: environment changed (");
     expect(newBlk.sentTexts[0]).not.toContain("wake up after exit");
 
     // stopGroup must close managed block AND mark even idle managed sessions as stopped
@@ -953,16 +953,15 @@ describe("quota and runtime lifecycle", () => {
     return { d, mock, store, spawn, status, emitStatus, close };
   }
 
-  const WAKE = "[nest] wake: quiescence_rematch(slot-0)"
+  const WAKE = "[nest] wake: environment changed"
   test("stale idle during a wake cannot turn its OSC start into new work", async () => {
     const { d, store, mock, spawn, status, emitStatus, close } = await fixture();
     try {
       const { session } = await spawn("worker");
       const b = mock.blocks.get(session.rex_block_id!)!;
-      const wakes = () => b.sentTexts.filter(text => text === WAKE).length;
+      const wakes = () => b.sentTexts.filter(text => text.startsWith(WAKE)).length;
       status(b, "done");
-      store.db.query("UPDATE sessions SET wake_turn=1 WHERE id='worker'").run()
-      expect(d.rex.tryWake(store.session("worker"), WAKE, 0).status).toBe("delivered")
+      queueWake(store,"worker","queue");
       await d.drainOnce();
       expect(wakes()).toBe(1);
       status(b, "working", null, false);
@@ -997,10 +996,9 @@ describe("quota and runtime lifecycle", () => {
       mock.blocks.delete(b.rex_block_id!);
       mock.blocks.delete(c.rex_block_id!);
       store.updateSession("closed", { state: "stopped", stop_outcome: "stopped" });
-      expect(d.rex.canWake(store.session("missing"))).toBe(false)
       queueWake(store, "ready")
       await Promise.all(Array.from({ length: 8 }, () => d.drainOnce()));
-      expect(ready.sentTexts.filter(t => t.includes("pin_updated"))).toHaveLength(1);
+      expect(ready.sentTexts.filter(t => t.includes("environment changed"))).toHaveLength(1);
       status(ready, "done");
       await d.drainOnce();
       expect(store.listDeliveries().map(x => [x.target_session, x.status])).toEqual([["ready", "delivered"]]);
@@ -1037,13 +1035,13 @@ describe("quota and runtime lifecycle", () => {
       }
       const block = mock.blocks.get(store.getSession("latest")!.rex_block_id!)!;
       status(block, "working", null, false);
-      expect(d.rex.canWake(store.session("latest"))).toBe(false)
+      queueWake(store,"latest","queue");
       await d.drainOnce();
       expect(store.getSession("latest")!.state).toBe("working");
-      expect(store.listDeliveries()).toHaveLength(0);
+      expect(store.listDeliveries({status:"pending"})).toHaveLength(1);
       status(block, "done");
       await d.drainOnce();
-      expect(d.rex.canWake(store.session("latest"))).toBe(true);
+      expect(block.sentTexts.at(-1)).toContain(WAKE);
     } finally { close(); }
   });
 
@@ -1059,15 +1057,15 @@ describe("quota and runtime lifecycle", () => {
         status(latest, "done");
         if (state === "screen") older.capture = "Approve command?";
         else status(older, state, state === "blocked" ? "Approve this command" : null, false);
-        expect(d.rex.canWake(store.session("older"))).toBe(false)
+        queueWake(store,"older","queue");
         await d.drainOnce();
-        expect(store.listDeliveries()).toHaveLength(0);
+        expect(store.listDeliveries({status:"pending"})).toHaveLength(1);
         expect(latest.sentTexts).toHaveLength(1);
         expect(store.getSession("older")!.state).toBe(state === "screen" ? "blocked" : state);
         older.capture = "› Ask Codex";
         status(older, "done");
         await d.drainOnce();
-        expect(d.rex.canWake(store.session("older"))).toBe(true);
+        expect(older.sentTexts.at(-1)).toContain(WAKE);
       } finally { close(); }
     });
   }
@@ -1081,67 +1079,45 @@ describe("quota and runtime lifecycle", () => {
       status(mock.blocks.get(a.rex_block_id!)!, "done");
       status(latest, "done");
       mock.blocks.delete(a.rex_block_id!)
-      expect(d.rex.tryWake(store.session("older"), WAKE, 0).status).toBe("unsent")
-      expect(d.rex.tryWake(store.session("latest"), WAKE, 0).status).toBe("delivered")
+      queueWake(store,"older","queue");
+      queueWake(store,"latest","queue");
       await Promise.all([d.drainOnce(), d.drainOnce()]);
-      expect(latest.sentTexts.at(-1)).toBe(WAKE);
+      expect(latest.sentTexts.at(-1)).toContain(WAKE);
       expect(mock.getSpawnCount()).toBe(2);
       status(latest, "done");
       await d.drainOnce();
-      expect(store.listDeliveries()).toHaveLength(0);
+      expect(store.listDeliveries({status:"delivered"}).map(d=>d.target_session)).toEqual(["latest"]);
     } finally { close(); }
   });
 
-  test("malformed terminal modes reject the wake before writing and allow another target", async () => {
-    const { d, store, mock, spawn, status, close } = await fixture();
-    try {
-      const a = (await spawn("older")).session;
-      const b = (await spawn("latest")).session;
-      const older = mock.blocks.get(a.rex_block_id!)!;
-      const latest = mock.blocks.get(b.rex_block_id!)!;
-      status(older, "done");
-      status(latest, "done");
-      const exec = mock.runner.execSync;
-      mock.runner.execSync = (args, opts) =>
-        args.includes("modes") && args.includes(older.blockId)
-          ? { status: 0, stdout: '{"modes":[{"number":2004,"set":"false"}]}', stderr: "" }
-          : exec(args, opts);
-      expect(d.rex.tryWake(store.session("older"), WAKE, 0).status).toBe("unsent")
-      expect(d.rex.tryWake(store.session("latest"), WAKE, 0).status).toBe("delivered")
-      await d.drainOnce();
-      expect(older.sentTexts).not.toContain(WAKE);
-      expect(latest.sentTexts.at(-1)).toBe(WAKE);
-      expect(store.listDeliveries()).toHaveLength(0);
-    } finally { close(); }
-  });
-
-  test("wake and submit share one write even when a notification arrives immediately afterward", async () => {
-    const { d, store, mock, spawn, status, close } = await fixture();
-    try {
-      const { session } = await spawn("worker");
-      const b = mock.blocks.get(session.rex_block_id!)!;
-      status(b, "done");
-      const writes: string[] = [];
-      const exec = mock.runner.execSync;
-      mock.runner.execSync = (args, opts) => {
-        const result = exec(args, opts);
-        if (args[0] === "send") {
-          writes.push(opts!.input!);
-          if (writes.length === 1) queueMicrotask(() => {
-            queueWake(store, "worker");
-            status(b, "done");
-          });
-        }
-        return result;
+  test("a second notification during submit cannot duplicate the confirmed wake", async()=>{
+    const {d,store,mock,spawn,status,close}=await fixture();
+    try{
+      const {session}=await spawn("worker");
+      const b=mock.blocks.get(session.rex_block_id!)!;
+      status(b,"done");
+      const exec=mock.runner.execSync;
+      mock.runner.execSync=(args,opts)=>{
+        if(args[0]==="send") queueMicrotask(()=>queueWake(store,"worker","queue"));
+        return exec(args,opts);
       };
-      expect(d.rex.tryWake(store.session("worker"), WAKE, 0).status).toBe("delivered")
+      queueWake(store,"worker","queue");
       await d.drainOnce();
       await d.drainOnce();
-      expect(writes[0]).toBe("\x1b[200~" + WAKE + "\x1b[201~\r");
-      expect(writes[1]).toContain("[nest] wake: pin_updated(");
-      expect(writes[1]).not.toContain("new request");
-      expect(writes[1]).not.toContain(WAKE);
-    } finally { close(); }
+      expect(b.sentTexts.filter(t=>t.startsWith(WAKE))).toHaveLength(1);
+      expect(store.listDeliveries().map(d=>d.status)).toEqual(["delivered","cancelled"]);
+    }finally{close();}
+  });
+
+  test("malformed terminal modes prevent a long initial paste",async()=>{
+    const {mock,d,close}=await fixture();
+    try{
+      const exec=mock.runner.execSync;
+      mock.runner.execSync=(args,opts)=>args.includes("modes")
+        ? {status:0,stdout:'{"modes":[{"number":2004,"set":"false"}]}',stderr:""}:exec(args,opts);
+      await expect(d.spawnSession({id:"long",group_id:"q",harness:"codex",prompt:"x".repeat(1500)},admin)).rejects.toThrow("safely paste");
+      expect([...mock.blocks.values()].flatMap(b=>b.sentTexts)).toEqual([]);
+    }finally{close();}
   });
 
   test("ambiguous wake write never retries, changes recipient, or arms a timer", async () => {
@@ -1155,19 +1131,19 @@ describe("quota and runtime lifecycle", () => {
       let target!: MockBlock;
       const exec = mock.runner.execSync;
       mock.runner.execSync = (args, opts) => {
-        if (args[0] !== "send") return exec(args, opts);
+        if (args[0] !== "send-key") return exec(args, opts);
         target = mock.blocks.get(args[args.indexOf("-b") + 1])!;
         attempts++;
         return { status: 1, stdout: "", stderr: "timed out", timedOut: true };
       };
-      expect(d.rex.tryWake(store.session("one"), WAKE, 0)).toMatchObject({ status: "failed", uncertain: true })
+      queueWake(store,"one","queue");
       await d.drainOnce();
       await d.drainOnce();
       status(target, "working");
       status(target, "done");
       await d.drainOnce();
       expect(attempts).toBe(1);
-      expect(store.listDeliveries()).toHaveLength(0);
+      expect(store.listDeliveries({status:"failed"})).toHaveLength(1);
       expect(d.hasRetryTimer()).toBe(false);
     } finally { close(); }
   });
@@ -1302,7 +1278,7 @@ describe("quota and runtime lifecycle", () => {
       status(b, "idle");
       await d.drainOnce();
       expect(b.sentTexts).toHaveLength(2);
-      expect(b.sentTexts[1]).toContain("[nest] wake: pin_updated(");
+      expect(b.sentTexts[1]).toContain("[nest] wake: environment changed (");
       expect(b.sentTexts[1]).not.toContain("later");
     } finally { close(); }
   });
@@ -1516,7 +1492,7 @@ test("mixed stop outcomes use the same reasons for each result, session and aggr
   } finally { dispatcher.stop(); store.close(); }
 });
 
-test("wakeup notifications stay neutral and preview-free, report only slot changes, and quote the CLI", () => {
+test("wakeup notifications stay neutral and preview-free, report only environment changes, and quote the CLI", () => {
   const dir = mkdtempSync(join(tmpdir(), "nest-wakes-"));
   tempDirs.push(dir);
   const paths = getNestPaths(dir);
@@ -1528,7 +1504,7 @@ test("wakeup notifications stay neutral and preview-free, report only slot chang
     const batch = store.listDeliveries({ target_session: session.id });
     const message = dispatcher.formatDeliveryPayload(session, batch);
     expect(message).toContain("[nest] wake: ");
-    expect(message).toContain("pin_updated(slot-0) | run '/a b/it'\\''s/nest' sync")
+    expect(message).toMatch(/^\[nest\] wake: environment changed \(worker cli=/);
     expect(message).not.toContain("peers=")
     expect(message).toContain("cli='/a b/it'\\''s/nest' --as worker");
     expect(message).not.toContain("secret body");
@@ -1570,6 +1546,6 @@ test("per-event delivery_mode overrides working_delivery (queue defers on send h
     queueWake(store, "w-defer", "steer");
     await dispatcher.drainOnce();
     expect(blkDefer.sentTexts).toHaveLength(2);
-    expect(blkDefer.sentTexts[1]).toContain("[nest] wake: pin_updated(");
+    expect(blkDefer.sentTexts[1]).toContain("[nest] wake: environment changed (");
   } finally { dispatcher.stop(); store.close(); }
 });

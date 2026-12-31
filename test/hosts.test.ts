@@ -338,8 +338,8 @@ describe("Multi-Host Rex (Phase 2): Discovery, Remote Spawn, Sleep/Offline Separ
       expect(localExecCalls).toBe(beforeLocal);
 
       // 4. Syncing unregistered host marks it offline without calling local Rex
-      const sync = dispatcher.rex.syncLiveBlocks({ host: "macbook" });
-      expect(sync.offline_hosts).toEqual(["macbook"]);
+      const result = dispatcher.rex.refreshLiveBlocks({ host: "macbook" });
+      expect(result.offline_hosts).toEqual(["macbook"]);
       expect(localExecCalls).toBe(beforeLocal);
     } finally {
       dispatcher.stop();

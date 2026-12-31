@@ -331,8 +331,8 @@ export function parseOpenAIUsage(raw: Record<string, unknown>): {
     const windows: UsageWindow[] = [];
 
     let anyRawWindowEmpty = false;
-    for (const slot of ["primary", "secondary"] as const) {
-      const w = entry[slot] as Record<string, unknown> | null | undefined;
+    for (const windowKey of ["primary", "secondary"] as const) {
+      const w = entry[windowKey] as Record<string, unknown> | null | undefined;
       if (!w || typeof w !== "object") continue;
       const rawUsed =
         typeof w.usedPercent === "number" && Number.isFinite(w.usedPercent)
@@ -347,8 +347,8 @@ export function parseOpenAIUsage(raw: Record<string, unknown>): {
           ? w.windowDurationMins
           : null;
       windows.push({
-        id: `${limitId}-${slot}`,
-        label: slot === "primary" ? "Primary Limit" : "Secondary Limit",
+        id: `${limitId}-${windowKey}`,
+        label: windowKey === "primary" ? "Primary Limit" : "Secondary Limit",
         window: formatWindowMinutes(mins),
         window_minutes: mins,
         used_percent: used,

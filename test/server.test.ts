@@ -18,7 +18,10 @@ function fixture() {
     store = new NestStore(paths.dbPath);
   const dispatcher = new Dispatcher(store, paths, "http://localhost", "nest", {
     enableRex: false,
-    customHandler: { spawn: async () => ({ state: "working" }), deliver: async () => ({ status: "delivered" }) },
+    customHandler: {
+      spawn: async () => ({ state: "working" }),
+      deliver: async () => ({ status: "delivered" }),
+    },
   });
   const adminToken = "test-admin";
   const server = createNestServer({ host: "127.0.0.1", port: 0, adminToken, paths, store, dispatcher });
@@ -62,15 +65,27 @@ function fixture() {
     });
   }
   function entry(x: string) {
-    return { path: "nested/x", size: x.length, mode: 420 as const, sha256: store.cas.putBlob(Buffer.from(x)) };
+    return {
+      path: "nested/x",
+      size: x.length,
+      mode: 420 as const,
+      sha256: store.cas.putBlob(Buffer.from(x)),
+    };
   }
-  return { root, store, base, adminToken, register, request, entry };
+  return { root, store, dispatcher, base, adminToken, register, request, entry };
 }
 test("session allowlist, mixed fetch, ungranted emit, identity and strict fork", async () => {
   const { register, request, store, entry, base } = fixture();
   const token = register("agent");
-  register("private");
+  store.registerSession({
+    id: "private",
+    group_id: "other",
+    harness: "codex",
+    mode: "managed",
+    transport: "rex",
+  });
   const secret = entry("secret");
+  store.grant("private", secret.sha256);
   store.emitWorkspace("private", [secret]);
   for (const path of [
     "sessions",
@@ -84,40 +99,51 @@ test("session allowlist, mixed fetch, ungranted emit, identity and strict fork",
     "harnesses",
     "environments",
     "usage",
-    "admin/sync-rex",
+    "admin/refresh-rex",
     "health",
     "workspace/not-real",
     "cas/no",
   ])
     expect((await request("/api/" + path, token)).status).toBe(403);
-  for (const path of ["sessions/spawn", "groups/g/stop", "harvest", "admin/sync-rex", "stop-all"])
+  for (const path of ["sessions/spawn", "groups/g/stop", "harvest", "admin/refresh-rex", "stop-all"])
     expect((await request("/api/" + path, token, {})).status).toBe(403);
-  expect((await request("/api/workspace/sync", token, { session_id: "private" })).status).toBe(403);
-  expect(await (await request("/api/workspace/sync", token, {})).json()).toMatchObject({
-    slots: [],
-    genesis_locked: true,
-  });
-  expect((await request("/api/workspace/fork", token, {})).status).toBe(409);
+  expect((await request("/api/workspace/log", token, { session_id: "private" })).status).toBe(403);
+  for (const [op, params] of Object.entries({
+    log: { since: "t1" },
+    search: { pattern: "x", trace: 1 },
+    pull: { trace: "1" },
+    diff: { from: "seed", to: "t1" },
+    fork: { source: "t1" },
+  }))
+    expect((await request("/api/workspace/" + op, token, params)).status).toBe(404);
   for (const bad of ["prompt", "description", "model"])
     expect((await request("/api/workspace/fork", token, { [bad]: "bad" })).status).toBe(400);
   expect((await request("/api/workspace/emit", token, { entries: [secret] })).status).toBe(403);
   const hash = sha256("mine");
   const put = (body: string) =>
-    fetch(base + "/api/cas/blob/" + hash, { method: "PUT", body, headers: { Authorization: "Bearer " + token } });
+    fetch(base + "/api/cas/blob/" + hash, {
+      method: "PUT",
+      body,
+      headers: { Authorization: "Bearer " + token },
+    });
   expect((await put("wrong")).status).toBe(400);
   expect((await put("mine")).ok).toBe(true);
   const get = () => request("/api/cas/fetch-blobs", token, { sha256s: [hash, secret.sha256] });
   expect((await get()).status).toBe(403);
   expect((await request("/api/workspace/emit", token, { entries: [entry("mine")] })).ok).toBe(true);
   expect((await get()).status).toBe(403);
-  expect((await request("/api/workspace/sync", token, {})).ok).toBe(true);
-  expect((await get()).ok).toBe(true);
-  expect((await request("/api/workspace/fork", token, { source: "slot-0" })).ok).toBe(true);
+  const reader = register("reader");
+  const hashes = { sha256s: [hash] };
+  expect(await (await request("/api/cas/missing", reader, hashes)).json()).toEqual({ missing: [hash] });
+  expect((await request("/api/cas/fetch-blobs", reader, hashes)).status).toBe(403);
+  expect((await request("/api/workspace/pull", reader, { trace: 2 })).ok).toBe(true);
+  expect((await request("/api/cas/fetch-blobs", reader, hashes)).ok).toBe(true);
+  expect((await request("/api/workspace/fork", token, { source: "2" })).ok).toBe(true);
   expect(store.listSessions().find((s) => s.created_by === "agent")?.seed_tree_hash).toBe(
-    store.trace(1).tree_hash,
+    store.trace(2).tree_hash,
   );
 });
-test("POSIX bootstrap with Node bundle through a reverse proxy, frozen mounts, rotation and harvest", async () => {
+test("POSIX bootstrap with Node bundle through a reverse proxy, read-only pulls, local comparisons and harvest", async () => {
   const { root, base, store, register, request, adminToken, entry } = fixture();
   const env = {
     PATH: process.env.PATH!,
@@ -126,7 +152,12 @@ test("POSIX bootstrap with Node bundle through a reverse proxy, frozen mounts, r
     NEST_URL: base + "///",
   };
   async function run(cmd: string[], overrides: Record<string, string> = {}, failure = false) {
-    const child = Bun.spawn(cmd, { cwd: root, env: { ...env, ...overrides }, stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn(cmd, {
+      cwd: root,
+      env: { ...env, ...overrides },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     const [code, out, err] = await Promise.all([
       child.exited,
       new Response(child.stdout).text(),
@@ -142,24 +173,8 @@ test("POSIX bootstrap with Node bundle through a reverse proxy, frozen mounts, r
   expect(cli.ok).toBe(true);
   writeFileSync(bundle, await cli.text());
   const admin = (...args: string[]) => run(["node", bundle, ...args], { NEST_TOKEN: adminToken });
-  await admin(
-    "group",
-    "set",
-    "g",
-    "--aperture",
-    "1",
-    "--cooldown",
-    "0",
-    "--max-sessions",
-    "10",
-    "--max-forks",
-    "5",
-    "--brief",
-    "objective",
-  );
+  await admin("group", "set", "g", "--max-sessions", "10", "--max-forks", "5", "--brief", "objective");
   expect(store.getGroup("g")).toMatchObject({
-    aperture_k: 1,
-    encounter_cooldown_ms: 0,
     session_cap: 10,
     max_forks: 5,
     brief: "objective",
@@ -194,31 +209,49 @@ test("POSIX bootstrap with Node bundle through a reverse proxy, frozen mounts, r
   await node("init");
   for (const name of ["alpha", "beta"]) {
     register(name);
-    store.emitWorkspace(name, [entry(name)]);
+    const e = entry(name);
+    store.grant(name, e.sha256);
+    store.emitWorkspace(name, [e]);
   }
-  expect(JSON.parse(await node("sync")).slots).toEqual([]);
+  expect(await node("log", "--stat")).toContain("latest=t2 showing=2");
+  expect(await node("search", "ALPHA", "--fixed", "--ignore-case", "--path", "nested/*")).toContain(
+    "nested/x:1: alpha",
+  );
   writeFileSync(join(work, "mine"), "one");
   await node("emit");
-  await run([join(root, "nest"), "sync"]);
-  const slot = join(work, ".nest/peers/slot-0");
-  const read = () => readFileSync(join(slot, "nested/x"), "utf8");
-  const first = read();
-  expect(statSync(slot).mode & 511).toBe(0o555);
-  expect(statSync(join(slot, "nested/x")).mode & 511).toBe(0o444);
-  expect(readFileSync(slot + ".diff", "utf8")).toContain("+" + first);
-  expect(JSON.parse(readFileSync(slot + ".meta", "utf8")).lineage).toBe(first);
-  expect(readFileSync(join(work, ".nest/horizon"), "utf8")).toContain("nested/x");
-  await node("pin", "slot-0");
-  store.emitWorkspace(first, [entry("updated")]);
-  expect(read()).toBe(first);
-  await node("sync");
-  expect(read()).toBe("updated");
-  expect(readFileSync(slot + ".diff", "utf8")).toContain("-" + first);
-  await node("unpin", "0");
+  await run([join(root, "nest"), "pull", "t1"]);
+  const dest = join(work, ".nest/traces/t1");
+  expect(statSync(dest).mode & 511).toBe(0o555);
+  expect(statSync(join(dest, "nested/x")).mode & 511).toBe(0o444);
+  expect(statSync(dest + ".json").mode & 511).toBe(0o444);
+  expect(JSON.parse(readFileSync(dest + ".json", "utf8"))).toMatchObject({ trace_id: 1, author: "alpha" });
+  const e = entry("updated");
+  store.grant("alpha", e.sha256);
+  store.emitWorkspace("alpha", [e]);
+  expect(await node("diff", "t4^", "4")).toContain("-alpha\n");
+  expect(await node("diff", "seed", "t1", "--path", "nested", "--stat")).toContain("nested/x | +1");
+  expect(await node("diff", "2")).toContain("# diff work -> t2");
   writeFileSync(join(work, "mine"), "two");
-  await node("emit");
-  await node("sync");
-  expect(read()).not.toBe("updated");
+  expect(await node("diff", "work")).toContain("-one");
+  mkdirSync(join(work, "deep"));
+  writeFileSync(join(work, "deep/test.ts"), "nested");
+  writeFileSync(join(work, "root.ts"), "root");
+  const filtered = await node("diff", "work", "--path", "**/*.ts");
+  expect(filtered).toContain("root.ts");
+  expect(filtered).toContain("deep/test.ts");
+  expect(filtered).not.toContain("mine");
+  removeTree(join(work, "deep"));
+  removeTree(join(work, "root.ts"));
+  expect(await run(["node", bundle, "search", "(a+)+$"], sessionEnv, true)).toContain("400");
+  expect(
+    await run(["node", bundle, "log"], { ...sessionEnv, NEST_URL: base.replace("/prefix", "") }, true),
+  ).toContain("HTTP 404 prefix dropped");
+  expect(store.cas.has(sha256("two"))).toBe(false);
+  expect(await node("diff", "1", "work", "--path", "mine")).toContain("+two");
+  const emitted = JSON.parse(await node("emit", "--json")).trace;
+  expect(emitted.accessed_trace_ids).toEqual([1, 2, 3, 4]);
+  expect(emitted.files_count).toBe(2);
+  expect(readFileSync(join(dest, "nested/x"), "utf8")).toBe("alpha");
   for (const key of ["--prompt", "--description"])
     expect(await run(["node", bundle, "fork", key, "no"], sessionEnv, true)).toContain("400");
   const dag = JSON.parse(await admin("dag", "--group", "g", "--json"));
@@ -230,83 +263,95 @@ test("POSIX bootstrap with Node bundle through a reverse proxy, frozen mounts, r
 }, 30000);
 
 async function portablePeers() {
-  const { root, base, store, register, request, adminToken } = fixture();
-  store.updateGroup("g", { aperture_k: 1, encounter_cooldown_ms: 0 });
+  const { root, base, store, dispatcher, register, request, adminToken } = fixture();
   const bundle = join(root, "nest.mjs");
   writeFileSync(bundle, await (await request("/cli/nest.mjs", adminToken)).text());
   function peer(id: string) {
     const token = register(id);
     const work = join(root, id, "work");
     mkdirSync(work, { recursive: true });
-    async function run(command: string) {
-      const child = Bun.spawn(["node", bundle, command], {
+    async function run(...command: string[]) {
+      const child = Bun.spawn(["node", bundle, ...command, "--json"], {
         cwd: work,
-        env: { PATH: process.env.PATH!, NEST_URL: base, NEST_SESSION_ID: id, NEST_TOKEN: token, NEST_WORK_DIR: work, NEST_HOME: join(root, id) },
-        stdout: "pipe", stderr: "pipe",
+        env: {
+          PATH: process.env.PATH!,
+          NEST_URL: base,
+          NEST_SESSION_ID: id,
+          NEST_TOKEN: token,
+          NEST_WORK_DIR: work,
+          NEST_HOME: join(root, id),
+        },
+        stdout: "pipe",
+        stderr: "pipe",
       });
       const [code, out, err] = await Promise.all([
-        child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
       ]);
       if (code) throw Error(err + out);
       return JSON.parse(out);
     }
     return { work, token, run };
   }
-  return { store, request, peer };
+  return { store, request, peer, dispatcher };
 }
 
-test("portable Node emit records oversized omissions locally and in a peer's sync", async () => {
+test("portable Node emit records oversized omissions locally and in a peer's metadata", async () => {
   const { peer, store, request } = await portablePeers();
   const a = peer("a");
   const skipped = [{ path: "dummy.npz", size: 3 << 20, reason: "exceeds_max_file_bytes" }];
-  for (const invalid of [[{ ...skipped[0], path: "../bad" }], [{ ...skipped[0], size: -1 }],
-    [{ ...skipped[0], reason: "other" }], Array(257).fill(skipped[0])]) {
-    expect((await request("/api/workspace/emit", a.token, { session_id: "a", entries: [], skipped: invalid })).status).toBe(400);
+  for (const invalid of [
+    [{ ...skipped[0], path: "../bad" }],
+    [{ ...skipped[0], size: -1 }],
+    [{ ...skipped[0], reason: "other" }],
+    Array(257).fill(skipped[0]),
+  ]) {
+    expect(
+      (await request("/api/workspace/emit", a.token, { session_id: "a", entries: [], skipped: invalid }))
+        .status,
+    ).toBe(400);
   }
   for (const path of ["learner.py", "test_falsify.py"]) writeFileSync(join(a.work, path), path);
   writeFileSync(join(a.work, "dummy.npz"), Buffer.alloc(3 << 20));
   const result = await a.run("emit");
   expect(result.skipped).toEqual(skipped);
-  expect(store.cas.tree(result.trace.tree_hash).map((e) => e.path)).toEqual(["learner.py", "test_falsify.py"]);
+  expect(store.cas.tree(result.trace.tree_hash).map((e) => e.path)).toEqual([
+    "learner.py",
+    "test_falsify.py",
+  ]);
   expect(JSON.parse(readFileSync(join(a.work, ".nest/skipped"), "utf8"))).toEqual(skipped);
   await expect(a.run("emit")).rejects.toThrow("Empty diff (skipped 1 oversized files)");
   const b = peer("b");
   writeFileSync(join(b.work, "own"), "own");
   await b.run("emit");
-  await b.run("sync");
-  const slot = join(b.work, ".nest/peers/slot-0");
-  expect(JSON.parse(readFileSync(slot + ".meta", "utf8")).skipped_files).toEqual(skipped);
-  expect(readFileSync(join(b.work, ".nest/horizon"), "utf8")).toContain("[skipped: dummy.npz (3145728B)]");
+  const pulled = await b.run("pull", "1");
+  expect(JSON.parse(readFileSync(pulled.path + ".json", "utf8")).skipped_files).toEqual(skipped);
+  expect((await b.run("log")).traces[0].skipped).toEqual(skipped);
   expect(JSON.parse(readFileSync(join(b.work, ".nest/skipped"), "utf8"))).toEqual([]);
 });
 
-test("Node sync mounts a retired author's earlier edit with a one-line reverse diff", async () => {
-  const { peer, store } = await portablePeers();
-  const a = peer("a");
-  const path = join(a.work, "learner.py");
-  const lines = Array.from({ length: 200 }, (_, i) => "value_" + i).join("\n");
-  writeFileSync(path, lines);
-  const old = (await a.run("emit")).trace;
-  writeFileSync(path, lines.replace("value_100", "replacement"));
-  const next = (await a.run("emit")).trace;
-  store.updateSession("a", { state: "retired" });
-  const b = peer("b");
-  writeFileSync(join(b.work, "own"), "one");
-  await b.run("emit");
-  const random = Math.random;
-  try {
-    Math.random = () => 0;
-    expect((await b.run("sync")).slots[0].trace_id).toBe(next.id);
-  } finally {
-    Math.random = random;
-  }
-  writeFileSync(join(b.work, "own"), "two");
-  await b.run("emit");
-  await b.run("sync");
-  const slot = join(b.work, ".nest/peers/slot-0");
-  expect(JSON.parse(readFileSync(slot + ".meta", "utf8"))).toMatchObject({
-    trace_id: old.id, diff_base: "trace:" + next.id, added: 1, removed: 1,
-  });
-  expect(readFileSync(slot + ".diff", "utf8")).toContain("-replacement\n+value_100\n");
-  expect(readFileSync(join(slot, "learner.py"), "utf8")).toBe(lines);
+test("Node bundle wake lifecycle: partial log, deferred observation, and confirmed delivery", async () => {
+  const { peer, store, dispatcher } = await portablePeers();
+  const a = peer("writer"),
+    b = peer("reader");
+  store.updateSession("reader", { state: "idle" });
+  const publish = async (value: string) => {
+    writeFileSync(join(a.work, "change.ts"), value);
+    await a.run("emit");
+  };
+  await publish("first");
+  await publish("second");
+  await b.run("log", "--limit", "1");
+  expect(store.session("reader").env_cursor_trace_id).toBe(0);
+  store.stageWakes();
+  expect(store.pendingTargetSessions()).toEqual(["reader"]);
+  await b.run("search", "absent", "--trace", "t1");
+  await dispatcher.drainOnce();
+  expect(store.listDeliveries()[0].status).toBe("cancelled");
+  await publish("third");
+  await dispatcher.drainOnce();
+  expect(store.session("reader").env_cursor_trace_id).toBe(3);
+  expect(store.inWakeTurn("reader")).toBe(true);
+  expect((await b.run("diff", "work", "t3", "--path", "**/*.ts")).diff).toContain("third");
 });

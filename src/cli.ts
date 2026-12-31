@@ -2,10 +2,19 @@ import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync, openSync, existsSync, lstatSync, readdirSync } from "node:fs";
 import { resolve, join, dirname } from "node:path";
 import { getDefaultNestUrl, getNestPaths, loadLocalToken, saveSessionToken } from "./paths.ts";
-import { canonical, directory, snapshot, materialize, removeTree, type CasTreeEntry } from "./cas.ts";
+import {
+  canonical,
+  diffSummary,
+  filterTree,
+  directory,
+  snapshot,
+  materialize,
+  removeTree,
+  type CasTreeEntry,
+} from "./cas.ts";
 import type { Trace, SessionRecord } from "./types.ts";
 import { parseArgs } from "node:util";
-function parseOpts(args: string[], keys: string, max = 0) {
+function parseOpts(args: string[], keys: string, max = 0, min = max) {
   const options = Object.fromEntries(
     keys
       .split(" ")
@@ -13,14 +22,25 @@ function parseOpts(args: string[], keys: string, max = 0) {
       .map((k) => [
         k,
         {
-          type: ["all-traces", "no-rex", "detach-only"].includes(k)
+          type: [
+            "stat",
+            "leaves",
+            "heads",
+            "fixed",
+            "unaccessed",
+            "ignore-case",
+            "all-traces",
+            "no-rex",
+            "detach-only",
+          ].includes(k)
             ? ("boolean" as const)
             : ("string" as const),
         },
       ]),
   );
   const { values, positionals } = parseArgs({ args, options, allowPositionals: true });
-  if (positionals.length !== max) throw Error("Expected " + max + " positional arguments");
+  if (positionals.length < min || positionals.length > max)
+    throw Error("Expected " + max + " positional arguments");
   return { opts: values, pos: positionals };
 }
 interface GlobalFlags {
@@ -49,7 +69,8 @@ function extractGlobalFlags(argv: string[]): { flags: GlobalFlags; rest: string[
       if (seen.has(a)) throw new Error(`Duplicate option: ${a}`);
       seen.add(a);
       const value = argv[++i];
-      if (!value?.trim() || value.startsWith("--") || value === "-h") throw new Error(`${a} requires a value`);
+      if (!value?.trim() || value.startsWith("--") || value === "-h")
+        throw new Error(`${a} requires a value`);
       if (a === "--url") url = value.replace(/\/+$/, "");
       if (a === "--home") process.env.NEST_HOME = value;
       if (a === "--token") token = value;
@@ -128,9 +149,7 @@ async function manageService(
         const endpoint = mcp ? { mcp_url: `${url}/mcp` } : { url };
         if (flags.json) console.log(JSON.stringify({ ...info, pid: child.pid, ...endpoint }));
         else {
-          const details = mcp
-            ? `nest_reachable=${info.nest_reachable}`
-            : `rex=${info.rex}`;
+          const details = mcp ? `nest_reachable=${info.nest_reachable}` : `rex=${info.rex}`;
           console.log(
             `${name} started (pid ${child.pid}, ${mcp ? url + "/mcp" : url}, ${details})\nlog: ${logPath}`,
           );
@@ -208,7 +227,8 @@ async function handleMcp(flags: GlobalFlags, args: string[]): Promise<void> {
     try {
       const r = await fetch(healthUrl);
       const d = (await r.json()) as Record<string, unknown>;
-      if (flags.json) console.log(JSON.stringify({ running: r.ok, mcp_url: `http://${host}:${port}/mcp`, ...d }));
+      if (flags.json)
+        console.log(JSON.stringify({ running: r.ok, mcp_url: `http://${host}:${port}/mcp`, ...d }));
       else
         console.log(
           `running (http://${host}:${port}/mcp) nest_url=${d.nest_url} nest_reachable=${d.nest_reachable}`,
@@ -224,13 +244,17 @@ async function handleMcp(flags: GlobalFlags, args: string[]): Promise<void> {
   throw new Error(`Unknown mcp subcommand: ${sub}`);
 }
 
-const help = `Nest v3
-  nest init | emit | sync | pin <slot> | unpin <slot> | fork [self|<slot>|--clean]
+const help = `Nest v4
+  nest init | emit | fork [self|t<ID>|--clean]
+  nest log [--since T] [--author ID] [--ancestors T] [--leaves] [--unaccessed] [--stat] [--limit N]
+  nest search PATTERN [--path GLOB] [--trace T] [--leaves] [--heads] [--fixed] [--ignore-case] [--limit N]
+  nest diff A [B] [--stat] [--path PREFIX_OR_GLOB]   (work, seed, parent, self, t<ID>, t<ID>^)
+  nest pull T
   nest claim <code> | bootstrap <code>
   nest daemon start|run|stop|status
   nest mcp start|serve|stdio|stop|status
   nest group ls | show|stop|resume <id>
-  nest group set <id> [--aperture K] [--max-sessions N] [--max-forks N] [--cooldown SEC] [--default-env E] [--brief B]
+  nest group set <id> [--max-sessions N] [--max-forks N] [--default-env E] [--brief B]
   nest group seed <id> [--input DIR] [--work DIR]
   nest spawn --group ID [--id H] [--harness H] [--host X] [--env E] [--model M] [--cwd DIR] [--prompt TEXT]
   nest ls | dag | events | deliveries [--group ID] [--json]
@@ -260,7 +284,13 @@ async function main() {
       },
       body: JSON.stringify(body),
     });
-    const data = await r.json();
+    const raw = await r.text();
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      throw Error("HTTP " + r.status + " " + raw.slice(0, 200).replace(/\s+/g, " "));
+    }
     if (!r.ok) throw Error(r.status + " " + data.error);
     return data;
   }
@@ -299,22 +329,93 @@ async function main() {
     return;
   }
   if (cmd === "fork") {
-    if (args.length > 1 || (args.length && !/^(self|--clean|(?:slot-)?[0-7])$/.test(args[0])))
-      throw Error("400 fork accepts only self, a slot or --clean");
+    if (args.length > 1 || (args.length && !/^(--clean|(?:self|parent|t?[0-9]+)\^*)$/.test(args[0])))
+      throw Error("400 fork accepts only self, a trace or --clean");
     return show(
-      await api("workspace/fork", { session_id, source: args[0] === "--clean" ? "clean" : (args[0] ?? "self") }),
+      await api("workspace/fork", {
+        session_id,
+        source: args[0] === "--clean" ? "clean" : (args[0] ?? "self"),
+      }),
     );
   }
-  if (cmd === "pin" || cmd === "unpin")
-    return show(await api("workspace/" + cmd, { session_id, slot: parseOpts(args, "", 1).pos[0] }));
-  if (["init", "sync", "emit"].includes(cmd)) {
-    parseOpts(args, "");
-    const work = resolve(process.env.NEST_WORK_DIR || process.cwd());
+  const work = resolve(process.env.NEST_WORK_DIR || process.cwd());
+  if (cmd === "log" || cmd === "search") {
+    const log = cmd === "log";
+    const { opts, pos } = parseOpts(
+      args,
+      log
+        ? "since author ancestors leaves unaccessed stat limit"
+        : "path trace leaves heads fixed ignore-case limit",
+      log ? 0 : 1,
+    );
+    const { "ignore-case": ignore_case, ...filters } = opts;
+    const data = await api("workspace/" + cmd, { session_id, ...filters, ignore_case, pattern: pos[0] });
+    if (flags.json) return show(data);
+    if (log) {
+      console.log(
+        `group=${data.group} total=${data.total} latest=${data.latest_trace_id ? "t" + data.latest_trace_id : "none"} showing=${data.traces.length}`,
+      );
+      for (const t of data.traces as (Trace & { stat?: string })[]) {
+        const skipped = t.skipped.map((e) => e.path + " (" + e.size + "B)").join(", ");
+        console.log(
+          `t${t.id} author=${t.author} seq=${t.seq} parent=${t.parent_id ? "t" + t.parent_id : "seed"} accessed=[${t.accessed_trace_ids.map((n) => "t" + n)}] files=${t.files_count} bytes=${t.total_bytes} ${t.created_at}` +
+            (skipped ? " [skipped: " + skipped + "]" : ""),
+        );
+        if (t.stat) console.log("  " + t.stat.replaceAll("\n", "\n  "));
+      }
+    } else
+      for (const m of data.matches)
+        console.log(
+          `t${m.latest_trace_id} (origin t${m.origin_trace_id}, origin_author=${m.origin_author}, author=${m.author}) ${m.path}${m.line ? ":" + m.line : ""}: ${m.text}`,
+        );
+    return;
+  }
+  if (cmd === "diff") {
+    const { pos, opts } = parseOpts(args, "stat path", 2, 1);
+    const [from, to] = pos.length === 2 ? pos : [pos[0] === "work" ? "parent" : "work", pos[0]];
+    const local = from === "work" || to === "work";
+    const snap = local ? snapshot(work, { autoSkip: true }) : undefined;
+    let data = await api(local ? "workspace/tree" : "workspace/diff", { session_id, from, to, ...opts });
+    if (snap) {
+      const dirty = filterTree(snap.entries, opts.path as string | undefined);
+      const remote: CasTreeEntry[] = data.tree;
+      const sha256s = [...new Set(remote.map((e) => e.sha256).filter((h) => !snap.blobs.has(h)))];
+      const { blobs } = sha256s.length
+        ? await api("cas/fetch-blobs", { session_id, sha256s })
+        : { blobs: {} };
+      const summary = diffSummary(from === "work" ? dirty : remote, to === "work" ? dirty : remote, {
+        read: (h) => snap.blobs.get(h) ?? Buffer.from(blobs[h], "base64"),
+      });
+      data = { from: data.from, to: data.to, ...summary };
+    }
+    if (flags.json) return show(data);
+    return console.log(
+      `# diff ${data.from} -> ${data.to} (files=${data.files} +${data.added} -${data.removed})\n${opts.stat ? data.stat : data.diff}`,
+    );
+  }
+  if (["init", "emit", "pull"].includes(cmd)) {
+    const { pos } = parseOpts(args, "", cmd === "pull" ? 1 : 0);
+
     if (work === dirname(work)) throw Error("Cannot use filesystem root as workspace");
     const input = resolve(process.env.NEST_INPUT_DIR || join(dirname(work), "input"));
-    const managed = join(work, ".nest"),
-      peers = join(managed, "peers");
+    const managed = join(work, ".nest");
     const state = join(managed, "state.json");
+    if (cmd === "pull") {
+      directory(work);
+      directory(managed);
+      const traces = join(managed, "traces");
+      directory(traces);
+      const { trace, tree } = await api("workspace/pull", { session_id, trace: pos[0] });
+      const dest = join(traces, "t" + trace.id);
+      await download(dest, tree);
+      const { id, skipped, ...rest } = trace;
+      const meta = { trace_id: id, ...rest, skipped_files: skipped };
+      write(dest + ".json", JSON.stringify(meta, null, 2));
+      if (flags.json) return show({ path: dest, ...meta });
+      return console.log(
+        `${dest} author=${trace.author} files=${trace.files_count} bytes=${trace.total_bytes} skipped=${skipped.length}`,
+      );
+    }
     const snap = cmd === "emit" ? snapshot(work, { autoSkip: true }) : undefined;
     if (snap) {
       directory(managed);
@@ -343,7 +444,7 @@ async function main() {
       directory(work);
     }
     directory(managed);
-    directory(peers);
+
     function write(file: string, value: string) {
       removeTree(file);
       writeFileSync(file, value, { flag: "wx", mode: file === state ? 0o600 : 0o444 });
@@ -364,36 +465,22 @@ async function main() {
       );
       return show(result);
     }
-    const slots = [];
-    for (const p of result.slots) {
-      if (!/^slot-[0-7]$/.test(p.slot)) throw Error("Invalid slot");
-      const dest = join(peers, p.slot);
-      await download(dest, p.tree);
-      write(dest + ".meta", JSON.stringify(p.meta, null, 2));
-      write(dest + ".diff", p.diff);
-      slots.push(p.meta);
-    }
-    for (const name of readdirSync(peers))
-      if (/^slot-\d+(\.(diff|meta))?$/.test(name) && !slots.some((s) => s.slot === name.split(".")[0]))
-        removeTree(join(peers, name));
-    write(join(managed, "horizon"), result.horizon);
     const data = {
       session_id: result.session_id,
       group_id: result.group_id,
       parent_trace_id: result.parent_trace_id,
       seq: result.emit_seq,
       input_tree_hash: result.input_tree_hash,
-      slots,
     };
     write(state, JSON.stringify(data, null, 2));
-    return show({ ...data, genesis_locked: result.genesis_locked, horizon: result.horizon });
+    return show(data);
   }
   if (cmd === "group") {
     const [sub, ...extra] = args;
     if (sub === "ls") return show(await api("groups"));
     const keys =
       sub === "set"
-        ? "aperture max-sessions max-forks cooldown default-env brief"
+        ? "max-sessions max-forks default-env brief"
         : sub === "seed"
           ? "input work"
           : sub === "stop"
@@ -415,18 +502,16 @@ async function main() {
         }),
       );
     if (sub !== "set") throw Error("Invalid group command");
-    function n(k: string, scale = 1) {
+    function n(k: string) {
       if (o[k] === undefined) return;
-      const value = Number(o[k]) * scale;
+      const value = Number(o[k]);
       if (!Number.isSafeInteger(value) || value < 0) throw Error("Invalid " + k);
       return value;
     }
     return show(
       await api(path, {
-        aperture_k: n("aperture"),
         session_cap: n("max-sessions"),
         max_forks: n("max-forks"),
-        encounter_cooldown_ms: n("cooldown", 1000),
         brief: o.brief,
         default_env: o["default-env"],
       }),
@@ -471,7 +556,9 @@ async function main() {
   if (["dag", "events", "deliveries", "ls", "hosts", "harnesses", "environments", "usage"].includes(cmd)) {
     const { opts } = parseOpts(args, cmd === "usage" ? "provider" : "group host since limit");
     return show(
-      await api((cmd === "ls" ? "sessions" : cmd) + "?" + new URLSearchParams(opts as Record<string, string>)),
+      await api(
+        (cmd === "ls" ? "sessions" : cmd) + "?" + new URLSearchParams(opts as Record<string, string>),
+      ),
     );
   }
   throw Error("Unknown command " + cmd);

@@ -137,7 +137,7 @@ export interface HarnessConfig {
   submit_key?: string;
   /** Keys sent before closing a managed block on interrupt/stop (default: ["escape", "ctrl+c"]). */
   interrupt_keys?: string[];
-  /** OSC 7501 app names or foreground process names that identify this harness during `nest sync`. */
+  /** OSC 7501 app names or foreground process names that identify this harness. */
   app_names?: string[];
   /** Regex matching an empty/idle input line in `rex capture` (guards attached sessions against typing over human input). */
   empty_prompt_pattern?: string;
@@ -175,10 +175,9 @@ export interface SessionRecord {
   latest_trace_id: number | null;
   seed_trace_id: number | null;
   emit_seq: number;
-  last_fork_emit_seq: number;
   empty_wake_streak: number;
   emitted_in_current_turn: number;
-  last_encounter_rotated_at: number;
+  env_cursor_trace_id: number;
   last_wake_at: number;
   seed_tree_hash: string;
 
@@ -191,11 +190,8 @@ export interface GroupRecord {
   id: string;
   stopped: boolean;
   session_cap: number | null;
-  aperture_k: number;
   max_forks: number | null;
-  encounter_cooldown_ms: number;
   last_trace_id: number;
-  last_quiescence_trace_id: number;
   input_tree_hash: string;
   seed_work_tree_hash: string;
 
@@ -324,21 +320,8 @@ export interface Trace {
   seq: number;
   tree_hash: string;
   parent_id: number | null;
-  seen_trace_ids: number[];
-  minhash: number[];
+  accessed_trace_ids: number[];
   files_count: number;
   total_bytes: number;
   created_at: string;
-}
-export interface PeerSlot {
-  session_id: string;
-  slot_index: number;
-  kind: "pin" | "encounter";
-  target_author: string | null;
-  trace_id: number | null;
-  staged_trace_id: number | null;
-  prev_trace_id: number | null;
-  mounted_at_emit_seq: number;
-  pending_wake_rotation: number;
-  updated_at: string;
 }
