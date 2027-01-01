@@ -4,6 +4,7 @@ package workspace
 import (
 	"bytes"
 	"cmp"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -136,6 +137,34 @@ func SafePath(name string) bool {
 		}
 	}
 	return true
+}
+
+func CleanPath(p string) (string, bool) {
+	p = strings.TrimRight(filepath.ToSlash(p), "/")
+	return p, SafePath(p)
+}
+
+// SelectPaths keeps tree order and reports the first unmatched literal path.
+func SelectPaths(tree []Entry, paths []string) ([]Entry, string) {
+	out := []Entry{}
+	found := make([]bool, len(paths))
+	for _, e := range tree {
+		match := false
+		for i, p := range paths {
+			if e.Path == p || strings.HasPrefix(e.Path, p+"/") {
+				found[i], match = true, true
+			}
+		}
+		if match {
+			out = append(out, e)
+		}
+	}
+	for i, ok := range found {
+		if !ok {
+			return out, paths[i]
+		}
+	}
+	return out, ""
 }
 
 type limits struct{ file, bytes, count int64 }
@@ -498,10 +527,10 @@ func Materialize(root string, entries []Entry, read func(string) ([]byte, error)
 func MaterializePull(root string, entries []Entry, read func(string) ([]byte, error)) error {
 	return materialize(root, entries, read, true, 0755)
 }
-func materialize(root string, entries []Entry, read func(string) ([]byte, error), ro bool, dirMode os.FileMode) error {
+func verifiedTree(entries []Entry, read func(string) ([]byte, error)) ([]Entry, map[string][]byte, error) {
 	tree, err := Canonical(entries)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	data := map[string][]byte{}
 	for _, e := range tree {
@@ -509,16 +538,24 @@ func materialize(root string, entries []Entry, read func(string) ([]byte, error)
 		if !ok {
 			b, err = read(e.SHA256)
 			if err != nil {
-				return err
+				return nil, nil, err
 			}
 			if SHA256(b) != e.SHA256 {
-				return fmt.Errorf("Invalid contents %s", e.Path)
+				return nil, nil, fmt.Errorf("Invalid contents %s", e.Path)
 			}
 			data[e.SHA256] = b
 		}
 		if int64(len(b)) != e.Size {
-			return fmt.Errorf("Invalid contents %s", e.Path)
+			return nil, nil, fmt.Errorf("Invalid contents %s", e.Path)
 		}
+	}
+	return tree, data, nil
+}
+
+func materialize(root string, entries []Entry, read func(string) ([]byte, error), ro bool, dirMode os.FileMode) error {
+	tree, data, err := verifiedTree(entries, read)
+	if err != nil {
+		return err
 	}
 	if err := RemoveTree(root); err != nil {
 		return err
@@ -526,6 +563,27 @@ func materialize(root string, entries []Entry, read func(string) ([]byte, error)
 	if err := Directory(root); err != nil {
 		return err
 	}
+	return writeTree(root, tree, data, ro, dirMode)
+}
+
+func writeEntry(root *os.Root, path string, data []byte, mode os.FileMode) error {
+	f, err := root.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err == nil {
+		err = f.Chmod(mode)
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		root.Remove(path)
+	}
+	return err
+}
+
+func writeTree(root string, tree []Entry, data map[string][]byte, ro bool, dirMode os.FileMode) error {
 	dir, err := os.OpenRoot(root)
 	if err != nil {
 		return err
@@ -535,23 +593,12 @@ func materialize(root string, entries []Entry, read func(string) ([]byte, error)
 		if err := dir.MkdirAll(filepath.Dir(e.Path), 0700); err != nil {
 			return err
 		}
-		f, err := dir.OpenFile(e.Path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			return err
-		}
 		mode := os.FileMode(e.Mode)
 		if ro {
 			mode &= 0555
 		}
-		if _, err = f.Write(data[e.SHA256]); err == nil {
-			err = f.Chmod(mode)
-		}
-		closeErr := f.Close()
-		if err != nil {
+		if err := writeEntry(dir, e.Path, data[e.SHA256], mode); err != nil {
 			return err
-		}
-		if closeErr != nil {
-			return closeErr
 		}
 	}
 	if ro {
@@ -563,6 +610,117 @@ func materialize(root string, entries []Entry, read func(string) ([]byte, error)
 		})
 	}
 	return nil
+}
+
+func MaterializeCheckout(work string, entries []Entry, read func(string) ([]byte, error)) error {
+	tree, data, err := verifiedTree(entries, read)
+	if err != nil {
+		return err
+	}
+	stage, err := os.MkdirTemp(work, ".checkout-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	if err := writeTree(stage, tree, data, false, 0700); err != nil {
+		return err
+	}
+	next, err := os.ReadDir(stage)
+	if err != nil {
+		return err
+	}
+	current, err := os.ReadDir(work)
+	if err != nil {
+		return err
+	}
+	for _, e := range current {
+		name := e.Name()
+		if lower(name) == ".nest" || name == filepath.Base(stage) || ignored(name) {
+			continue
+		}
+		if err := RemoveTree(filepath.Join(work, name)); err != nil {
+			return err
+		}
+	}
+	for _, e := range next {
+		if err := os.Rename(filepath.Join(stage, e.Name()), filepath.Join(work, e.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func overlayCollision(root *os.Root, path string) (string, error) {
+	for i, c := range path + "/" {
+		if c != '/' {
+			continue
+		}
+		p := path[:i]
+		info, err := root.Lstat(p)
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return "", fmt.Errorf("Unsafe checkout path %s", p)
+		}
+		if p == path && info.IsDir() || p != path && info.Mode().IsRegular() {
+			return p, nil
+		}
+	}
+	return "", nil
+}
+
+func Overlay(work string, entries []Entry, read func(string) ([]byte, error)) error {
+	tree, data, err := verifiedTree(entries, read)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(work)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for _, e := range tree {
+		if _, err := overlayCollision(root, e.Path); err != nil {
+			return err
+		}
+	}
+	for _, e := range tree {
+		if err := overlayEntry(root, e, data[e.SHA256]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func overlayEntry(root *os.Root, e Entry, data []byte) error {
+	collision, err := overlayCollision(root, e.Path)
+	if err != nil {
+		return err
+	}
+	if collision != "" && collision != e.Path {
+		if err := root.Remove(collision); err != nil {
+			return err
+		}
+	}
+	parent := filepath.Dir(e.Path)
+	if err := root.MkdirAll(parent, 0700); err != nil {
+		return err
+	}
+	tmp := filepath.Join(parent, ".checkout-"+rand.Text())
+	if err := writeEntry(root, tmp, data, os.FileMode(e.Mode)); err != nil {
+		return err
+	}
+	defer root.Remove(tmp)
+	if collision == e.Path {
+		if err := root.RemoveAll(e.Path); err != nil {
+			return err
+		}
+	}
+	return root.Rename(tmp, e.Path)
 }
 
 func Text(data []byte, max int) (string, bool) {

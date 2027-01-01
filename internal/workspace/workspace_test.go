@@ -295,3 +295,96 @@ func TestPatchBudgets(t *testing.T) {
 		t.Fatal(err, d)
 	}
 }
+
+func TestCheckoutPreflight(t *testing.T) {
+	work := t.TempDir()
+	write(t, filepath.Join(work, "a"), []byte("old"), 0644)
+	data := []byte("new")
+	read := func(string) ([]byte, error) { return data, nil }
+	a := Entry{"a", SHA256(data), 3, 0644}
+	unchanged := func() {
+		t.Helper()
+		files, err := os.ReadDir(work)
+		if err != nil || len(files) != 1 {
+			t.Fatal(files, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(work, "a")); err != nil || string(got) != "old" {
+			t.Fatal(string(got), err)
+		}
+	}
+	for _, apply := range []func(string, []Entry, func(string) ([]byte, error)) error{MaterializeCheckout, Overlay} {
+		for _, bad := range []Entry{
+			{"z", SHA256([]byte("bad")), 3, 0644},
+			{"z", a.SHA256, 2, 0644},
+			{"a/b", a.SHA256, 3, 0644},
+			{".Nest/state.json", a.SHA256, 3, 0644},
+		} {
+			if err := apply(work, []Entry{a, bad}, read); err == nil {
+				t.Fatal("accepted", bad)
+			}
+			unchanged()
+		}
+	}
+	long := Entry{strings.Repeat("z", 1024), a.SHA256, 3, 0644}
+	if err := MaterializeCheckout(work, []Entry{a, long}, read); err == nil {
+		t.Fatal("expected staging failure")
+	}
+	unchanged()
+}
+
+func TestOverlaySymlinks(t *testing.T) {
+	work := t.TempDir()
+	write(t, filepath.Join(work, "a"), []byte("old"), 0644)
+	if err := os.Mkdir(filepath.Join(work, "dir"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("..", filepath.Join(work, "dir", "link")); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("new")
+	for _, path := range []string{"dir/link", "dir/link/a", "dir/link/sub/file"} {
+		tree := []Entry{{"a", SHA256(data), 3, 0644}, {path, SHA256(data), 3, 0644}}
+		if err := Overlay(work, tree, func(string) ([]byte, error) { return data, nil }); err == nil {
+			t.Fatal("accepted symlink", path)
+		}
+		if got, err := os.ReadFile(filepath.Join(work, "a")); err != nil || string(got) != "old" {
+			t.Fatal(string(got), err)
+		}
+		if _, err := os.Readlink(filepath.Join(work, "dir", "link")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestOverlayCollisions(t *testing.T) {
+	work := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(work, "dir/tofile"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"dir/tofile/old", "dir/todir", "dir/replace"} {
+		write(t, filepath.Join(work, path), []byte("old"), 0644)
+	}
+	if err := os.Link(filepath.Join(work, "dir/replace"), filepath.Join(work, "dir/sibling")); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("new")
+	tree := []Entry{
+		{"dir/tofile", SHA256(data), 3, 0644},
+		{"dir/todir/sub/run", SHA256(data), 3, 0755},
+		{"dir/todir/other", SHA256(data), 3, 0644},
+		{"dir/replace", SHA256(data), 3, 0755},
+	}
+	if err := Overlay(work, tree, func(string) ([]byte, error) { return data, nil }); err != nil {
+		t.Fatal(err)
+	}
+	tree = append(tree, Entry{"dir/sibling", SHA256([]byte("old")), 3, 0644})
+	snap, err := Snapshot(work, true)
+	if err != nil || len(ChangedPaths(tree, snap.Entries)) != 0 {
+		t.Fatal(snap, err)
+	}
+	for _, e := range tree {
+		if st, err := os.Stat(filepath.Join(work, e.Path)); err != nil || st.Mode().Perm() != os.FileMode(e.Mode) {
+			t.Fatal(e.Path, st, err)
+		}
+	}
+}

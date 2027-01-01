@@ -350,3 +350,109 @@ func TestLogPopulationScopeAndStates(t *testing.T) {
 		t.Fatal(peers)
 	}
 }
+
+func TestCheckoutValidation(t *testing.T) {
+	api := newAPI(t, nil)
+	api.register("author", "g")
+	token := api.register("reader", "g")
+	other := api.register("other", "outside")
+	f := wsFixture{Store: api.s, t: t}
+	file := f.entry("src/file", "peer")
+	f.publish("author", file)
+	own := f.emit("reader", "mine")
+	events, err := f.events("", "", 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const path = "/api/workspace/checkout"
+	for _, paths := range []any{nil, "src", 1, M{}, []any{nil}, []any{true}, []any{"src", 2},
+		[]string{""}, []string{"../x"}, []string{"src//x"}, []string{"/x"}, []string{".Nest/"}, []string{"x/.git"}, []string{"a\nb"}} {
+		api.post(path, token, M{"trace": "t1", "paths": paths, "force": true}, 400)
+	}
+	for _, force := range []any{nil, "true", 1} {
+		api.post(path, token, M{"trace": "t1", "force": force}, 400)
+	}
+	api.post(path, other, M{"trace": "t1", "force": true}, 404)
+	for _, missing := range []string{"src/*", "sr", "SRC", "absent"} {
+		got := api.post(path, token, M{"trace": "t1", "paths": []string{"src", missing + "/"}}, 404)
+		if got["error"] != "Path not found in t1: "+missing {
+			t.Fatal(got)
+		}
+	}
+	for _, hash := range []string{"", workspace.EmptyTreeHash, workspace.SHA256([]byte("dirty"))} {
+		got := api.post(path, token, M{"trace": "t1", "work_tree_hash": hash}, 409)
+		if got["error"] != "Work has unemitted local edits; run 'nest emit' to save, 'nest diff' to inspect, or pass --force" {
+			t.Fatal(got)
+		}
+	}
+	if got, err := f.events("", "", 0, 100); err != nil || !reflect.DeepEqual(got, events) {
+		t.Fatal(got, err)
+	}
+	var count int
+	if err := f.db.QueryRow("SELECT count(*) FROM session_trace_access").Scan(&count); err != nil || count != 0 || f.member("reader").ReadSeq != 0 {
+		t.Fatal(count, err)
+	}
+	f.access("reader", file, false)
+	got := api.post(path, token, M{"trace": "self^", "work_tree_hash": own.TreeHash}, 200)
+	if got["trace"] != nil || got["trace_id"] != nil || got["ref"] != "seed" ||
+		!reflect.DeepEqual(got["tree"], []any{}) || !reflect.DeepEqual(got["paths"], []any{}) {
+		t.Fatal(got)
+	}
+	api.post(path, token, M{"trace": "t1", "force": true}, 200)
+	f.access("reader", file, true)
+}
+
+func TestCheckoutAccess(t *testing.T) {
+	f := newWorkspace(t, "author", "reader")
+	a, b, c := f.entry("src/a", "one"), f.entry("src/b", "two"), f.entry("src2/c", "other")
+	f.publish("author", c, b, a)
+	f.emit("author", "next")
+	got := f.call("checkout", "reader", M{"trace": "t2^", "paths": []string{"src/b", "src/", "src"}})
+	if !reflect.DeepEqual(got["tree"], []workspace.Entry{a, b}) || got["files"] != 2 || got["total_bytes"] != int64(6) {
+		t.Fatal(got)
+	}
+	f.access("reader", a, true)
+	f.access("reader", b, true)
+	f.access("reader", c, false)
+	if s := f.member("reader"); s.ReadSeq != 1 || s.WakeCursorTraceID != 1 || currentParent(s) != nil {
+		t.Fatal(s)
+	}
+	f.call("checkout", "reader", M{"trace": "t2", "force": true})
+	f.call("checkout", "reader", M{"trace": "seed", "work_tree_hash": workspace.EmptyTreeHash})
+	events, err := f.events("g", "", 0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payloads []M
+	for _, e := range events {
+		if e.Source == "reader" && strings.HasPrefix(e.Type, "workspace.") {
+			if e.Type != "workspace.checkout" {
+				t.Fatal(e)
+			}
+			payloads = append(payloads, e.Payload)
+		}
+	}
+	want := []M{
+		{"ref": "t1", "trace_id": 1, "trace_ids": []int{1}, "mode": "selective", "paths": []string{"src/b", "src", "src"}, "files": 2, "force": false},
+		{"ref": "t2", "trace_id": 2, "trace_ids": []int{2}, "mode": "full", "paths": []string{}, "files": 1, "force": true},
+		{"ref": "seed", "trace_id": nil, "trace_ids": []int{}, "mode": "full", "paths": []string{}, "files": 0, "force": false},
+	}
+	var wire []M
+	if err := decode(want, &wire); err != nil || !reflect.DeepEqual(payloads, wire) {
+		t.Fatal(payloads, err)
+	}
+	var count int
+	if err := f.db.QueryRow("SELECT count(*) FROM session_trace_access WHERE session_id='reader' AND kind='pull' AND access_count=1").Scan(&count); err != nil || count != 2 {
+		t.Fatal(count, err)
+	}
+	if traces := f.call("log", "reader", M{"unaccessed": true})["traces"].([]logEntry); len(traces) != 0 {
+		t.Fatal(traces)
+	}
+	first := f.emit("reader", "mine")
+	if first.ParentID != nil || !slices.Equal(first.AccessedTraceIDs, []int{1, 2}) {
+		t.Fatal(first)
+	}
+	if got := f.call("checkout", "reader", M{"trace": "self", "work_tree_hash": first.TreeHash}); got["trace_id"] != first.ID {
+		t.Fatal(got)
+	}
+}

@@ -5,8 +5,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/my-name-is-yu/nest/internal/workspace"
 )
 
 func TestGlobalOptions(t *testing.T) {
@@ -186,5 +190,80 @@ func TestLogPeerSummary(t *testing.T) {
 	const peer = "peer (idle, emits=1, latest=t7, age=2h3m), "
 	if out != "# group=g sessions=14 (working=1 idle=12 hibernated=1 blocked=1) total=0 latest=none showing=0\n# peers: "+strings.Repeat(peer, 12)+"+2 more\n" {
 		t.Fatal(out)
+	}
+}
+
+func TestCheckoutArguments(t *testing.T) {
+	if len(workerHelp)+1 > 600 || !strings.Contains(workerHelp, "checkout [--force] T [PATH]...") || cards["checkout"] == "" {
+		t.Fatal(workerHelp)
+	}
+	opts, pos, err := Parse([]string{"--force", "self^", "a", "b", "--", "--literal"}, "force", 1, -1)
+	if err != nil || opts["force"] != true || strings.Join(pos, " ") != "self^ a b --literal" {
+		t.Fatal(opts, pos, err)
+	}
+	if _, _, err := Parse(nil, "", 1, 1); err == nil || err.Error() != "expected 1 positional arguments" {
+		t.Fatal(err)
+	}
+	t.Setenv("NEST_WORK_DIR", t.TempDir())
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("invalid checkout reached %s", r.URL)
+	}))
+	defer s.Close()
+	f := Flags{URL: s.URL}
+	for _, args := range [][]string{nil, {"--force"}, {"--force=false", "t1"}, {"t1", "dir", "../bad"},
+		{"seed", "/abs"}, {"self", ".NeSt/state.json"}, {"self", "x/.git"}, {"t1", "--force", "x\ty"}} {
+		if err := f.run("checkout", args); err == nil {
+			t.Fatal(args)
+		}
+	}
+}
+
+func TestCheckoutPrivateGuardAndCache(t *testing.T) {
+	work := t.TempDir()
+	t.Setenv("NEST_WORK_DIR", work)
+	data := []byte("private")
+	if err := os.WriteFile(filepath.Join(work, "local"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := workspace.Snapshot(work, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, err := workspace.TreeHash(snap.Entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body object
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || r.Method != "POST" {
+			t.Error(r.Method, err)
+		}
+		switch r.URL.Path {
+		case "/api/workspace/tree":
+			if !reflect.DeepEqual(body, object{"from": "self", "to": "work"}) {
+				t.Error(body)
+			}
+			json.NewEncoder(w).Encode(object{"tree": []workspace.Entry{}})
+		case "/api/workspace/checkout":
+			if !reflect.DeepEqual(body, object{"trace": "t1", "paths": []any{"dest"}, "force": false, "work_tree_hash": hash}) {
+				t.Error(body)
+			}
+			e := snap.Entries[0]
+			e.Path = "dest/file"
+			json.NewEncoder(w).Encode(object{"tree": []workspace.Entry{e}, "ref": "t1", "mode": "selective", "paths": []string{"dest"}, "files": 1, "total_bytes": e.Size})
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+		}
+	}))
+	defer s.Close()
+	f := Flags{URL: s.URL}
+	if err := f.run("checkout", []string{"t1", "local"}); err == nil || !strings.Contains(err.Error(), "unemitted") {
+		t.Fatal(err)
+	}
+	if err := f.run("checkout", []string{"t1", "dest/"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(work, "dest/file")); err != nil || string(got) != string(data) {
+		t.Fatal(string(got), err)
 	}
 }

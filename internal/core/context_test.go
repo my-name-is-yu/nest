@@ -381,7 +381,7 @@ func TestWorkspacePromptPhysics(t *testing.T) {
 		"local":  "workspace process sharing host compute",
 	} {
 		got := workspacePrompt("nest", kind, groupLimits{ForkLimit: 24, Remaining: 23})
-		want := "Workspace: $NEST_INPUT_DIR (read-only), $NEST_WORK_DIR (private). Tools: nest log, search, show <ref>[:<path>], diff [A [B]], pull t<ID>, emit, fork, help. Each fork starts a new peer from the clean initial workspace and runs concurrently in a separate " + resource + " (no private prompt). Idle sessions consume no turns and wake only when another peer emits an unseen trace (with no active peers, an idle session stays asleep)."
+		want := "Workspace: $NEST_INPUT_DIR (read-only), $NEST_WORK_DIR (private). Tools: nest log, search, show <ref>[:<path>], diff [A [B]], pull t<ID>, checkout [--force] <ref> [path...], emit, fork, help. Each fork starts a new peer from the clean initial workspace and runs concurrently in a separate " + resource + " (no private prompt). Idle sessions consume no turns and wake only when another peer emits an unseen trace (with no active peers, an idle session stays asleep)."
 		if got != want {
 			t.Errorf("%s: %s", kind, got)
 		}

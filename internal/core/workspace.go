@@ -150,6 +150,10 @@ func (s *Store) provenance(id string, search bool) ([]int, error) {
 }
 
 func (s *Store) recordAccess(member Session, kind string, ids []int, payload M, grants []workspace.Entry) error {
+	accessKind := kind
+	if kind == "checkout" {
+		accessKind = "pull"
+	}
 	return s.tx(func(t *Store) error {
 		if err := t.grantTree(member.ID, grants); err != nil {
 			return err
@@ -167,7 +171,7 @@ func (s *Store) recordAccess(member Session, kind string, ids []int, payload M, 
 			seen[tid] = true
 			res, err := t.db.Exec(`INSERT INTO session_trace_access(session_id,trace_id,kind,first_accessed_at,last_accessed_at,access_count)
  SELECT ?,id,?,?,?,1 FROM traces WHERE id=? AND author<>? AND group_id=? ON CONFLICT(session_id,trace_id,kind) DO UPDATE SET
- last_accessed_at=excluded.last_accessed_at,access_count=access_count+1`, member.ID, kind, at, at, tid, member.ID, member.GroupID)
+ last_accessed_at=excluded.last_accessed_at,access_count=access_count+1`, member.ID, accessKind, at, at, tid, member.ID, member.GroupID)
 			if err != nil {
 				return err
 			}
@@ -178,7 +182,7 @@ func (s *Store) recordAccess(member Session, kind string, ids []int, payload M, 
 		if payload != nil && payload["trace_ids"] == nil {
 			payload["trace_ids"] = peerIDs
 		}
-		switch kind {
+		switch accessKind {
 		case "log", "show", "diff", "pull", "seed":
 			_, err := t.db.Exec(`WITH gap AS (
  SELECT min(t.id) AS first_missing FROM sessions s JOIN traces t ON t.group_id=s.group_id
@@ -251,6 +255,8 @@ func (s *Store) workspace(op, id string, body M) (any, error) {
 		}
 		err = s.recordAccess(member, "pull", []int{t.ID}, M{"trace_id": t.ID}, tree)
 		return M{"trace": *t, "tree": tree}, err
+	case "checkout":
+		return s.workspaceCheckout(member, group, body)
 	case "show":
 		return s.workspaceShow(member, group, body)
 	case "log":
@@ -262,6 +268,70 @@ func (s *Store) workspace(op, id string, body M) (any, error) {
 	default:
 		return nil, fail(404, "Not found")
 	}
+}
+
+func (s *Store) workspaceCheckout(member Session, group Group, body M) (any, error) {
+	t, err := s.resolveTrace(member, body["trace"])
+	if err != nil {
+		return nil, err
+	}
+	label, hash := snapshot(t, group)
+	paths := []string{}
+	if v, ok := body["paths"]; ok && (decode(v, &paths) != nil || paths == nil) {
+		return nil, fail(400, "Invalid paths")
+	}
+	for i, p := range paths {
+		clean, ok := workspace.CleanPath(p)
+		if !ok {
+			return nil, fail(400, "Invalid path: "+p)
+		}
+		paths[i] = clean
+	}
+	force, ok := body["force"].(bool)
+	if _, present := body["force"]; present && !ok {
+		return nil, fail(400, "Invalid force")
+	}
+	if len(paths) == 0 && !force {
+		selfHash := or(member.SeedTreeHash, group.SeedWorkTreeHash)
+		if parent := currentParent(member); parent != nil {
+			self, err := s.trace(*parent)
+			if err != nil {
+				return nil, err
+			}
+			selfHash = self.TreeHash
+		}
+		if str(body["work_tree_hash"]) != selfHash {
+			return nil, fail(409, "Work has unemitted local edits; run 'nest emit' to save, 'nest diff' to inspect, or pass --force")
+		}
+	}
+	tree, err := s.cas.Tree(hash)
+	if err != nil {
+		return nil, err
+	}
+	mode := "full"
+	if len(paths) > 0 {
+		mode = "selective"
+		var missing string
+		tree, missing = workspace.SelectPaths(tree, paths)
+		if missing != "" {
+			return nil, fail(404, "Path not found in "+label+": "+missing)
+		}
+	}
+	var tid any
+	var ids []int
+	if t != nil {
+		tid, ids = t.ID, []int{t.ID}
+	}
+	var total int64
+	for _, e := range tree {
+		total += e.Size
+	}
+	payload := M{"ref": label, "trace_id": tid, "mode": mode, "paths": paths, "files": len(tree), "force": force}
+	if err := s.recordAccess(member, "checkout", ids, payload, tree); err != nil {
+		return nil, err
+	}
+	return M{"ref": label, "trace": t, "trace_id": tid, "mode": mode, "paths": paths,
+		"tree": tree, "files": len(tree), "total_bytes": total, "force": force}, nil
 }
 
 func (s *Store) emitTrace(id string, body M) (any, error) {

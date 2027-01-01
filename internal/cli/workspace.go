@@ -116,14 +116,16 @@ func readState(file string) (state, error) {
 }
 
 func (f Flags) workspace(cmd string, args []string) error {
-	n, keys := 0, ""
+	minArgs, maxArgs, keys := 0, 0, ""
 	switch cmd {
 	case "pull":
-		n = 1
+		minArgs, maxArgs = 1, 1
+	case "checkout":
+		minArgs, maxArgs, keys = 1, -1, "force"
 	case "emit":
 		keys = "dry-run allow-sensitive"
 	}
-	opts, pos, err := Parse(args, keys, n, n)
+	opts, pos, err := Parse(args, keys, minArgs, maxArgs)
 	if err != nil {
 		return err
 	}
@@ -133,6 +135,9 @@ func (f Flags) workspace(cmd string, args []string) error {
 	}
 	if work == filepath.Dir(work) {
 		return errors.New("cannot use filesystem root as workspace")
+	}
+	if cmd == "checkout" {
+		return f.checkout(work, pos[0], pos[1:], opts["force"] == true)
 	}
 	if cmd == "emit" {
 		info, err := os.Lstat(work)
@@ -320,6 +325,69 @@ func (f Flags) pull(managed, ref string) error {
 		return f.show(r.Trace)
 	}
 	fmt.Printf(".nest/traces/t%d (author=%s, %v files, %s; read-only files, rm -rf to clean)\n", int(id), r.Trace["author"], r.Trace["files_count"], size(int64(r.Trace["total_bytes"].(float64))))
+	return nil
+}
+
+func (f Flags) checkout(work, ref string, paths []string, force bool) error {
+	for i, p := range paths {
+		clean, ok := workspace.CleanPath(p)
+		if !ok {
+			return fmt.Errorf("invalid path: %s", p)
+		}
+		paths[i] = clean
+	}
+	snap, err := workspace.Snapshot(work, true)
+	if err != nil {
+		return err
+	}
+	hash, err := workspace.TreeHash(snap.Entries)
+	if err != nil {
+		return err
+	}
+	if len(paths) > 0 && !force {
+		var self struct{ Tree []workspace.Entry }
+		if err := f.api("workspace/tree", f.session(object{"from": "self", "to": "work"}), &self); err != nil {
+			return err
+		}
+		before, _ := workspace.SelectPaths(self.Tree, paths)
+		after, _ := workspace.SelectPaths(snap.Entries, paths)
+		if len(workspace.ChangedPaths(before, after)) > 0 {
+			return errors.New("Work has unemitted local edits; run 'nest emit' to save, 'nest diff' to inspect, or pass --force")
+		}
+	}
+	var r struct {
+		Ref, Mode  string
+		TraceID    *int `json:"trace_id"`
+		Paths      []string
+		Tree       []workspace.Entry
+		Files      int
+		TotalBytes int64 `json:"total_bytes"`
+		Force      bool
+	}
+	body := object{"trace": ref, "paths": paths, "force": force, "work_tree_hash": hash}
+	if err := f.api("workspace/checkout", f.session(body), &r); err != nil {
+		return err
+	}
+	if r.Tree == nil {
+		return errors.New("missing tree")
+	}
+	read, err := f.fetch(r.Tree, snap.Blobs)
+	if err != nil {
+		return err
+	}
+	if len(paths) == 0 {
+		err = workspace.MaterializeCheckout(work, r.Tree, read)
+	} else {
+		err = workspace.Overlay(work, r.Tree, read)
+	}
+	if err != nil {
+		return err
+	}
+	if f.JSON {
+		return f.show(object{"ref": r.Ref, "trace_id": r.TraceID, "mode": r.Mode, "paths": r.Paths,
+			"files": r.Files, "total_bytes": r.TotalBytes, "force": r.Force})
+	}
+	fmt.Printf("checked out %s into $NEST_WORK_DIR (%s, %d files, %s)\n", r.Ref, r.Mode, r.Files, size(r.TotalBytes))
 	return nil
 }
 

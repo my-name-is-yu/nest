@@ -171,7 +171,7 @@ func (h *server) route(r *http.Request) (any, error) {
 		if op == "fork" {
 			return h.fork(id)
 		}
-		if !slices.Contains([]string{"init", "emit", "log", "search", "pull", "tree", "diff", "show"}, op) {
+		if !slices.Contains([]string{"init", "emit", "log", "search", "pull", "checkout", "tree", "diff", "show"}, op) {
 			return nil, fail(403, "Forbidden")
 		}
 		if op != "emit" {

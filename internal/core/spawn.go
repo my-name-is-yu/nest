@@ -360,7 +360,7 @@ func (d *dispatcher) spawn(b M, caller *Session) (M, error) {
 }
 
 func workspacePrompt(cmd, envKind string, limits groupLimits) string {
-	prompt := "Workspace: $NEST_INPUT_DIR (read-only), $NEST_WORK_DIR (private). Tools: " + cmd + " log, search, show <ref>[:<path>], diff [A [B]], pull t<ID>, emit"
+	prompt := "Workspace: $NEST_INPUT_DIR (read-only), $NEST_WORK_DIR (private). Tools: " + cmd + " log, search, show <ref>[:<path>], diff [A [B]], pull t<ID>, checkout [--force] <ref> [path...], emit"
 	compute := ""
 	if limits.ForkLimit != 0 && limits.Remaining != 0 {
 		prompt += ", fork"

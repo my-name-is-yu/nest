@@ -613,3 +613,141 @@ func TestWorkerContext(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCLICheckout(t *testing.T) {
+	f := prepare(t)
+	f.base = f.start("daemon").URL
+	f.run("group", "set", "g", "--brief", "test")
+	seed := filepath.Join(f.home, "seed")
+	if err := os.Mkdir(seed, 0700); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(seed, "old"), "seed")
+	f.run("group", "seed", "g", "--work", "seed")
+	author := filepath.Join(f.home, "author/work")
+	work := filepath.Join(f.home, "reader/work")
+	run := func(id string, exit int, args ...string) string {
+		t.Helper()
+		dir := filepath.Join(f.home, id, "work")
+		c := f.cmd(append([]string{"--as", id}, args...)...)
+		c.Env = append(c.Env, "NEST_WORK_DIR="+dir)
+		if args[0] == "checkout" {
+			c.Dir = dir
+		}
+		out, err := c.CombinedOutput()
+		if c.ProcessState == nil || c.ProcessState.ExitCode() != exit {
+			t.Fatalf("%s %v: %v %s", id, args, err, out)
+		}
+		return string(out)
+	}
+	for _, id := range []string{"author", "reader"} {
+		f.peer(id)
+		run(id, 0, "init")
+	}
+	if err := os.Remove(filepath.Join(author, "old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(author, "src"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(author, "src/file"), "peer")
+	if err := os.WriteFile(filepath.Join(author, "run"), []byte("run"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	run("author", 0, "emit")
+	before, err := os.Stat(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(work, ".nest/state.json")
+	readState := func() string {
+		t.Helper()
+		b, err := os.ReadFile(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	initial := readState()
+	for _, dir := range []string{".git", ".venv", ".nest/traces", "src"} {
+		if err := os.Mkdir(filepath.Join(work, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(work, dir, "keep"), "local")
+	}
+	mustWrite(t, filepath.Join(work, "src/file"), "edit")
+	mustWrite(t, filepath.Join(work, "extra"), "private")
+	checkout := func(exit int, args ...string) string {
+		t.Helper()
+		return run("reader", exit, append([]string{"checkout"}, args...)...)
+	}
+	if out := checkout(1, "t1"); !strings.Contains(out, "409 Work has unemitted local edits") {
+		t.Fatal(out)
+	}
+	if out := checkout(1, "t1", "src/"); !strings.Contains(out, "unemitted local edits") {
+		t.Fatal(out)
+	}
+	if out := checkout(1, "t1", "run", "absent"); !strings.Contains(out, "404 Path not found in t1: absent") {
+		t.Fatal(out)
+	}
+	if out := run("reader", 0, "log", "--unaccessed"); !strings.Contains(out, "showing=1") {
+		t.Fatal(out)
+	}
+	requireFile(t, filepath.Join(work, "src/file"), "edit")
+	if out := checkout(0, "t1", "run"); out != "checked out t1 into $NEST_WORK_DIR (selective, 1 files, 3B)\n" {
+		t.Fatal(out)
+	}
+	checkMode(t, filepath.Join(work, "run"), 0755)
+	if out := run("reader", 0, "log", "--unaccessed"); !strings.Contains(out, "showing=0") {
+		t.Fatal(out)
+	}
+	out := checkout(0, "--force", "t1", "src/", "src/file", "--json")
+	if strings.TrimSpace(out) != `{"files":1,"force":true,"mode":"selective","paths":["src","src/file"],"ref":"t1","total_bytes":4,"trace_id":1}` {
+		t.Fatal(out)
+	}
+	requireFile(t, filepath.Join(work, "src/file"), "peer")
+	requireFile(t, filepath.Join(work, "src/keep"), "local")
+	requireFile(t, filepath.Join(work, "extra"), "private")
+	requireFile(t, state, initial)
+	if out := run("reader", 0, "emit", "--json"); !strings.Contains(out, `"parent_id":null`) || !strings.Contains(out, `"accessed_trace_ids":[1]`) {
+		t.Fatal(out)
+	}
+	saved := readState()
+	if out := checkout(0, "t1"); out != "checked out t1 into $NEST_WORK_DIR (full, 2 files, 7B)\n" {
+		t.Fatal(out)
+	}
+	checkMode(t, filepath.Join(work, "src/file"), 0644)
+	checkMode(t, filepath.Join(work, "run"), 0755)
+	requireFile(t, filepath.Join(work, "run"), "run")
+	requireFile(t, filepath.Join(work, "src/file"), "peer")
+	checkWork := func(absent ...string) {
+		t.Helper()
+		if after, err := os.Stat(work); err != nil || !os.SameFile(before, after) {
+			t.Fatal("work replaced", err)
+		}
+		for _, name := range absent {
+			if _, err := os.Lstat(filepath.Join(work, name)); !os.IsNotExist(err) {
+				t.Fatal(name, err)
+			}
+		}
+		for _, dir := range []string{".git", ".venv", ".nest/traces"} {
+			requireFile(t, filepath.Join(work, dir, "keep"), "local")
+		}
+		requireFile(t, filepath.Join(work, ".nest/.ignore"), "*\n")
+		requireFile(t, state, saved)
+	}
+	checkWork("old", "extra", "src/keep")
+	mustWrite(t, filepath.Join(work, "run"), "edited")
+	if out := checkout(1, "seed"); !strings.Contains(out, "409") {
+		t.Fatal(out)
+	}
+	out = checkout(0, "--force", "seed", "--json")
+	if strings.TrimSpace(out) != `{"files":1,"force":true,"mode":"full","paths":[],"ref":"seed","total_bytes":4,"trace_id":null}` {
+		t.Fatal(out)
+	}
+	requireFile(t, filepath.Join(work, "old"), "seed")
+	checkWork("src", "run", "extra")
+	if out := run("reader", 0, "emit", "--json"); !strings.Contains(out, `"parent_id":2`) || !strings.Contains(out, `"accessed_trace_ids":[1]`) {
+		t.Fatal(out)
+	}
+}

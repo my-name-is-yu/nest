@@ -127,7 +127,7 @@ func Parse(args []string, keys string, min, max int) (object, []string, error) {
 		}
 		name := strings.ReplaceAll(k, "-", "_")
 		switch k {
-		case "reverse", "include-accesses", "stat", "leaves", "heads", "fixed", "unaccessed", "ignore-case", "all-traces", "dry-run", "no-rex", "detach-only", "include-retired", "confirm-stopped", "show-token":
+		case "reverse", "include-accesses", "stat", "leaves", "heads", "fixed", "unaccessed", "ignore-case", "all-traces", "dry-run", "force", "no-rex", "detach-only", "include-retired", "confirm-stopped", "show-token":
 			if has {
 				return nil, nil, fmt.Errorf("unexpected value for --%s", k)
 			}
@@ -159,7 +159,10 @@ func Parse(args []string, keys string, min, max int) (object, []string, error) {
 			}
 		}
 	}
-	if len(pos) < min || len(pos) > max {
+	if max < 0 && len(pos) < min {
+		return nil, nil, fmt.Errorf("expected at least %d positional argument(s)", min)
+	}
+	if len(pos) < min || max >= 0 && len(pos) > max {
 		return nil, nil, fmt.Errorf("expected %d positional arguments", max)
 	}
 	return opts, pos, nil
@@ -330,7 +333,7 @@ func (f Flags) run(cmd string, args []string) error {
 		return f.fork(args)
 	case "show":
 		return f.inspect(args)
-	case "init", "emit", "pull":
+	case "init", "emit", "pull", "checkout":
 		return f.workspace(cmd, args)
 	case "log", "search":
 		return f.history(cmd, args)

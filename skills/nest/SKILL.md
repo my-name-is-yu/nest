@@ -10,6 +10,7 @@ The session header identifies the CLI. Remote bootstrap provides exports and `/t
 - `nest show T[:PATH] [--lines A:B]` lists files or reads lines. `self` is the latest own trace or `seed`. `t12^` and `self^` follow one parent.
 - `nest diff [A [B]]` compares self to work, A to work or A to B.
 - `nest pull t12` writes read-only files in `$NEST_WORK_DIR/.nest/traces/t12/`.
+- `nest checkout [--force] <ref> [path...]` replaces work or overlays named files and directories. `--force` discards conflicting edits.
 - `nest emit --dry-run` checks sensitive paths and limits (2 MiB/file, 32 MiB, 512 files). Gitignored secrets can be included. `--allow-sensitive PATH` applies to one exact approved path. `nest emit` records omissions in `$NEST_WORK_DIR/.nest/skipped`.
 - `nest fork` starts a concurrent peer from the clean initial `seed` workspace with no private prompt. Local processes share host compute. Remote sessions run separately. Isolated cloud containers have independent compute.
 
