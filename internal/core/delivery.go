@@ -158,9 +158,9 @@ func (s *Store) claimBatch(id string) (batch []Delivery, err error) {
 				v.delta, e = t.wakeTraces(id)
 				if e == nil && len(v.delta) > 0 {
 					v.cutoff = v.delta[len(v.delta)-1].id
-					if v.Event.Payload["trace_id"] != float64(g.LastTraceID) {
-						v.Event.Payload["trace_id"] = g.LastTraceID
-						_, e = t.db.Exec("UPDATE events SET payload_json=json_set(payload_json,'$.trace_id',?) WHERE seq=?", g.LastTraceID, v.Seq)
+					if v.Event.Payload["trace_id"] != float64(v.cutoff) {
+						v.Event.Payload["trace_id"] = float64(v.cutoff)
+						_, e = t.db.Exec("UPDATE events SET payload_json=json_set(payload_json,'$.trace_id',?) WHERE seq=?", v.cutoff, v.Seq)
 					}
 				}
 				if e != nil {

@@ -13,6 +13,7 @@ import (
 func TestStoreRefusesUnknownDatabaseWithoutMutation(t *testing.T) {
 	for _, schema := range []string{
 		"CREATE TABLE sessions(id INTEGER)",
+		"CREATE TABLE groups(id TEXT); PRAGMA application_id=0x4e455354; PRAGMA user_version=2",
 		"CREATE TABLE traces(id INTEGER)",
 		"CREATE TABLE other(id INTEGER); PRAGMA user_version=999",
 		"CREATE TABLE other(id INTEGER); PRAGMA user_version=1",

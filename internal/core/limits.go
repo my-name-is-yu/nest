@@ -49,10 +49,12 @@ type groupLimits struct {
 	ForkReason string `json:"fork_reason,omitempty"`
 }
 
-// Read under the coordinator so reservations and committed counts agree.
-// Exclude the requesting operation on recheck. Its own reservation should
-// neither block it nor appear in a rejection after it is cancelled.
-func (d *dispatcher) limits(g Group, exclude *operation) (groupLimits, error) {
+const activeSession = `transport='rex' AND (
+	state NOT IN ('stopped','retired') OR
+	(mode='managed' AND state='retired' AND stop_outcome IN ('stop_failed','status_unavailable','stop_unconfirmed','detached'))
+)`
+
+func (g Group) configuredLimits() groupLimits {
 	l := groupLimits{SessionCap: unlimited}
 	if g.SessionCap != nil && *g.SessionCap > 0 {
 		l.SessionCap = limit(*g.SessionCap)
@@ -61,11 +63,22 @@ func (d *dispatcher) limits(g Group, exclude *operation) (groupLimits, error) {
 	if g.MaxForks != nil {
 		l.ForkLimit = *g.MaxForks
 	}
-	err := d.s.db.QueryRow(`SELECT
-		count(*) FILTER (WHERE transport='rex' AND (
-			state NOT IN ('stopped','retired') OR
-			(mode='managed' AND state='retired' AND stop_outcome IN ('stop_failed','status_unavailable','stop_unconfirmed','detached'))
-		)),
+	return l
+}
+
+func (l groupLimits) remaining() limit {
+	if l.ForkLimit == unlimited {
+		return unlimited
+	}
+	return max(0, l.ForkLimit-limit(l.Registered+l.Pending))
+}
+
+// Read under the coordinator so reservations and committed counts agree.
+// Exclude the requesting operation on recheck. Its own reservation should
+// neither block it nor appear in a rejection after it is cancelled.
+func (d *dispatcher) limits(g Group, exclude *operation) (groupLimits, error) {
+	l := g.configuredLimits()
+	err := d.s.db.QueryRow(`SELECT count(*) FILTER (WHERE `+activeSession+`),
 		count(*) FILTER (WHERE mode!='passive')
 		FROM sessions WHERE group_id=?`, g.ID).Scan(&l.Active, &l.Registered)
 	if err != nil {
@@ -82,10 +95,7 @@ func (d *dispatcher) limits(g Group, exclude *operation) (groupLimits, error) {
 			l.Pending++
 		}
 	}
-	l.Remaining = unlimited
-	if l.ForkLimit != unlimited {
-		l.Remaining = max(0, l.ForkLimit-limit(l.Registered+l.Pending))
-	}
+	l.Remaining = l.remaining()
 	switch {
 	case g.Stopped:
 		l.ForkReason = "Group stopped"

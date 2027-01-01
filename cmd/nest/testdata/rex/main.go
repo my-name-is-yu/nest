@@ -62,7 +62,11 @@ func main() {
 			fmt.Print(`{"blocks":[{"block_id":"block"}]}`)
 		case "call":
 			if args[6] == "program_status" {
-				fmt.Printf(`{"records":[{"app":"probe","state":"idle","updated_at":%q}]}`, read(prefix+".stamp"))
+				state := "idle"
+				if _, err := os.Stat(prefix + ".working"); err == nil {
+					state = "working"
+				}
+				fmt.Printf(`{"records":[{"app":"probe","state":%q,"updated_at":%q}]}`, state, read(prefix+".stamp"))
 			} else {
 				fmt.Print("{}")
 			}
@@ -112,6 +116,10 @@ func agent() {
 	must(err)
 	defer log.Close()
 	fmt.Fprintln(log, prompt)
+	if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), "stay-working")); err == nil {
+		write(prefix+".working", "yes")
+		return
+	}
 	nest := func(args ...string) []byte {
 		cmd := exec.Command(os.Getenv("NEST_BIN"), args...)
 		out, e := cmd.CombinedOutput()
@@ -134,7 +142,7 @@ func agent() {
 		nest("pull", "t1")
 		write("solution", read(".nest/traces/t1/proof")+" + 2")
 		nest("emit")
-		if result := nest("fork", "t2"); !bytes.HasPrefix(result, []byte("forked child=probe-")) || !bytes.HasSuffix(result, []byte(" from t2\n")) {
+		if result := nest("fork", "t2"); !bytes.HasPrefix(result, []byte("forked child=probe-")) || !bytes.HasSuffix(result, []byte(" from t2 (sessions=3/3, forks_remaining=0)\n")) {
 			panic("unexpected fork response: " + string(result))
 		}
 	case strings.HasPrefix(id, "probe-") && strings.HasPrefix(prompt, "[nest session]"):

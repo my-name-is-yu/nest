@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/my-name-is-yu/nest/internal/model"
 	"github.com/my-name-is-yu/nest/internal/workspace"
 )
 
@@ -303,5 +304,49 @@ func TestSearchRevisionBoundaries(t *testing.T) {
 	g, _ := f.group("g")
 	if r, err := f.searchBefore(f.member("reader"), g, M{"pattern": "A"}, time.Time{}); err != nil || r.(M)["timed_out"] != true {
 		t.Fatal(err)
+	}
+}
+
+func TestLogPopulationScopeAndStates(t *testing.T) {
+	f := newWorkspace(t, "reader", "writer", "idle", "unknown", "blocked", "asleep", "retired", "stopped")
+	f.add("elsewhere", "other")
+	if _, _, err := f.register(M{"id": "passive", "group_id": "g"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.setGroup("g", M{"session_cap": 10}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"idle", "unknown", "blocked", "stopped"} {
+		f.state(id, id)
+	}
+	for id, patch := range map[string]M{
+		"asleep":  {"state": "stopped", "stop_outcome": "hibernated"},
+		"retired": {"state": "retired", "stop_outcome": "stop_failed"},
+	} {
+		if _, err := f.update(id, patch, "system"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.db.Exec("UPDATE sessions SET created_at=CASE WHEN id='writer' THEN '2020-01-01T00:00:00.000Z' ELSE '2021-01-01T00:00:00.000Z' END"); err != nil {
+		t.Fatal(err)
+	}
+	f.emit("writer", "first")
+	log := f.call("log", "reader", M{"group_id": "other", "author": "absent"})
+	want := M{"active_sessions": 6, "session_cap": limit(10), "fork_limit": limit(10), "forks_remaining": limit(2), "working": 2, "idle": 1, "blocked": 1, "hibernated": 1, "other_active": 2}
+	if !reflect.DeepEqual(log["population"], want) {
+		t.Fatal(log)
+	}
+	peers := log["peers"].([]model.Peer)
+	if len(peers) != 5 {
+		t.Fatal(peers)
+	}
+	for i, id := range []string{"writer", "asleep", "blocked", "idle", "unknown"} {
+		p := peers[i]
+		if p.ID != id || p.Origin != "seed" || p.AgeSeconds < 3600 {
+			t.Fatal(p)
+		}
+	}
+	if p := peers[0]; p.LatestTraceID == nil || *p.LatestTraceID != 1 || p.EmitSeq != 1 || peers[1].State != "hibernated" {
+		t.Fatal(peers)
 	}
 }

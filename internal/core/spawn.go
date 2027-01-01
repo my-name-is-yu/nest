@@ -255,7 +255,8 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 		op.fork = false
 		registered = err == nil
 		if registered {
-			launchLimits, err = d.limits(current, nil)
+			g = current
+			launchLimits, err = d.limits(g, nil)
 		}
 		return err
 	})
@@ -273,6 +274,13 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 	if f != nil {
 		header += " origin=fork(" + f.origin + ")"
 	}
+	header += fmt.Sprintf(" sessions=%d", launchLimits.Active)
+	if launchLimits.SessionCap != unlimited {
+		header += "/" + launchLimits.SessionCap.String()
+	}
+	if launchLimits.ForkLimit != 0 {
+		header += " forks_remaining=" + launchLimits.Remaining.String()
+	}
 	header += " " + ctx
 	result := M{"token": tok, "callback_reachable": reachable}
 	if note != "" {
@@ -289,7 +297,10 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 	if g.Brief != nil && *g.Brief != "" {
 		header += " | Shared objective: " + strings.Join(strings.Fields(*g.Brief), " ")
 	}
-	prompt := header + " | " + boot + workspacePrompt(cmd, launchLimits)
+	if g.Authorization != nil && strings.TrimSpace(*g.Authorization) != "" {
+		header += " | Operator authorization: " + strings.Join(strings.Fields(*g.Authorization), " ")
+	}
+	prompt := header + " | " + boot + workspacePrompt(cmd, env.Kind, launchLimits)
 	if text := strings.TrimSpace(str(b["prompt"])); f == nil && text != "" {
 		prompt += " | Entry context: " + text
 	}
@@ -362,11 +373,23 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 	return result, e
 }
 
-func workspacePrompt(cmd string, limits groupLimits) string {
-	prompt := "Workspace: $NEST_INPUT_DIR (read-only), $NEST_WORK_DIR (private). " + cmd + " log, search, show <ref>[:<path>], diff [A [B]], pull t<ID>, emit"
+func workspacePrompt(cmd, envKind string, limits groupLimits) string {
+	prompt := "Workspace: $NEST_INPUT_DIR (read-only), $NEST_WORK_DIR (private). Tools: " + cmd + " log, search, show <ref>[:<path>], diff [A [B]], pull t<ID>, emit"
+	compute := ""
 	if limits.ForkLimit != 0 && limits.Remaining != 0 {
 		prompt += ", fork [<ref>|--clean]"
+		switch envKind {
+		case "cloud":
+			compute = "a separate isolated cloud container with independent compute"
+		case "remote":
+			compute = "a separate remote session"
+		default:
+			compute = "a separate workspace process sharing host compute"
+		}
 	}
-	prompt += ". Resting sessions can wake on unseen peer changes."
-	return prompt
+	prompt += ", help."
+	if compute != "" {
+		prompt += " Each fork runs concurrently in " + compute + " (no private prompt)."
+	}
+	return prompt + " Idle sessions consume no turns and wake only when another peer emits an unseen trace (with no active peers, an idle session stays asleep)."
 }

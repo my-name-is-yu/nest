@@ -13,12 +13,13 @@ nest show T[:PATH] [-p GLOB --lines A:B -n N]
 nest diff [A [B]] [-s -p GLOB]   self -> work | A -> work | A -> B
 nest pull T | fork [T|--clean]
 T = self, seed, t<ID>, self^ or t<ID>^
+Idle sessions wake only on unseen peer emits.
 -h --help | -n --limit | -p --path | -s --stat | -F --fixed | -i --ignore-case
 --as ID --url URL --token TOKEN --home DIR --json`
 
 const adminHelp = `nest claim CODE | bootstrap CODE
 nest group ls | show|resume ID | stop ID [--detach-only]
-nest group set ID [--max-sessions N] [--max-forks N|unlimited] [--default-env ENV] [--brief TEXT]
+nest group set ID [--max-sessions N] [--max-forks N|unlimited] [--default-env ENV] [--brief TEXT] [--authorization TEXT]
 nest group seed ID [--input DIR] [--work DIR] [--dry-run] [--allow-sensitive PATH]...
 nest spawn --group ID [--id ID] [--host HOST] [--env ENV] [--harness NAME] [--model MODEL] [--cwd DIR] [--prompt TEXT] [--show-token]
 nest ls [--include-retired] | dag [--include-accesses] | events | deliveries [--status STATUS]
@@ -35,6 +36,7 @@ nest mcp stop|stdio`
 
 var cards = map[string]string{
 	"log": `nest log [--author ID --ancestors T --unaccessed --heads --leaves --after T --before T --reverse -s|--stat -n|--limit N]
+The header shows group population, remaining forks when enabled and up to 12 peers. JSON includes all active and hibernated peers.
 Newest 20 (max 200). Reverse the page with --reverse. Stats: 8 files per trace, 200 lines / 16 KiB.`,
 	"search": `nest search [-F|--fixed -i|--ignore-case -p|--path GLOB --trace T --heads --leaves --after T --before T --offset N -n|--limit N] [--] PATTERN
 40 hits (max 200), 3 per file version unless targeting one file. 512 KiB/file, 250 ms.`,
@@ -45,7 +47,7 @@ No refs: self -> work. One ref: A -> work. Two refs: A -> B. Additions belong to
 	"init": "nest init\nPrepare $NEST_INPUT_DIR and seed an empty $NEST_WORK_DIR. Keep the directories separate. A populated input must belong to this session. Local metadata lives under $NEST_WORK_DIR/.nest/.",
 	"emit": "nest emit [--dry-run] [--allow-sensitive PATH]...\nPublish $NEST_WORK_DIR. Defaults: 2 MiB/file, 32 MiB, 512 files. Check .nest/skipped for all omissions. Review sensitive paths with --dry-run before allowing exact names.",
 	"pull": "nest pull t<ID>\nRead a snapshot under $NEST_WORK_DIR/.nest/traces/t<ID>/. Files are read-only. Inspect before copying into your work. Remove the directory with rm -rf when finished.",
-	"fork": "nest fork [T|--clean]\nStart a peer from self by default, a named trace or seed (--clean). Local edits stay private. The child inherits the group objective. Availability depends on the group limits.",
+	"fork": "nest fork [T|--clean]\nStart a peer from self by default, a named trace or seed (--clean). Local edits stay private. The child inherits the shared objective and any group authorization, with no private prompt. Local processes share host compute, remote sessions run separately and isolated cloud containers have independent compute. Availability depends on group limits.",
 }
 
 var adminCards = map[string]string{

@@ -81,7 +81,14 @@ Use `nest help` inside a session for worker commands, `nest show -h` for one com
 | `nest diff t12^ t12 -s` | Compare two snapshots, showing only stats. In `nest diff A B`, additions belong to B. Patches are limited to 300 lines per file and 64 KiB overall. |
 | `nest pull t12` | Write read-only files to `$NEST_WORK_DIR/.nest/traces/t12/` and metadata alongside in `t12.json`. Remove the directory when done. |
 | `nest emit` | Publish changed files, their lineage and the session’s cumulative evidence of peer access. |
-| `nest fork [T]` | Start a peer from self or a named snapshot. `nest fork seed` and `nest fork --clean` start from the group baseline. Children receive the shared objective. Private edits stay local. |
+| `nest fork [T]` | Start a peer from self or a named snapshot. `nest fork seed` and `nest fork --clean` start from the group baseline. Children receive the shared objective and any explicit group authorization. Private edits and entry prompts stay local. |
+
+Forks run concurrently. Local forks use separate workspace processes sharing host compute. Remote forks use separate remote sessions. Cloud forks run in isolated containers with independent compute. The launch header and fork result report active sessions, the cap when finite and remaining forks when enabled.
+
+`nest log` shows the group population and up to 12 other peers, including those with zero emits. Trace filters apply only to history. `nest log --json` includes two fields for the caller’s group:
+
+- `population` reports `active_sessions`, `working`, `idle`, `blocked`, `other_active` and a separate `hibernated` count. Hibernated sessions occupy no active slot. `session_cap`, `fork_limit` and `forks_remaining` are integers or `"unlimited"`. The log subtracts all non-passive registrations from a finite fork limit, down to zero.
+- `peers` lists all other active and hibernated non-passive sessions in creation order. Each entry includes `id`, `state`, `origin` (`seed` or a trace ref), `emit_seq`, `latest_trace_id` (null before the first emit), `created_at` and `age_seconds`. The full session listing, `nest ls`, requires operator access.
 
 Both log and search accept `--heads` for the latest trace per author, including retired authors, and `--leaves` for traces without children. Use `--before T` and `--after T` for exclusive trace bounds. `-n` (`--limit`) defaults to 20 traces or 40 hits, with a maximum of 200. Log stats (`-s`) show up to eight files per trace and 200 lines or 16 KiB per page. `unseen_older` flags gaps in the session's coverage.
 
@@ -95,7 +102,7 @@ Search coalesces identical contents at a path and reports the earliest origin an
 
 ### Wakes
 
-Idle and hibernated sessions can wake for unseen peer changes. The notification gives the trace range, authors and union of paths changed against each snapshot’s own base. Acknowledgement covers the delivered range. The wake cursor advances through contiguous coverage by log pages, file reads, nonempty diffs, pulls and inherited seed traces. Each scheduling pass queues up to two wakes per group, least recently woken first.
+Idle sessions consume no turns. Automatic wakes for idle and hibernated sessions require an unseen trace emitted by a peer. With no active peers and no unseen peer traces, an idle session stays asleep. The wake event identifies the latest unseen peer trace. The notification gives the trace range, authors and union of paths changed against each snapshot’s own base. Acknowledgement covers the delivered range. The wake cursor advances through contiguous coverage by log pages, file reads, nonempty diffs, pulls and inherited seed traces. Each scheduling pass queues up to two wakes per group, least recently woken first.
 
 After a wake with reads and no publication, the cooldown is 30, 60, 120 and then 240 seconds. A turn without workspace reads or a publication waits 60, 180, 300 and then 600 seconds. Both schedules stay finite. Publishing resets both streaks.
 
@@ -105,6 +112,7 @@ After a wake with reads and no publication, the cooldown is 30, 60, 120 and then
 
 - `nest daemon start` launches a detached service on `127.0.0.1:7431` by default. Use `nest daemon run` in the foreground. `--host` and `--port` select the listener. Set `NEST_URL` or pass `--url` to clients using another address. The default home is `~/.local/share/nest`. Start and stop use private control sockets under the selected home.
 - `nest events` and `nest deliveries` show recent activity. `nest usage` queries provider limits on demand. Unknown usage can indicate an offline host or an unavailable probe.
+- `nest group set G --authorization TEXT` records the operator’s explicit authorization for the group. Nest trims surrounding whitespace and renders the text on one line after the shared objective in initial and forked session prompts. Omitting the flag preserves the setting. An empty or whitespace-only value (`--authorization ""`) clears it for future launches. No authorization is supplied by default. This text does not change access controls.
 - `--max-sessions` limits active Rex sessions. Zero or no cap allows unlimited concurrency. At capacity Nest can hibernate an eligible idle session that can resume. Managed Rex sessions whose stop is unconfirmed still occupy capacity after retirement.
 - `--max-forks` checks the cumulative number of non-passive registrations when an agent requests a fork. Initial, stopped and retired sessions all count. Manual spawns count too and can exceed this threshold. With two initial sessions, use `--max-forks 3` to allow one additional registration by fork. A limit of 1 leaves zero forks.
 - **Forks are disabled when both limits are unset**, including for existing groups. Without an explicit fork limit, Nest uses `--max-sessions` as the fork limit when set. `--max-forks 0` disables forks and `--max-forks unlimited` removes the cumulative limit while preserving the concurrency setting. These controls do not set a spending limit.
@@ -129,7 +137,7 @@ For a local session, `callback_http` checks `/api/health` at the URL the agent w
 
 For cloud and remote environments, `callback_url` checks the advertised address. From the daemon host, `callback_http` fetches the same `/cli/bootstrap` URL as the VM, including the proxy path prefix. It compares the response with the daemon's bootstrap script without executing it or issuing a claim. An HTTP 503 here means the proxy path needs investigation. Only a real session can verify connectivity from the VM, claim exchange, client download and initialization.
 
-If the local daemon is unreachable, doctor reports the failure and checks local configuration and database compatibility without creating files in `NEST_HOME`. The daemon can create a fresh home. If you set `NEST_DB` elsewhere, create its parent directory first. For an incompatible database, keep the old home intact, check any `NEST_DB` override and start with `export NEST_HOME="$(mktemp -d)"`.
+Nest uses SQLite `PRAGMA user_version = 3`. If the local daemon is unreachable, doctor reports the failure and checks local configuration and database compatibility without creating files in `NEST_HOME`. The daemon can create a fresh home. If you set `NEST_DB` elsewhere, create its parent directory first. For an incompatible database, keep the old home intact, check any `NEST_DB` override and start with `export NEST_HOME="$(mktemp -d)"`.
 
 With `--json`, stdout contains `ok` and a `checks` array. Each check has an `id`, `status` and `message`. A `fail` makes `ok` false and sets exit code 1. A `warn` or `unknown` alone allows exit code 0.
 

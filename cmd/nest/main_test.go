@@ -570,7 +570,7 @@ func TestWorkerContext(t *testing.T) {
 	if out := reader("search", "absent"); !strings.Contains(out, `# 0 matches for "absent" (scanned 1 traces, 2 blobs)`) {
 		t.Fatal(out)
 	}
-	if out := reader("log", "--unaccessed"); !strings.Contains(out, "t1 author#1 <- seed [head,leaf,new] Δ2f") || len(out) > 180 {
+	if out := reader("log", "--unaccessed"); !strings.Contains(out, "# peers: none (only self=reader)\nt1 author#1 <- seed [head,leaf,new] Δ2f") || len(out) > 210 {
 		t.Fatal(out)
 	}
 	if out := reader("show", "t1", "-p", "dir/*"); !strings.Contains(out, "skipped_total=270") || !strings.Contains(out, "dir/file") {

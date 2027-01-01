@@ -320,7 +320,7 @@ func TestPromptTracksForkAvailability(t *testing.T) {
 		{groupLimits{ForkLimit: 2, Remaining: 1}, true},
 		{groupLimits{ForkLimit: unlimited, Remaining: unlimited}, true},
 	} {
-		prompt := workspacePrompt("/tmp/nest", tc.limits)
+		prompt := workspacePrompt("/tmp/nest", "local", tc.limits)
 		if strings.Contains(prompt, "fork [") != tc.enabled || !strings.Contains(prompt, "$NEST_WORK_DIR") || !strings.Contains(prompt, "$NEST_INPUT_DIR") || !strings.Contains(prompt, "show <ref>") {
 			t.Fatal(prompt)
 		}
@@ -371,5 +371,19 @@ func TestShowCapsAndLargeFiles(t *testing.T) {
 	lines := out["lines"].([]string)
 	if len(lines) == 0 || len(lines) > 32 || len(strings.Join(lines, "\n")) > 32<<10 {
 		t.Fatal(len(lines))
+	}
+}
+
+func TestWorkspacePromptPhysics(t *testing.T) {
+	for kind, resource := range map[string]string{
+		"cloud":  "isolated cloud container with independent compute",
+		"remote": "remote session",
+		"local":  "workspace process sharing host compute",
+	} {
+		got := workspacePrompt("nest", kind, groupLimits{ForkLimit: 24, Remaining: 23})
+		want := "Workspace: $NEST_INPUT_DIR (read-only), $NEST_WORK_DIR (private). Tools: nest log, search, show <ref>[:<path>], diff [A [B]], pull t<ID>, emit, fork [<ref>|--clean], help. Each fork runs concurrently in a separate " + resource + " (no private prompt). Idle sessions consume no turns and wake only when another peer emits an unseen trace (with no active peers, an idle session stays asleep)."
+		if got != want {
+			t.Errorf("%s: %s", kind, got)
+		}
 	}
 }

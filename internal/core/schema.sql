@@ -1,5 +1,5 @@
 PRAGMA application_id = 0x4e455354;
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 
 CREATE TABLE groups (
   id TEXT PRIMARY KEY,
@@ -10,6 +10,7 @@ CREATE TABLE groups (
   last_trace_id INTEGER NOT NULL DEFAULT 0,
   session_cap INTEGER,
   brief TEXT,
+  authorization TEXT,
   default_env TEXT,
   updated_at TEXT NOT NULL
 );

@@ -192,3 +192,36 @@ func TestWakeTurnBeforeAcknowledgement(t *testing.T) {
 		})
 	}
 }
+
+func TestWakeTracksLatestUnseenPeerAtStageAndClaim(t *testing.T) {
+	f := newWorkspace(t, "peer", "reader")
+	clock := time.Now()
+	f.emit("peer", "one")
+	f.emit("peer", "two")
+	f.emit("reader", "self")
+	f.state("reader", "idle")
+	f.stage(clock, nil, nil)
+	check := func(status string, want float64) {
+		t.Helper()
+		ds, err := f.deliveries("g", "reader", status, 0, 10)
+		if err != nil || len(ds) != 1 || ds[0].Event.Type != "workspace.wake" || ds[0].Event.Payload["trace_id"] != want {
+			t.Fatal(ds, err)
+		}
+	}
+	check("pending", 2)
+	f.emit("peer", "three")
+	f.emit("reader", "self again")
+	batch := f.batch("reader", 1)
+	check("delivering", 4)
+	if err := f.finish(batch, "failed", "Delivery uncertain", clock); err != nil {
+		t.Fatal(err)
+	}
+	f.emit("reader", "self only")
+	f.stage(clock, nil, nil)
+	f.batch("reader", 0)
+	f.emit("peer", "four")
+	f.stage(clock, nil, nil)
+	check("pending", 7)
+	f.batch("reader", 1)
+	check("delivering", 7)
+}

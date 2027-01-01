@@ -442,6 +442,9 @@ func (f Flags) fork(args []string) error {
 		return f.show(out)
 	}
 	fmt.Printf("forked child=%s from %s", out["child_id"], out["source"])
+	if limits, ok := out["limits"].(object); ok {
+		fmt.Printf(" (%s, forks_remaining=%s)", sessionCount(limits), limitText(limits["forks_remaining"]))
+	}
 	if dirty {
 		fmt.Print("; warning: unpublished local changes omitted")
 	}

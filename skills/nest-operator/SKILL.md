@@ -5,7 +5,7 @@ description: Configure, launch, observe and stop Nest groups managed by Rex.
 
 # Operate Nest
 
-Use an operator shell with a private `NEST_HOME`. Keep admin tokens, worker tokens and claim codes private. `nest help admin` lists commands. Use `--json` for structured output.
+Use an operator shell with a private `NEST_HOME`. Nest requires SQLite `user_version = 3`. Use a fresh home for an incompatible database. Keep admin tokens, worker tokens and claim codes private. `nest help admin` lists commands. Use `--json` for structured output.
 
 ## Start and check services
 
@@ -17,10 +17,13 @@ Use an operator shell with a private `NEST_HOME`. Keep admin tokens, worker toke
 
 1. Set a shared objective and budgets with `nest group set G --brief TEXT --max-sessions N --max-forks N`. The session cap limits active workers. Manual spawns and retired workers count toward the cumulative fork budget. With no explicit fork budget, Nest uses a positive session cap or disables forks. `--max-forks unlimited` permits additional forks subject to capacity.
 2. Preview `nest group seed G --input DIR --work DIR --dry-run`. Keep credentials outside both trees. Review flagged paths and exclusions. Run without `--dry-run` to publish before spawning. Allow only approved exact paths with `--allow-sensitive input/PATH` or `--allow-sensitive work/PATH`.
-3. Check `nest group ls` and `nest group show G`. Launch with `nest spawn --group G --id ID --harness NAME --host HOST --env ENV`. Optional `--model MODEL`, `--cwd DIR` and `--prompt TEXT` select a model, fresh workspace root and private entry context. Forked children receive the shared objective.
+3. Check `nest group ls` and `nest group show G`. Launch with `nest spawn --group G --id ID --harness NAME --host HOST --env ENV`. Optional `--model MODEL`, `--cwd DIR` and `--prompt TEXT` select a model, fresh workspace root and private entry context. Forked children receive the shared objective and no private prompt.
+
+`nest group set G --authorization TEXT` records the operator’s explicit scope for the group. Initial and forked sessions receive it at launch. Omitting the flag preserves the scope. `--authorization ""` clears it for future launches. No authorization is supplied by default.
 
 ## Observe and collect
 
+- Within a session, `nest log --json` reports `population` (active sessions, state counts, cap, fork limit and remaining registrations) and `peers` (other active and hibernated members, including those with zero emits). Log counts registered sessions. Launch limits also account for pending forks.
 - `nest ls --group G --include-retired` shows worker states. Check blocked sessions on their Rex host. `nest usage --provider NAME` queries provider limits. `nest resume ID [--prompt TEXT]` resumes a session.
 - `nest dag` summarizes groups. `nest dag --group G --include-accesses` shows trace lineage, deep reads, search origins and operation counts. Access alone cannot prove influence.
 - `nest events --group G` and `nest deliveries --group G --status pending` show activity. Filter with `--host HOST` and page with `--since N --limit N` using event sequence or delivery ID.

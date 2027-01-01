@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/my-name-is-yu/nest/internal/model"
 	"github.com/my-name-is-yu/nest/internal/workspace"
 )
 
@@ -199,6 +200,8 @@ func (s *Store) workspace(op, id string, body M) (any, error) {
 	// Immutable manifests and blobs are read with the connection released.
 	var member Session
 	var group Group
+	var population M
+	var peers []model.Peer
 	err := s.tx(func(t *Store) error {
 		var err error
 		member, err = t.session(id)
@@ -206,6 +209,9 @@ func (s *Store) workspace(op, id string, body M) (any, error) {
 			return err
 		}
 		group, err = t.group(member.GroupID)
+		if err == nil && op == "log" {
+			population, peers, err = t.logPopulation(member, group)
+		}
 		return err
 	})
 	if err != nil {
@@ -248,7 +254,7 @@ func (s *Store) workspace(op, id string, body M) (any, error) {
 	case "show":
 		return s.workspaceShow(member, group, body)
 	case "log":
-		return s.workspaceLog(member, group, body)
+		return s.workspaceLog(member, group, body, population, peers)
 	case "search":
 		return s.workspaceSearch(member, group, body)
 	case "diff", "tree":

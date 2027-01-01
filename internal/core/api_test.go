@@ -111,7 +111,7 @@ func TestAPISessionPermissions(t *testing.T) {
 	f.post("/api/cas/put-blobs", tok, M{"session_id": "other", "blobs": M{}}, 403)
 	f.post("/api/workspace/init", f.admin, M{}, 400)
 	f.post("/api/workspace/init", f.admin, M{"session_id": "agent"}, 200)
-	for _, bad := range []M{{"prompt": "private"}, {"description": "bad"}, {"model": "bad"}, {"source": 3}} {
+	for _, bad := range []M{{"label": "x"}, {"authorization": "x"}, {"prompt": "private"}, {"description": "bad"}, {"model": "bad"}, {"source": 3}} {
 		f.post("/api/workspace/fork", tok, bad, 400)
 	}
 	f.post("/api/workspace/log", tok, []string{"invalid"}, 400)

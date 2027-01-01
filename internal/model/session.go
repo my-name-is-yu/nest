@@ -64,3 +64,13 @@ func (s Session) MarshalJSON() ([]byte, error) {
 		HasResumeCommand bool    `json:"has_resume_command"`
 	}{wire(s), optional(s.Provider), optional(s.NativeID), optional(s.RexSessionID), optional(s.RexBlockID), optional(s.Model), optional(s.BlockedKind), optional(s.StateReason), optional(s.StopOutcome), optional(s.LatestTraceID), optional(s.SeedTraceID), len(s.ResumeCommand) > 0})
 }
+
+type Peer struct {
+	ID            string `json:"id"`
+	State         string `json:"state"`
+	Origin        string `json:"origin"`
+	EmitSeq       int    `json:"emit_seq"`
+	LatestTraceID *int   `json:"latest_trace_id"`
+	CreatedAt     string `json:"created_at"`
+	AgeSeconds    int    `json:"age_seconds"`
+}

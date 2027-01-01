@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/my-name-is-yu/nest/internal/model"
 	"github.com/my-name-is-yu/nest/internal/workspace"
 )
 
@@ -19,7 +20,7 @@ func (f Flags) group(args []string) error {
 		return errors.New("missing group command")
 	}
 	sub := args[0]
-	keys, ok := map[string]string{"set": "max-sessions max-forks default-env brief", "show": "", "stop": "detach-only", "resume": "", "seed": "input work dry-run allow-sensitive", "ls": ""}[sub]
+	keys, ok := map[string]string{"set": "max-sessions max-forks default-env brief authorization", "show": "", "stop": "detach-only", "resume": "", "seed": "input work dry-run allow-sensitive", "ls": ""}[sub]
 	if !ok {
 		return errors.New("invalid group command")
 	}
@@ -182,6 +183,49 @@ func tags(head, leaf, fresh bool) string {
 	return " [" + strings.Join(labels, ",") + "]"
 }
 
+func limitText(n any) string {
+	if number, ok := n.(float64); ok {
+		return strconv.FormatFloat(number, 'f', 0, 64)
+	}
+	return fmt.Sprint(n)
+}
+
+func sessionCount(l object) string {
+	text := "sessions=" + limitText(l["active_sessions"])
+	if l["session_cap"] != "unlimited" {
+		text += "/" + limitText(l["session_cap"])
+	}
+	return text
+}
+
+func compactAge(seconds int) string {
+	if seconds < 60 {
+		return fmt.Sprintf("%ds", seconds)
+	}
+	if seconds < 3600 {
+		return fmt.Sprintf("%dm", seconds/60)
+	}
+	return fmt.Sprintf("%dh%dm", seconds/3600, seconds/60%60)
+}
+
+func peerSummary(self string, peers []model.Peer) string {
+	if len(peers) == 0 {
+		return "none (only self=" + self + ")"
+	}
+	var items []string
+	for _, p := range peers[:min(len(peers), 12)] {
+		latest := ""
+		if p.LatestTraceID != nil {
+			latest = ", latest=" + refName(*p.LatestTraceID)
+		}
+		items = append(items, fmt.Sprintf("%s (%s, origin=%s, emits=%d%s, age=%s)", p.ID, p.State, p.Origin, p.EmitSeq, latest, compactAge(p.AgeSeconds)))
+	}
+	if len(peers) > 12 {
+		items = append(items, fmt.Sprintf("+%d more", len(peers)-12))
+	}
+	return strings.Join(items, ", ")
+}
+
 func (f Flags) history(cmd string, args []string) error {
 	keys, n := "author ancestors unaccessed stat reverse", 0
 	if cmd == "search" {
@@ -202,6 +246,9 @@ func (f Flags) history(cmd string, args []string) error {
 	}
 	var r struct {
 		Group         string
+		Session       string `json:"session_id"`
+		Population    object
+		Peers         []model.Peer
 		Total, Cursor int
 		Latest        int  `json:"latest_trace_id"`
 		Older         int  `json:"unseen_older"`
@@ -218,7 +265,18 @@ func (f Flags) history(cmd string, args []string) error {
 		latest = refName(r.Latest)
 	}
 	n = len(r.Traces)
-	fmt.Printf("# group=%s total=%d latest=%s showing=%d", r.Group, r.Total, latest, n)
+	p := r.Population
+	fmt.Printf("# group=%s %s (working=%v idle=%v", r.Group, sessionCount(p), p["working"], p["idle"])
+	for _, key := range []string{"hibernated", "blocked"} {
+		if count, _ := p[key].(float64); count > 0 {
+			fmt.Printf(" %s=%.0f", key, count)
+		}
+	}
+	fmt.Print(")")
+	if p["fork_limit"] != 0.0 {
+		fmt.Print(" forks_remaining=" + limitText(p["forks_remaining"]))
+	}
+	fmt.Printf(" total=%d latest=%s showing=%d", r.Total, latest, n)
 	if n > 0 {
 		low, high := r.Traces[0].ID, r.Traces[n-1].ID
 		if low > high {
@@ -230,6 +288,7 @@ func (f Flags) history(cmd string, args []string) error {
 		}
 	}
 	fmt.Println()
+	fmt.Println("# peers:", peerSummary(r.Session, r.Peers))
 	for _, t := range r.Traces {
 		clock := t.Created
 		if len(clock) >= 19 {
