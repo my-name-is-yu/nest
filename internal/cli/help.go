@@ -11,7 +11,7 @@ nest search PATTERN [-F -i -p GLOB --trace T --offset N]
   log/search: [--heads --leaves --after T --before T -n N]
 nest show T[:PATH] [-p GLOB --lines A:B -n N]
 nest diff [A [B]] [-s -p GLOB]   self -> work | A -> work | A -> B
-nest pull T | fork [T|--clean]
+nest pull T | fork
 T = self, seed, t<ID>, self^ or t<ID>^
 Idle sessions wake only on unseen peer emits.
 -h --help | -n --limit | -p --path | -s --stat | -F --fixed | -i --ignore-case
@@ -47,7 +47,7 @@ No refs: self -> work. One ref: A -> work. Two refs: A -> B. Additions belong to
 	"init": "nest init\nPrepare $NEST_INPUT_DIR and seed an empty $NEST_WORK_DIR. Keep the directories separate. A populated input must belong to this session. Local metadata lives under $NEST_WORK_DIR/.nest/.",
 	"emit": "nest emit [--dry-run] [--allow-sensitive PATH]...\nPublish $NEST_WORK_DIR. Defaults: 2 MiB/file, 32 MiB, 512 files. Check .nest/skipped for all omissions. Review sensitive paths with --dry-run before allowing exact names.",
 	"pull": "nest pull t<ID>\nRead a snapshot under $NEST_WORK_DIR/.nest/traces/t<ID>/. Files are read-only. Inspect before copying into your work. Remove the directory with rm -rf when finished.",
-	"fork": "nest fork [T|--clean]\nStart a peer from self by default, a named trace or seed (--clean). Local edits stay private. The child inherits the shared objective and any group authorization, with no private prompt. Local processes share host compute, remote sessions run separately and isolated cloud containers have independent compute. Availability depends on group limits.",
+	"fork": "nest fork\nStart a concurrent peer from the clean initial seed workspace. Local edits and published traces are not copied. The peer receives the shared objective and any group authorization with no private prompt. Local processes share host compute, remote sessions run separately and isolated cloud containers have independent compute. Availability depends on group limits.",
 }
 
 var adminCards = map[string]string{
@@ -86,6 +86,9 @@ func hasFlag(args []string, flags ...string) bool {
 }
 
 func printHelp(f Flags, args []string, service bool) bool {
+	if len(args) > 2 && args[0] == "fork" {
+		return false
+	}
 	if len(args) > 0 && args[0] != "help" && !hasFlag(args, "--help", "-h") {
 		return false
 	}

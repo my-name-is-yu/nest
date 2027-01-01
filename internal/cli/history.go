@@ -218,7 +218,7 @@ func peerSummary(self string, peers []model.Peer) string {
 		if p.LatestTraceID != nil {
 			latest = ", latest=" + refName(*p.LatestTraceID)
 		}
-		items = append(items, fmt.Sprintf("%s (%s, origin=%s, emits=%d%s, age=%s)", p.ID, p.State, p.Origin, p.EmitSeq, latest, compactAge(p.AgeSeconds)))
+		items = append(items, fmt.Sprintf("%s (%s, emits=%d%s, age=%s)", p.ID, p.State, p.EmitSeq, latest, compactAge(p.AgeSeconds)))
 	}
 	if len(peers) > 12 {
 		items = append(items, fmt.Sprintf("+%d more", len(peers)-12))

@@ -416,37 +416,19 @@ func skipNote(label string, n int) string {
 }
 
 func (f Flags) fork(args []string) error {
-	source := "self"
-	if len(args) > 1 {
-		return errors.New("usage: nest fork [<ref>|--clean]")
-	}
-	if len(args) == 1 {
-		source = args[0]
-	}
-	if source == "--clean" {
-		source = "seed"
-	}
-	if _, _, ok := workspace.ParseRef(source); !ok {
-		return errors.New("usage: nest fork [<ref>|--clean]")
+	if len(args) != 0 {
+		return errors.New("usage: nest fork")
 	}
 	var out object
-	if err := f.api("workspace/fork", f.session(object{"source": source}), &out); err != nil {
+	if err := f.api("workspace/fork", f.session(object{}), &out); err != nil {
 		return err
 	}
-	snap, err := workspace.Snapshot(Env("NEST_WORK_DIR", "."), true)
-	hash, hashErr := workspace.TreeHash(snap.Entries)
-	dirty := err != nil || hashErr != nil || len(snap.Skipped) > 0 || hash != out["self_tree_hash"]
-	delete(out, "self_tree_hash")
-	out["dirty_work_omitted"] = dirty
 	if f.JSON {
 		return f.show(out)
 	}
-	fmt.Printf("forked child=%s from %s", out["child_id"], out["source"])
+	fmt.Printf("forked %s", out["child_id"])
 	if limits, ok := out["limits"].(object); ok {
 		fmt.Printf(" (%s, forks_remaining=%s)", sessionCount(limits), limitText(limits["forks_remaining"]))
-	}
-	if dirty {
-		fmt.Print("; warning: unpublished local changes omitted")
 	}
 	fmt.Println()
 	return nil

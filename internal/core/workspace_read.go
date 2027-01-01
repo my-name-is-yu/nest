@@ -116,10 +116,10 @@ func (s *Store) logPopulation(m Session, g Group) (M, []model.Peer, error) {
 		"working": working, "idle": idle, "blocked": blocked, "hibernated": hibernated, "other_active": l.Active - working - idle - blocked,
 	}
 	peers, err := collect(s.db, func(r scanner) (p model.Peer, err error) {
-		err = r.Scan(&p.ID, &p.State, &p.Origin, &p.EmitSeq, &p.LatestTraceID, &p.CreatedAt, &p.AgeSeconds)
+		err = r.Scan(&p.ID, &p.State, &p.EmitSeq, &p.LatestTraceID, &p.CreatedAt, &p.AgeSeconds)
 		return
 	}, `SELECT id,CASE WHEN state='stopped' THEN 'hibernated' ELSE state END,
-		coalesce('t'||seed_trace_id,'seed'),emit_seq,latest_trace_id,created_at,
+		emit_seq,latest_trace_id,created_at,
 		max(0,cast(unixepoch('subsec')-unixepoch(created_at,'subsec') AS INTEGER))
 		FROM sessions WHERE group_id=? AND id!=? AND mode!='passive'
 		AND (state NOT IN ('stopped','retired') OR (state='stopped' AND stop_outcome='hibernated'))

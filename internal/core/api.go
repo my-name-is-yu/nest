@@ -135,6 +135,13 @@ func (h *server) route(r *http.Request) (any, error) {
 		}
 		return M{"session_id": id, "token": tok}, nil
 	}
+	if post && p == "/api/workspace/fork" {
+		for k := range b {
+			if k != "session_id" {
+				return nil, fail(400, "Fork takes no arguments")
+			}
+		}
+	}
 	id := str(b["session_id"])
 	if actor != "" {
 		if _, ok := b["session_id"]; ok && id != actor {
@@ -162,20 +169,7 @@ func (h *server) route(r *http.Request) (any, error) {
 			return nil, fail(400, "session_id required")
 		}
 		if op == "fork" {
-			for k := range b {
-				if k != "source" && k != "session_id" {
-					return nil, fail(400, "Fork accepts only a snapshot source")
-				}
-			}
-			src := "self"
-			if x, ok := b["source"]; ok {
-				var valid bool
-				src, valid = x.(string)
-				if !valid {
-					return nil, fail(400, "Fork accepts only a snapshot source")
-				}
-			}
-			return h.fork(id, src)
+			return h.fork(id)
 		}
 		if !slices.Contains([]string{"init", "emit", "log", "search", "pull", "tree", "diff", "show"}, op) {
 			return nil, fail(403, "Forbidden")

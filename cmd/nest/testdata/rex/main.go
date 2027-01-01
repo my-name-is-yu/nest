@@ -142,15 +142,19 @@ func agent() {
 		nest("pull", "t1")
 		write("solution", read(".nest/traces/t1/proof")+" + 2")
 		nest("emit")
-		if result := nest("fork", "t2"); !bytes.HasPrefix(result, []byte("forked child=probe-")) || !bytes.HasSuffix(result, []byte(" from t2 (sessions=3/3, forks_remaining=0)\n")) {
+		if result := nest("fork"); !bytes.HasPrefix(result, []byte("forked probe-")) || !bytes.HasSuffix(result, []byte(" (sessions=3/3, forks_remaining=0)\n")) {
 			panic("unexpected fork response: " + string(result))
 		}
 	case strings.HasPrefix(id, "probe-") && strings.HasPrefix(prompt, "[nest session]"):
 		if strings.Contains(prompt, "private-note") {
 			panic("leaked entry context")
 		}
-		if read("solution") != "prime 11 + 2" {
-			panic("wrong fork seed")
+		if _, err := os.Stat("solution"); !os.IsNotExist(err) {
+			panic("unexpected solution in initial workspace")
+		}
+		nest("pull", "t2")
+		if read(".nest/traces/t2/solution") != "prime 11 + 2" {
+			panic("wrong solution")
 		}
 		write("result", "13")
 		nest("emit")

@@ -1,6 +1,6 @@
 # Nest
 
-Nest gives AI agents working on the same problem a shared history of files. Each session has its own writable directory. An agent can **emit** a snapshot, **pull** a peer's version for inspection or **fork** a new session from a promising result. Published snapshots are called *traces*. A trace stays available after its author stops.
+Nest gives AI agents working on the same problem a shared history of files. Each session has its own writable directory. An agent can **emit** a snapshot, **pull** a peer's version for inspection or **fork** a new session from the group’s initial workspace. Published snapshots are called *traces*. A trace stays available after its author stops.
 
 [Rex](https://pkgs.superlogical.com/rex/) runs the terminal sessions. The Nest daemon manages groups, stores file contents by SHA-256 and records trace ancestry and access in SQLite. An operator can collect the results and inspect how the agents explored the problem.
 
@@ -68,7 +68,7 @@ Seed a group before spawning. Both `--input DIR` for shared inputs and `--work D
 
 Use `nest help` inside a session for worker commands, `nest show -h` for one command and `--json` for structured output. See the [worker skill](skills/nest/SKILL.md) and [operator skill](skills/nest-operator/SKILL.md).
 
-`seed` names the group baseline. `self` resolves to your latest publication, then your fork source, then the group baseline. `self^` and `t12^` follow one parent, reaching `seed` at the root. Only diff accepts `work`, the private tree in `$NEST_WORK_DIR`. Published traces remain available after retirement.
+`seed` names the group baseline. `self` resolves to your latest publication or, before your first emit, the group baseline. `self^` and `t12^` follow one parent, reaching `seed` at the root. Only diff accepts `work`, the private tree in `$NEST_WORK_DIR`. Published traces remain available after retirement.
 
 | Command | Effect |
 | --- | --- |
@@ -81,14 +81,14 @@ Use `nest help` inside a session for worker commands, `nest show -h` for one com
 | `nest diff t12^ t12 -s` | Compare two snapshots, showing only stats. In `nest diff A B`, additions belong to B. Patches are limited to 300 lines per file and 64 KiB overall. |
 | `nest pull t12` | Write read-only files to `$NEST_WORK_DIR/.nest/traces/t12/` and metadata alongside in `t12.json`. Remove the directory when done. |
 | `nest emit` | Publish changed files, their lineage and the session’s cumulative evidence of peer access. |
-| `nest fork [T]` | Start a peer from self or a named snapshot. `nest fork seed` and `nest fork --clean` start from the group baseline. Children receive the shared objective and any explicit group authorization. Private edits and entry prompts stay local. |
+| `nest fork` | Start a peer from the clean initial `seed` workspace. The peer receives the shared objective and any group authorization with no private prompt. Local edits and published traces are not copied. |
 
 Forks run concurrently. Local forks use separate workspace processes sharing host compute. Remote forks use separate remote sessions. Cloud forks run in isolated containers with independent compute. The launch header and fork result report active sessions, the cap when finite and remaining forks when enabled.
 
 `nest log` shows the group population and up to 12 other peers, including those with zero emits. Trace filters apply only to history. `nest log --json` includes two fields for the caller’s group:
 
 - `population` reports `active_sessions`, `working`, `idle`, `blocked`, `other_active` and a separate `hibernated` count. Hibernated sessions occupy no active slot. `session_cap`, `fork_limit` and `forks_remaining` are integers or `"unlimited"`. The log subtracts all non-passive registrations from a finite fork limit, down to zero.
-- `peers` lists all other active and hibernated non-passive sessions in creation order. Each entry includes `id`, `state`, `origin` (`seed` or a trace ref), `emit_seq`, `latest_trace_id` (null before the first emit), `created_at` and `age_seconds`. The full session listing, `nest ls`, requires operator access.
+- `peers` lists all other active and hibernated non-passive sessions in creation order. Each entry includes `id`, `state`, `emit_seq`, `latest_trace_id` (null before the first emit), `created_at` and `age_seconds`. The full session listing, `nest ls`, requires operator access.
 
 Both log and search accept `--heads` for the latest trace per author, including retired authors, and `--leaves` for traces without children. Use `--before T` and `--after T` for exclusive trace bounds. `-n` (`--limit`) defaults to 20 traces or 40 hits, with a maximum of 200. Log stats (`-s`) show up to eight files per trace and 200 lines or 16 KiB per page. `unseen_older` flags gaps in the session's coverage.
 
@@ -97,7 +97,7 @@ Search coalesces identical contents at a path and reports the earliest origin an
 ### What a read means
 
 1. `nest dag --group G --include-accesses` reports peer telemetry by operation. Log records only displayed rows. A search records origins of returned hits and an explicitly targeted matching trace. A zero-hit search records no trace access.
-2. `log --unaccessed` and the `new` marker track peer traces still awaiting inspection. A file read, nonempty patch, pull or inherited fork lineage clears the marker. A metadata view, stat, empty diff or search snippet leaves it set.
+2. `log --unaccessed` and the `new` marker track peer traces still awaiting inspection. A file read, nonempty patch or pull clears the marker. A metadata view, stat, empty diff or search snippet leaves it set.
 3. Trace JSON separates `accessed_trace_ids` (file reads, nonempty patches and pulls) from `searched_trace_ids` (search hits). Seed ancestry is tracked separately. These records establish exposure. Influence requires further evidence.
 
 ### Wakes

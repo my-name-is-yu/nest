@@ -342,7 +342,7 @@ func TestLogPopulationScopeAndStates(t *testing.T) {
 	}
 	for i, id := range []string{"writer", "asleep", "blocked", "idle", "unknown"} {
 		p := peers[i]
-		if p.ID != id || p.Origin != "seed" || p.AgeSeconds < 3600 {
+		if p.ID != id || p.AgeSeconds < 3600 {
 			t.Fatal(p)
 		}
 	}

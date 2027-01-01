@@ -111,8 +111,12 @@ func TestAPISessionPermissions(t *testing.T) {
 	f.post("/api/cas/put-blobs", tok, M{"session_id": "other", "blobs": M{}}, 403)
 	f.post("/api/workspace/init", f.admin, M{}, 400)
 	f.post("/api/workspace/init", f.admin, M{"session_id": "agent"}, 200)
-	for _, bad := range []M{{"label": "x"}, {"authorization": "x"}, {"prompt": "private"}, {"description": "bad"}, {"model": "bad"}, {"source": 3}} {
-		f.post("/api/workspace/fork", tok, bad, 400)
+	for _, bad := range []M{{"label": "x"}, {"authorization": "x"}, {"prompt": "private"}, {"description": "bad"}, {"model": "bad"}, {"source": "t1"}, {"session_id": "agent", "source": nil}, {"caller_trace_id": 1}} {
+		for _, token := range []string{tok, f.admin} {
+			if got := f.post("/api/workspace/fork", token, bad, 400)["error"]; got != "Fork takes no arguments" {
+				t.Errorf("fork %v: %v", bad, got)
+			}
+		}
 	}
 	f.post("/api/workspace/log", tok, []string{"invalid"}, 400)
 	f.post("/api/workspace/log", tok, []byte("{"), 400)
@@ -139,7 +143,7 @@ func TestAPIBlobAndTraceScope(t *testing.T) {
 	f.post("/api/workspace/emit", private, secret, 200)
 	f.post("/api/workspace/emit", author, secret, 403)
 	for op, body := range map[string]M{
-		"log": {"after": "t1"}, "search": {"pattern": "x", "trace": "t1"}, "pull": {"trace": "t1"}, "diff": {"from": "seed", "to": "t1"}, "fork": {"source": "t1"},
+		"log": {"after": "t1"}, "search": {"pattern": "x", "trace": "t1"}, "pull": {"trace": "t1"}, "diff": {"from": "seed", "to": "t1"},
 	} {
 		f.post("/api/workspace/"+op, author, body, 404)
 	}

@@ -475,7 +475,15 @@ func (s *Store) register(b M) (a Session, tok string, err error) {
 		if _, e = t.workspace("init", id, M{}); e != nil {
 			return e
 		}
-		_, e = t.event("session.registered", or(a.CreatedBy, id), g.ID, M{"session_id": id, "host": a.Host, "environment": a.Environment, "harness": a.Harness, "provider": nullable(a.Provider), "mode": a.Mode, "transport": a.Transport, "cwd": a.CWD})
+		payload := M{
+			"session_id": id, "host": a.Host, "environment": a.Environment, "harness": a.Harness,
+			"provider": nullable(a.Provider), "mode": a.Mode, "transport": a.Transport, "cwd": a.CWD,
+			"created_by": or(a.CreatedBy, "human"),
+		}
+		if callerTraceID, _ := b["caller_trace_id"].(int); callerTraceID > 0 {
+			payload["caller_trace_id"] = callerTraceID
+		}
+		_, e = t.event("session.registered", or(a.CreatedBy, id), g.ID, payload)
 		return e
 	})
 	if err == nil {

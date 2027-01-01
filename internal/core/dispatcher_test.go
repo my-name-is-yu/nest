@@ -352,7 +352,7 @@ func TestUnconfirmedRemoteStopSurvivesRepeatedStop(t *testing.T) {
 	}
 }
 
-func TestDeniedForkDoesNotReadSource(t *testing.T) {
+func TestFailedForkLeavesPeerTracesUnread(t *testing.T) {
 	f := newWorkspace(t, "author", "peer")
 	file := f.entry("result", "private")
 	trace := f.publish("author", file)
@@ -361,12 +361,12 @@ func TestDeniedForkDoesNotReadSource(t *testing.T) {
 	}
 	d := f.dispatcher()
 	for _, code := range []int{429, 503} {
-		if _, err := d.fork("peer", "t1"); !hasCode(err, code) {
+		if _, err := d.fork("peer"); !hasCode(err, code) {
 			t.Fatalf("want %d, got %v", code, err)
 		}
 		f.access("peer", file, false)
 		if rows, err := f.wakeTraces("peer"); err != nil || len(rows) != 1 {
-			t.Fatal("failed fork consumed source", trace.ID, err)
+			t.Fatal("failed fork marked peer trace as read", trace.ID, err)
 		}
 		if err := d.do(func() error { _, err := f.setGroup("g", M{"max_forks": 3}); return err }); err != nil {
 			t.Fatal(err)

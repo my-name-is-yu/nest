@@ -16,12 +16,7 @@ import (
 	"github.com/my-name-is-yu/nest/internal/workspace"
 )
 
-type forkSpec struct {
-	caller, seed, origin string
-	parent               int
-}
-
-func (d *dispatcher) fork(id, source string) (any, error) {
+func (d *dispatcher) fork(id string) (any, error) {
 	a, e := d.s.session(id)
 	if e != nil {
 		return nil, e
@@ -30,21 +25,6 @@ func (d *dispatcher) fork(id, source string) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	t, e := d.s.resolveTrace(a, source)
-	if e != nil {
-		return nil, e
-	}
-	label, hash := snapshot(t, g)
-	f := &forkSpec{caller: id, seed: hash, origin: label}
-	if t != nil {
-		f.parent = t.ID
-		f.origin += " by " + t.Author
-	}
-	self, e := d.s.resolveTrace(a, "self")
-	if e != nil {
-		return nil, e
-	}
-	_, base := snapshot(self, g)
 	if e := d.do(func() error { return d.checkFork(g, nil) }); e != nil {
 		return nil, e
 	}
@@ -52,11 +32,11 @@ func (d *dispatcher) fork(id, source string) (any, error) {
 	if a.TrustTier == "untrusted" {
 		tier = "untrusted"
 	}
-	result, e := d.spawn(M{"group_id": a.GroupID, "host": a.Host, "harness": a.Harness, "environment": a.Environment, "model": a.Model, "trust_tier": tier}, f)
+	result, e := d.spawn(M{"group_id": a.GroupID, "host": a.Host, "harness": a.Harness, "environment": a.Environment, "model": a.Model, "trust_tier": tier}, &a)
 	if e != nil {
 		return nil, e
 	}
-	return M{"child_id": result["session"].(Session).ID, "source": label, "resolved_trace_id": nullable(f.parent), "self_tree_hash": base, "limits": result["limits"]}, nil
+	return M{"child_id": result["session"].(Session).ID, "limits": result["limits"]}, nil
 }
 
 var safeCommand = regexp.MustCompile("^[a-zA-Z0-9_./-]+$")
@@ -72,7 +52,7 @@ func (d *dispatcher) cli(a Session) (cmd, ctx, base string, ok bool, note string
 	return
 }
 
-func (d *dispatcher) setup(root string, g Group, id, seed string, parent int) error {
+func (d *dispatcher) setup(root string, g Group, id string) error {
 	work, input := filepath.Join(root, "work"), filepath.Join(root, "input")
 	if e := workspace.Directory(root); e != nil {
 		return e
@@ -85,7 +65,7 @@ func (d *dispatcher) setup(root string, g Group, id, seed string, parent int) er
 	for _, x := range []struct {
 		path, hash string
 		ro         bool
-	}{{input, g.InputTreeHash, true}, {work, seed, false}} {
+	}{{input, g.InputTreeHash, true}, {work, g.SeedWorkTreeHash, false}} {
 		tree, e := d.s.cas.Tree(x.hash)
 		if e != nil {
 			return e
@@ -101,7 +81,7 @@ func (d *dispatcher) setup(root string, g Group, id, seed string, parent int) er
 	if e := workspace.Metadata(meta); e != nil {
 		return e
 	}
-	raw, e := json.Marshal(M{"session_id": id, "group_id": g.ID, "parent_trace_id": nullable(parent), "seq": 0, "input_tree_hash": g.InputTreeHash, "input_dir": input})
+	raw, e := json.Marshal(M{"session_id": id, "group_id": g.ID, "parent_trace_id": nil, "seq": 0, "input_tree_hash": g.InputTreeHash, "input_dir": input})
 	if e != nil {
 		return e
 	}
@@ -124,7 +104,7 @@ func (d *dispatcher) beginSpawn(id string, g Group, fork bool) (*operation, erro
 	return op, nil
 }
 
-func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
+func (d *dispatcher) spawn(b M, caller *Session) (M, error) {
 	group := or(strings.TrimSpace(str(b["group_id"])), "default")
 	tier := or(str(b["trust_tier"]), "standard")
 	if !groupRE.MatchString(group) {
@@ -180,15 +160,15 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 				return err
 			}
 		}
-		op, err = d.beginSpawn(id, g, f != nil)
+		op, err = d.beginSpawn(id, g, caller != nil)
 		return err
 	})
 	if e != nil {
 		return nil, e
 	}
-	creator, seed, parent := "human", g.SeedWorkTreeHash, 0
-	if f != nil {
-		creator, seed, parent = f.caller, f.seed, f.parent
+	creator := "human"
+	if caller != nil {
+		creator = caller.ID
 	}
 	defer d.schedule()
 	defer func() {
@@ -209,7 +189,7 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 		if e != nil {
 			return nil, e
 		}
-		if f != nil {
+		if caller != nil {
 			// Only roll back a private directory created by this fork. A
 			// concurrent group edit can invalidate it during materialization.
 			if e = workspace.Directory(filepath.Dir(root)); e != nil {
@@ -224,7 +204,7 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 				}
 			}()
 		}
-		if e = d.setup(root, g, id, seed, parent); e != nil {
+		if e = d.setup(root, g, id); e != nil {
 			return nil, e
 		}
 		cwd = filepath.Join(root, "work")
@@ -245,12 +225,21 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 		if current.Stopped || current.InputTreeHash != g.InputTreeHash || current.SeedWorkTreeHash != g.SeedWorkTreeHash {
 			return fail(409, "Group changed during launch")
 		}
-		if f != nil {
+		registration := M{
+			"id": id, "group_id": group, "host": host.Name, "environment": env.Name,
+			"harness": h.Name, "provider": h.Provider, "mode": "managed", "transport": "rex",
+			"cwd": cwd, "model": b["model"], "description": strings.TrimSpace(str(b["description"])),
+			"trust_tier": tier, "created_by": creator, "seed_tree_hash": g.SeedWorkTreeHash,
+		}
+		if caller != nil {
 			if err = d.checkFork(current, op); err != nil {
 				return err
 			}
+			if caller.LatestTraceID > 0 {
+				registration["caller_trace_id"] = caller.LatestTraceID
+			}
 		}
-		a, tok, err = d.s.register(M{"id": id, "group_id": group, "host": host.Name, "environment": env.Name, "harness": h.Name, "provider": h.Provider, "mode": "managed", "transport": "rex", "cwd": cwd, "model": b["model"], "description": strings.TrimSpace(str(b["description"])), "trust_tier": tier, "created_by": creator, "seed_tree_hash": seed, "seed_trace_id": parent})
+		a, tok, err = d.s.register(registration)
 		op.slot = false
 		op.fork = false
 		registered = err == nil
@@ -270,9 +259,6 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 	}
 	if a.Environment != "local" {
 		header += " env=" + a.Environment
-	}
-	if f != nil {
-		header += " origin=fork(" + f.origin + ")"
 	}
 	header += fmt.Sprintf(" sessions=%d", launchLimits.Active)
 	if launchLimits.SessionCap != unlimited {
@@ -301,7 +287,7 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 		header += " | Operator authorization: " + strings.Join(strings.Fields(*g.Authorization), " ")
 	}
 	prompt := header + " | " + boot + workspacePrompt(cmd, env.Kind, launchLimits)
-	if text := strings.TrimSpace(str(b["prompt"])); f == nil && text != "" {
+	if text := strings.TrimSpace(str(b["prompt"])); caller == nil && text != "" {
 		prompt += " | Entry context: " + text
 	}
 	if e != nil {
@@ -377,7 +363,7 @@ func workspacePrompt(cmd, envKind string, limits groupLimits) string {
 	prompt := "Workspace: $NEST_INPUT_DIR (read-only), $NEST_WORK_DIR (private). Tools: " + cmd + " log, search, show <ref>[:<path>], diff [A [B]], pull t<ID>, emit"
 	compute := ""
 	if limits.ForkLimit != 0 && limits.Remaining != 0 {
-		prompt += ", fork [<ref>|--clean]"
+		prompt += ", fork"
 		switch envKind {
 		case "cloud":
 			compute = "a separate isolated cloud container with independent compute"
@@ -389,7 +375,7 @@ func workspacePrompt(cmd, envKind string, limits groupLimits) string {
 	}
 	prompt += ", help."
 	if compute != "" {
-		prompt += " Each fork runs concurrently in " + compute + " (no private prompt)."
+		prompt += " Each fork starts a new peer from the clean initial workspace and runs concurrently in " + compute + " (no private prompt)."
 	}
 	return prompt + " Idle sessions consume no turns and wake only when another peer emits an unseen trace (with no active peers, an idle session stays asleep)."
 }
