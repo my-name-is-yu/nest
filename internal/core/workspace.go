@@ -158,17 +158,24 @@ func (s *Store) recordAccess(member Session, kind string, ids []int, payload M, 
 		}
 		at := now()
 		seen := map[int]bool{}
+		peerIDs := []int{}
 		for _, tid := range ids {
 			if seen[tid] {
 				continue
 			}
 			seen[tid] = true
-			_, err := t.db.Exec(`INSERT INTO session_trace_access(session_id,trace_id,kind,first_accessed_at,last_accessed_at,access_count)
+			res, err := t.db.Exec(`INSERT INTO session_trace_access(session_id,trace_id,kind,first_accessed_at,last_accessed_at,access_count)
  SELECT ?,id,?,?,?,1 FROM traces WHERE id=? AND author<>? AND group_id=? ON CONFLICT(session_id,trace_id,kind) DO UPDATE SET
  last_accessed_at=excluded.last_accessed_at,access_count=access_count+1`, member.ID, kind, at, at, tid, member.ID, member.GroupID)
 			if err != nil {
 				return err
 			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				peerIDs = append(peerIDs, tid)
+			}
+		}
+		if payload != nil && payload["trace_ids"] == nil {
+			payload["trace_ids"] = peerIDs
 		}
 		switch kind {
 		case "log", "show", "diff", "pull", "seed":
