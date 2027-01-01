@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -51,5 +52,109 @@ func TestWorkspaceRequest(t *testing.T) {
 	err := f.run("search", []string{"--ignore-case", "--path=**/*.go", "--", "-literal"})
 	if err == nil || !strings.Contains(err.Error(), "HTTP 404 prefix dropped") {
 		t.Fatal(err)
+	}
+}
+
+func TestArgumentBoundaries(t *testing.T) {
+	f, rest, err := globals([]string{"--home=/tmp/h", "--token=tok", "--url=https://example.test/", "--as=worker", "resume", "peer", "--prompt", "--json"})
+	if err != nil || f.Home != "/tmp/h" || f.Token != "tok" || f.URL != "https://example.test" || f.Session != "worker" || f.JSON {
+		t.Fatal(f, rest, err)
+	}
+	opts, _, err := Parse(rest[1:], "prompt", 1, 1)
+	if err != nil || opts["prompt"] != "--json" {
+		t.Fatal(opts, err)
+	}
+	opts, pos, err := Parse([]string{"-s", "-F", "-i", "-n=4", "-p", "-literal", "--prompt=-1", "--", "-h"}, "stat fixed ignore-case limit path prompt", 1, 1)
+	if err != nil || opts["stat"] != true || opts["fixed"] != true || opts["ignore_case"] != true || opts["limit"] != uint64(4) || opts["path"] != "-literal" || opts["prompt"] != "-1" || pos[0] != "-h" {
+		t.Fatal(opts, pos, err)
+	}
+	if err := dispatch([]string{"cat", "t1:x"}, nil); err == nil || !strings.Contains(err.Error(), "nest show") {
+		t.Fatal(err)
+	}
+}
+
+func TestEmitMessageHint(t *testing.T) {
+	for _, args := range [][]string{
+		{"-m", "message"}, {"-m=message"}, {"--message", "message"}, {"--message=foo"},
+		{"--dry-run", "-m", "foo"}, {"--allow-sensitive", ".env", "--dry-run", "--message=foo"},
+		{"--message", "--help"},
+	} {
+		if err := dispatch(append([]string{"emit"}, args...), nil); err == nil || err.Error() != "snapshots have no commit message; run 'nest emit'" {
+			t.Errorf("%q: %v", args, err)
+		}
+	}
+	for _, arg := range []string{"-m", "--message=foo"} {
+		if err := dispatch([]string{"emit", "--dry-run", "--", arg}, nil); err == nil || !strings.Contains(err.Error(), "positional") {
+			t.Errorf("%s after --: %v", arg, err)
+		}
+	}
+}
+
+func historyOutput(t *testing.T, response object, cmd string, args ...string) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/workspace/"+cmd {
+			t.Errorf("unexpected endpoint %s", r.URL.Path)
+		}
+		if err := json.NewEncoder(w).Encode(response); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	file, err := os.CreateTemp(t.TempDir(), "output")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	original := os.Stdout
+	os.Stdout = file
+	defer func() { os.Stdout = original }()
+	if err := (Flags{URL: server.URL}).run(cmd, args); err != nil {
+		t.Fatal(err)
+	}
+	output, err := os.ReadFile(file.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(output)
+}
+
+func TestShowUnavailableFile(t *testing.T) {
+	for _, ref := range []string{"seed", "t3"} {
+		out := historyOutput(t, object{"ref": ref, "file": object{"path": "data", "size": 600000}, "unavailable": true}, "show", ref+":data")
+		if !strings.Contains(out, "binary or >512 KiB") {
+			t.Fatal(out)
+		}
+		if ref == "seed" {
+			if strings.Contains(out, "nest pull") || !strings.Contains(out, "$NEST_WORK_DIR") {
+				t.Fatal(out)
+			}
+		} else if !strings.Contains(out, "nest pull t3") {
+			t.Fatal(out)
+		}
+	}
+}
+
+func TestShowEmptyFile(t *testing.T) {
+	out := historyOutput(t, object{"ref": "t1", "trace": object{"author": "bob"}, "file": object{"path": "empty", "size": 0}, "lines": []string{}, "start_line": 0, "end_line": 0, "total_lines": 0}, "show", "t1:empty")
+	if out != "# t1:empty (empty, 0B, author=bob)\n" {
+		t.Fatal(out)
+	}
+}
+
+func TestSearchEmptySummary(t *testing.T) {
+	for _, tc := range []struct {
+		skipped int
+		timed   bool
+		notes   string
+	}{
+		{2, false, "; 2 files >512 KiB skipped"},
+		{0, true, "; 250ms budget reached"},
+		{1, true, "; 1 files >512 KiB skipped; 250ms budget reached"},
+	} {
+		out := historyOutput(t, object{"matches": []object{}, "scanned_traces": 4, "scanned_blobs": 5, "truncated": true, "skipped_large": tc.skipped, "timed_out": tc.timed}, "search", "needle")
+		if out != "# 0 matches for \"needle\" (scanned 4 traces, 5 blobs"+tc.notes+")\n" {
+			t.Fatal(out)
+		}
 	}
 }

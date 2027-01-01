@@ -80,7 +80,7 @@ func FilterTree(tree []Entry, path string) []Entry {
 
 var backreference = regexp.MustCompile(`\\[1-9]`)
 
-func Matcher(pattern string, fixed, ignoreCase bool) (func(string) bool, error) {
+func Matcher(pattern string, fixed, ignoreCase bool) (func(string) int, error) {
 	if len(pattern) > 1024 || len(utf16.Encode([]rune(pattern))) > 256 {
 		return nil, errors.New("Pattern exceeds 256 characters")
 	}
@@ -88,11 +88,27 @@ func Matcher(pattern string, fixed, ignoreCase bool) (func(string) bool, error) 
 		if ignoreCase {
 			pattern = lower(pattern)
 		}
-		return func(s string) bool {
-			if ignoreCase {
-				s = lower(s)
+		return func(s string) int {
+			if !ignoreCase {
+				return strings.Index(s, pattern)
 			}
-			return strings.Contains(s, pattern)
+			folded := lower(s)
+			i := strings.Index(folded, pattern)
+			if i <= 0 || s == folded {
+				return i
+			}
+			// Map the folded match back to an original byte boundary.
+			for off, r := range s {
+				if i <= 0 {
+					return off
+				}
+				if r < 128 {
+					i--
+				} else {
+					i -= len(lower(string(r)))
+				}
+			}
+			return len(s)
 		}, nil
 	}
 	if ignoreCase {
@@ -124,5 +140,11 @@ func Matcher(pattern string, fixed, ignoreCase bool) (func(string) bool, error) 
 	if err != nil {
 		return nil, err
 	}
-	return rx.MatchString, nil
+	return func(s string) int {
+		loc := rx.FindStringIndex(s)
+		if loc == nil {
+			return -1
+		}
+		return loc[0]
+	}, nil
 }

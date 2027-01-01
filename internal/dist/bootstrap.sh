@@ -2,6 +2,7 @@
 set -eu
 umask 077
 fail() { echo "$1" >&2; exit 1; }
+[ -n "${1:-}" ] || fail "Usage: sh -s -- CLAIM_CODE"
 base='@BASE@'
 tmp=${NEST_BOOTSTRAP_DIR:-/tmp}
 case "$tmp" in /*) ;; *) fail "Invalid bootstrap path" ;; esac
@@ -54,8 +55,15 @@ mv "$stage/client" "$root/client"
 mv "$stage/token" "$tokenfile"
 mv "$stage/nest" "$tmp/nest"
 "$tmp/nest" init
+echo "export NEST_WORK_DIR='$root/work' NEST_INPUT_DIR='$root/input'"
 for name in input work; do
-  if [ ! -e "$name" ] && [ ! -L "$name" ]; then ln -s "$root/$name" "$name"; fi
+  if [ ! -e "$name" ] && [ ! -L "$name" ]; then
+    ln -s "$root/$name" "$name"
+  elif [ ! -L "$name" ] || ! [ "$name" -ef "$root/$name" ]; then
+    var=NEST_WORK_DIR
+    [ "$name" = work ] || var=NEST_INPUT_DIR
+    echo "Warning: ./$name already exists. Use \$$var=$root/$name" >&2
+  fi
 done
 if [ -z "${NEST_BOOTSTRAP_DIR:-}" ]; then
   ln -s /tmp/nest /usr/local/bin/nest 2>/dev/null || true

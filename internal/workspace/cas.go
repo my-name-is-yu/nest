@@ -419,16 +419,9 @@ func (c *CAS) PutTree(entries []Entry) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(tree); err != nil {
+	data, err := treeBytes(tree)
+	if err != nil {
 		return "", err
-	}
-	// Tree hashes use compact JSON with literal line separators. Paths forbid backslashes.
-	data := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
-	for _, sep := range []rune{'\u2028', '\u2029'} {
-		data = bytes.ReplaceAll(data, []byte(fmt.Sprintf("\\u%04x", sep)), []byte(string(sep)))
 	}
 	h := SHA256(data)
 	p := filepath.Join(c.root, "trees", h+".json")
@@ -500,6 +493,12 @@ func RemoveTree(p string) error {
 }
 
 func Materialize(root string, entries []Entry, read func(string) ([]byte, error), ro bool) error {
+	return materialize(root, entries, read, ro, 0555)
+}
+func MaterializePull(root string, entries []Entry, read func(string) ([]byte, error)) error {
+	return materialize(root, entries, read, true, 0755)
+}
+func materialize(root string, entries []Entry, read func(string) ([]byte, error), ro bool, dirMode os.FileMode) error {
 	tree, err := Canonical(entries)
 	if err != nil {
 		return err
@@ -558,7 +557,7 @@ func Materialize(root string, entries []Entry, read func(string) ([]byte, error)
 	if ro {
 		return fs.WalkDir(dir.FS(), ".", func(path string, d fs.DirEntry, err error) error {
 			if err == nil && d.IsDir() {
-				return dir.Chmod(path, 0555)
+				return dir.Chmod(path, dirMode)
 			}
 			return err
 		})
@@ -571,4 +570,54 @@ func Text(data []byte, max int) (string, bool) {
 		return "", false
 	}
 	return strings.TrimPrefix(string(data), "\uFEFF"), true
+}
+
+func treeBytes(tree []Entry) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(tree); err != nil {
+		return nil, err
+	}
+	// Tree hashes use compact JSON with literal line separators. Paths forbid backslashes.
+	data := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	for _, sep := range []rune{'\u2028', '\u2029'} {
+		data = bytes.ReplaceAll(data, []byte(fmt.Sprintf("\\u%04x", sep)), []byte(string(sep)))
+	}
+	return data, nil
+}
+func TreeHash(entries []Entry) (string, error) {
+	tree, err := Canonical(entries)
+	if err != nil {
+		return "", err
+	}
+	data, err := treeBytes(tree)
+	if err != nil {
+		return "", err
+	}
+	return SHA256(data), nil
+}
+
+func Metadata(dir string) error {
+	if err := Directory(dir); err != nil {
+		return err
+	}
+	for _, name := range []string{".ignore", ".gitignore"} {
+		f, err := os.CreateTemp(dir, ".ignore-")
+		if err != nil {
+			return err
+		}
+		_, err = f.WriteString("*\n")
+		if e := f.Close(); err == nil {
+			err = e
+		}
+		if err == nil {
+			err = os.Rename(f.Name(), filepath.Join(dir, name))
+		}
+		if err != nil {
+			os.Remove(f.Name())
+			return err
+		}
+	}
+	return nil
 }

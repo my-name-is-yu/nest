@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/my-name-is-yu/nest/internal/dist"
 	"github.com/my-name-is-yu/nest/internal/workspace"
 	_ "modernc.org/sqlite"
 )
@@ -61,12 +62,25 @@ func TestNativeBootstrap(t *testing.T) {
 	if res.StatusCode != 401 {
 		t.Fatalf("unclaimed download: %d", res.StatusCode)
 	}
+	script, err := dist.Bootstrap(proxy.URL + "/prefix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	noArgs := exec.Command("sh", "-s")
+	noArgs.Stdin = strings.NewReader(script)
+	if out, err := noArgs.CombinedOutput(); err == nil || !strings.Contains(string(out), "Usage:") {
+		t.Fatalf("missing claim: %s %v", out, err)
+	}
+	mustWrite(t, filepath.Join(f.home, "input"), "occupied")
 	bootstrap := func(secret string, ok bool) {
 		t.Helper()
 		c := f.cmd("bootstrap", claim)
 		// Remote shells may have no HOME or local Nest installation.
 		c.Env = []string{"PATH=/usr/bin:/bin", "NEST_URL=" + f.base, "NEST_ENV_SECRET=" + secret, "NEST_BOOTSTRAP_DIR=" + f.home}
 		out, err := c.CombinedOutput()
+		if ok && !strings.Contains(string(out), "$NEST_INPUT_DIR=") {
+			t.Fatalf("missing input warning: %s", out)
+		}
 		if (err == nil) != ok {
 			t.Fatalf("bootstrap: %s %v", out, err)
 		}
@@ -79,7 +93,9 @@ func TestNativeBootstrap(t *testing.T) {
 	root := filepath.Join(f.home, "nest-ws-cloud")
 	checkMode(t, filepath.Join(root, "client"), 0700)
 	checkMode(t, filepath.Join(f.home, ".nest-session-cloud.token"), 0600)
-	for _, name := range []string{"work", "input"} {
+	requireFile(t, filepath.Join(f.home, "input"), "occupied")
+	{
+		const name = "work"
 		link, err := os.Readlink(filepath.Join(f.home, name))
 		if err != nil || link != filepath.Join(root, name) {
 			t.Fatalf("%s link: %s %v", name, link, err)
@@ -96,13 +112,19 @@ func TestNativeBootstrap(t *testing.T) {
 		}
 		return string(out)
 	}
+	if out := run("help"); strings.Contains(out, "spawn") || strings.Contains(out, "daemon") || !strings.Contains(out, "show T") {
+		t.Fatal(out)
+	}
+	if out := run("help", "admin"); !strings.Contains(out, "spawn") || strings.Contains(out, "daemon") {
+		t.Fatal(out)
+	}
 	run("init")
 	mustWrite(t, filepath.Join(root, "work", "result"), "one")
 	run("emit")
 	run("pull", "t1")
 	requireFile(t, filepath.Join(root, "work", ".nest", "traces", "t1", "result"), "one")
 	mustWrite(t, filepath.Join(root, "work", "result"), "two")
-	if out := run("diff", "work"); !strings.Contains(out, "+two") {
+	if out := run("diff"); !strings.Contains(out, "+two") {
 		t.Fatalf("private diff %s", out)
 	}
 	f.run("harvest", "g", "out")

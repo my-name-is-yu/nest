@@ -176,10 +176,10 @@ func TestStoreSessionIdentityAndState(t *testing.T) {
 		t.Fatal(ready, err)
 	}
 	idle, err := f.update("worker", M{"state": "idle"}, "test")
-	if err != nil || idle.LastActivityAt != ready.LastActivityAt || idle.EmptyWakeStreak != 0 {
+	if err != nil || idle.LastActivityAt != ready.LastActivityAt || idle.IdleWakeStreak != 0 {
 		t.Fatal(idle, err)
 	}
-	events, err := f.events("g", 0, 10)
+	events, err := f.events("g", "", 0, 10)
 	if err != nil || len(events) != 4 || events[0].Type != "session.registered" || events[1].Type != "session.state_changed" || events[1].Payload["blocked_kind"] != "permission" {
 		t.Fatal(events, err)
 	}
@@ -240,7 +240,7 @@ func TestStoreClaimOnlyConsumedOnSuccessfulExchange(t *testing.T) {
 	if _, err := f.actor(old); err == nil {
 		t.Fatal("old token retained")
 	}
-	events, err := f.events("", 0, 10)
+	events, err := f.events("", "", 0, 10)
 	if err != nil || len(events) != 2 || events[1].Type != "session.claimed" {
 		t.Fatal(events, err)
 	}

@@ -1,7 +1,6 @@
 package core
 
 import (
-	"slices"
 	"testing"
 	"time"
 )
@@ -32,15 +31,20 @@ func TestWorkspaceDeferredWake(t *testing.T) {
 	if err := f.finish(batch, "retry", "pending confirmation", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if f.member("reader").EnvCursorTraceID != 0 {
+	if f.member("reader").WakeCursorTraceID != 0 {
 		t.Fatal("unconfirmed wake advanced")
 	}
 	f.call("search", "reader", M{"pattern": "absent", "trace": "t1"})
+	batch = f.batch("reader", 1)
+	if err := f.finish(batch, "retry", "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.call("log", "reader", M{})
 	f.batch("reader", 0)
 	if ds, err := f.deliveries("", "reader", "cancelled", 0, 10); err != nil || len(ds) != 1 {
 		t.Fatal(ds, err)
 	}
-	if ids := f.emit("reader", "next").AccessedTraceIDs; !slices.Equal(ids, []int{1}) {
+	if ids := f.emit("reader", "next").AccessedTraceIDs; len(ids) != 0 {
 		t.Fatal(ids)
 	}
 }
@@ -61,7 +65,7 @@ func TestWorkspaceWakeTurns(t *testing.T) {
 	if err := f.finish(batch, "delivered", "", clock); err != nil {
 		t.Fatal(err)
 	}
-	if m := f.member("b"); m.EnvCursorTraceID != 2 || m.LastWakeAt != int(clock.UnixMilli()) {
+	if m := f.member("b"); m.WakeCursorTraceID != 1 || m.LastWakeAt != int(clock.UnixMilli()) {
 		t.Fatal(m)
 	}
 	f.state("b", "working")
@@ -79,10 +83,10 @@ func TestWorkspaceWakeTurns(t *testing.T) {
 	if err := f.finish(batch, "delivered", "", clock); err != nil {
 		t.Fatal(err)
 	}
-	if m := f.member("b"); m.EmptyWakeStreak != 1 {
+	if m := f.member("b"); m.IdleWakeStreak != 1 {
 		t.Fatal(m)
 	}
-	for i, wait := range []time.Duration{30 * time.Second, 60 * time.Second} {
+	for i, wait := range []time.Duration{60 * time.Second, 180 * time.Second, 300 * time.Second, 600 * time.Second, 600 * time.Second} {
 		f.emit("a", string(rune('A'+i)))
 		if got := f.stage(clock, nil, nil); got != wait {
 			t.Fatal(got)
@@ -97,10 +101,10 @@ func TestWorkspaceWakeTurns(t *testing.T) {
 	}
 	f.emit("a", "last")
 	f.stage(clock.Add(time.Hour), nil, nil)
-	f.batch("b", 0)
+	f.batch("b", 1)
 	f.emit("b", "reset")
-	if f.member("b").EmptyWakeStreak != 0 {
-		t.Fatal("empty streak not reset")
+	if f.member("b").IdleWakeStreak != 0 {
+		t.Fatal("idle streak not reset")
 	}
 }
 
@@ -113,7 +117,7 @@ func TestWorkspaceWakeBudget(t *testing.T) {
 	for _, id := range []string{"a", "b", "c", "d", "x", "y"} {
 		f.state(id, "idle")
 	}
-	if f.add("late", "g").EnvCursorTraceID != 1 {
+	if f.add("late", "g").WakeCursorTraceID != 1 {
 		t.Fatal("stale cursor")
 	}
 	f.state("late", "idle")
@@ -182,7 +186,7 @@ func TestWakeTurnBeforeAcknowledgement(t *testing.T) {
 			}
 			f.state("reader", "working")
 			f.state("reader", "idle")
-			if got := f.member("reader").EmptyWakeStreak; got != tc.want {
+			if got := f.member("reader").IdleWakeStreak; got != tc.want {
 				t.Fatalf("streak=%d, expected %d", got, tc.want)
 			}
 		})

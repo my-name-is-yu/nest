@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -150,7 +151,7 @@ func (f Flags) workspace(cmd string, args []string) error {
 		return f.initWorkspace(work, file)
 	}
 	if cmd == "pull" {
-		if err := workspace.Directory(managed); err != nil {
+		if err := workspace.Metadata(managed); err != nil {
 			return err
 		}
 		return f.pull(managed, pos[0])
@@ -160,7 +161,7 @@ func (f Flags) workspace(cmd string, args []string) error {
 	if err != nil || opts["dry_run"] == true {
 		return err
 	}
-	if err := workspace.Directory(managed); err != nil {
+	if err := workspace.Metadata(managed); err != nil {
 		return err
 	}
 	current, err := readState(file)
@@ -175,15 +176,13 @@ func (f Flags) workspace(cmd string, args []string) error {
 		return err
 	}
 	var raw json.RawMessage
-	if err = f.api("workspace/emit", f.session(object{"entries": snap.Entries, "skipped": snap.Skipped}), &raw); err != nil {
+	slices.SortStableFunc(snap.Skipped, func(a, b workspace.SkippedFile) int { return cmp.Compare(b.Size, a.Size) })
+	total := len(snap.Skipped)
+	if err = f.api("workspace/emit", f.session(object{"entries": snap.Entries, "skipped": snap.Skipped[:min(64, total)], "skipped_total": total}), &raw); err != nil {
 		return err
 	}
 	var emitted struct {
-		Trace struct {
-			Author  string
-			Group   string `json:"group_id"`
-			ID, Seq int
-		}
+		Trace traceInfo
 	}
 	if err = json.Unmarshal(raw, &emitted); err != nil {
 		return err
@@ -196,7 +195,11 @@ func (f Flags) workspace(cmd string, args []string) error {
 	if err = writeJSON(file, current, 0600); err != nil {
 		return err
 	}
-	return f.show(raw)
+	if f.JSON {
+		return f.show(raw)
+	}
+	fmt.Printf("emitted t%d (seq=%d, parent=%s, files=%d, %s, Δ%df%s)\n", t.ID, t.Seq, refName(t.Parent), t.Count, size(t.Bytes), t.Changed, skipNote("skipped", t.Skipped))
+	return nil
 }
 
 func (f Flags) initWorkspace(work, file string) error {
@@ -243,7 +246,7 @@ func (f Flags) initWorkspace(work, file string) error {
 	if err = f.download(input, r.Input, true); err != nil {
 		return err
 	}
-	if err = workspace.Directory(filepath.Dir(file)); err != nil {
+	if err = workspace.Metadata(filepath.Dir(file)); err != nil {
 		return err
 	}
 	r.state.Seq = r.Seq
@@ -299,11 +302,16 @@ func (f Flags) pull(managed, ref string) error {
 		return errors.New("invalid trace ID")
 	}
 	dest := filepath.Join(dir, fmt.Sprintf("t%d", int(id)))
-	if err := f.download(dest, r.Tree, true); err != nil {
+	read, err := f.fetch(r.Tree, nil)
+	if err != nil {
 		return err
 	}
-	rename(r.Trace, "id", "trace_id")
-	rename(r.Trace, "skipped", "skipped_files")
+	if r.Tree == nil {
+		return errors.New("missing tree")
+	}
+	if err := workspace.MaterializePull(dest, r.Tree, read); err != nil {
+		return err
+	}
 	if err := writeJSON(dest+".json", r.Trace, 0444); err != nil {
 		return err
 	}
@@ -311,26 +319,31 @@ func (f Flags) pull(managed, ref string) error {
 		r.Trace["path"] = dest
 		return f.show(r.Trace)
 	}
-	skipped, _ := r.Trace["skipped_files"].([]any)
-	fmt.Printf("%s author=%s files=%v bytes=%v skipped=%d\n", dest, r.Trace["author"], r.Trace["files_count"], r.Trace["total_bytes"], len(skipped))
+	fmt.Printf(".nest/traces/t%d (author=%s, %v files, %s; read-only files, rm -rf to clean)\n", int(id), r.Trace["author"], r.Trace["files_count"], size(int64(r.Trace["total_bytes"].(float64))))
 	return nil
 }
 
 func (f Flags) diff(args []string) error {
-	opts, pos, err := Parse(args, "stat path", 1, 2)
+	opts, pos, err := Parse(args, "stat path", 0, 2)
 	if err != nil {
 		return err
 	}
-	from, to := "work", pos[0]
-	if len(pos) == 2 {
+	from, to := "self", "work"
+	switch len(pos) {
+	case 1:
+		from = pos[0]
+		if from == "work" {
+			return errors.New("cannot diff work against itself; run 'nest diff' for self -> work, or 'nest diff work <ref>' for work -> <ref>")
+		}
+	case 2:
 		from, to = pos[0], pos[1]
-	} else if to == "work" {
-		from = "parent"
 	}
+	stat := opts["stat"] == true
 	opts["from"], opts["to"] = from, to
 	var r struct {
-		From string `json:"from"`
-		To   string `json:"to"`
+		From         string `json:"from"`
+		To           string `json:"to"`
+		LocalSkipped int    `json:"local_skipped,omitempty"`
 		workspace.Summary
 	}
 	if from == "work" || to == "work" {
@@ -346,7 +359,9 @@ func (f Flags) diff(args []string) error {
 		if err = f.api("workspace/tree", f.session(opts), &remote); err != nil {
 			return err
 		}
-		read, err := f.fetch(remote.Tree, snap.Blobs)
+		r.LocalSkipped = len(snap.Skipped)
+		fetch := slices.DeleteFunc(slices.Clone(remote.Tree), func(e workspace.Entry) bool { return e.Size > workspace.MaxDiffFile })
+		read, err := f.fetch(fetch, snap.Blobs)
 		if err != nil {
 			return err
 		}
@@ -356,8 +371,12 @@ func (f Flags) diff(args []string) error {
 			a, b = b, a
 		}
 		r.From, r.To = remote.From, remote.To
-		r.Summary, err = workspace.DiffSummary(a, b, read)
+		r.Summary, err = workspace.DiffSummary(a, b, read, r.To, stat)
 		if err != nil {
+			return err
+		}
+		opts["from"], opts["to"], opts["files"] = r.From, r.To, r.Files
+		if err = f.api("workspace/diff", f.session(opts), nil); err != nil {
 			return err
 		}
 	} else if err = f.api("workspace/diff", f.session(opts), &r); err != nil {
@@ -366,10 +385,66 @@ func (f Flags) diff(args []string) error {
 	if f.JSON {
 		return f.show(r)
 	}
-	output := r.Diff
-	if opts["stat"] == true {
-		output = r.Stat
+
+	fmt.Printf("# diff %s -> %s (files=%d +%d -%d; +%s / -%s%s)\n", r.From, r.To, r.Files, r.Added, r.Removed, r.To, r.From, skipNote("local_skipped", r.LocalSkipped))
+	if stat {
+		if r.Stat != "" {
+			lines := strings.Split(r.Stat, "\n")
+			fmt.Println(strings.Join(lines[:min(100, len(lines))], "\n"))
+			if len(lines) > 100 {
+				fmt.Printf("... +%d more files\n", len(lines)-100)
+			}
+		}
+		return nil
 	}
-	fmt.Printf("# diff %s -> %s (files=%d +%d -%d)\n%s\n", r.From, r.To, r.Files, r.Added, r.Removed, output)
+	fmt.Print(r.Diff)
+	if n := len(r.Omitted); n > 0 {
+		names := strings.Join(r.Omitted[:min(n, 5)], ", ")
+		if n > 5 {
+			names += ", ..."
+		}
+		fmt.Printf("# diff truncated at 64 KiB; %d files omitted: %s (narrow with -p GLOB)\n", n, names)
+	}
+	return nil
+}
+
+func skipNote(label string, n int) string {
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf("; %s=%d -> .nest/skipped", label, n)
+}
+
+func (f Flags) fork(args []string) error {
+	source := "self"
+	if len(args) > 1 {
+		return errors.New("usage: nest fork [<ref>|--clean]")
+	}
+	if len(args) == 1 {
+		source = args[0]
+	}
+	if source == "--clean" {
+		source = "seed"
+	}
+	if _, _, ok := workspace.ParseRef(source); !ok {
+		return errors.New("usage: nest fork [<ref>|--clean]")
+	}
+	var out object
+	if err := f.api("workspace/fork", f.session(object{"source": source}), &out); err != nil {
+		return err
+	}
+	snap, err := workspace.Snapshot(Env("NEST_WORK_DIR", "."), true)
+	hash, hashErr := workspace.TreeHash(snap.Entries)
+	dirty := err != nil || hashErr != nil || len(snap.Skipped) > 0 || hash != out["self_tree_hash"]
+	delete(out, "self_tree_hash")
+	out["dirty_work_omitted"] = dirty
+	if f.JSON {
+		return f.show(out)
+	}
+	fmt.Printf("forked child=%s from %s", out["child_id"], out["source"])
+	if dirty {
+		fmt.Print("; warning: unpublished local changes omitted")
+	}
+	fmt.Println()
 	return nil
 }

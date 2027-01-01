@@ -87,7 +87,7 @@ func checkSchema(db *sql.DB) (fresh bool, err error) {
 		return false, err
 	}
 	fresh = count == 0 && version == 0 && appID == 0
-	if !fresh && (count == 0 || appID != 0x4e455354 || version != 1) {
+	if !fresh && (count == 0 || appID != 0x4e455354 || version != 2) {
 		return false, errors.New("unrecognized database; use a fresh NEST_HOME")
 	}
 	return fresh, nil
@@ -307,6 +307,11 @@ func (s *Store) setGroup(id string, b M) (Group, error) {
 				if e != nil {
 					return e
 				}
+				if key == "seed_work_tree_hash" {
+					if _, e = t.db.Exec("UPDATE sessions SET seed_tree_hash=? WHERE group_id=? AND seed_trace_id IS NULL", h, id); e != nil {
+						return e
+					}
+				}
 				for _, m := range members {
 					if e = t.grantTree(m.ID, tree); e != nil {
 						return e
@@ -348,9 +353,8 @@ coalesce(created_by,''),
 coalesce(latest_trace_id,0),
 coalesce(seed_trace_id,0),
 coalesce(emit_seq,0),
-coalesce(empty_wake_streak,0),
-coalesce(emitted_in_current_turn,0),
-coalesce(env_cursor_trace_id,0),
+read_seq,read_wake_streak,idle_wake_streak,
+coalesce(wake_cursor_trace_id,0),
 coalesce(last_wake_at,0),
 coalesce(seed_tree_hash,''),
 coalesce(last_activity_at,''),
@@ -359,7 +363,7 @@ coalesce(updated_at,'') FROM sessions s`
 
 func scanSession(r scanner) (s Session, err error) {
 	var cmd string
-	err = r.Scan(&s.ID, &s.GroupID, &s.Host, &s.HostStatus, &s.Environment, &s.Harness, &s.Provider, &s.Mode, &s.Transport, &s.NativeID, &cmd, &s.RexSessionID, &s.RexBlockID, &s.CWD, &s.Model, &s.Description, &s.State, &s.BlockedKind, &s.StateReason, &s.StopOutcome, &s.TrustTier, &s.CreatedBy, &s.LatestTraceID, &s.SeedTraceID, &s.EmitSeq, &s.EmptyWakeStreak, &s.EmittedInCurrentTurn, &s.EnvCursorTraceID, &s.LastWakeAt, &s.SeedTreeHash, &s.LastActivityAt, &s.CreatedAt, &s.UpdatedAt)
+	err = r.Scan(&s.ID, &s.GroupID, &s.Host, &s.HostStatus, &s.Environment, &s.Harness, &s.Provider, &s.Mode, &s.Transport, &s.NativeID, &cmd, &s.RexSessionID, &s.RexBlockID, &s.CWD, &s.Model, &s.Description, &s.State, &s.BlockedKind, &s.StateReason, &s.StopOutcome, &s.TrustTier, &s.CreatedBy, &s.LatestTraceID, &s.SeedTraceID, &s.EmitSeq, &s.ReadSeq, &s.ReadWakeStreak, &s.IdleWakeStreak, &s.WakeCursorTraceID, &s.LastWakeAt, &s.SeedTreeHash, &s.LastActivityAt, &s.CreatedAt, &s.UpdatedAt)
 	if err == nil {
 		err = json.Unmarshal([]byte(cmd), &s.ResumeCommand)
 	}
@@ -446,10 +450,19 @@ func (s *Store) register(b M) (a Session, tok string, err error) {
 			hash = digest(tok)
 		}
 		at := now()
-		_, e = t.db.Exec(`INSERT INTO sessions(id,group_id,host,environment,harness,provider,mode,transport,native_id,resume_command_json,rex_session_id,rex_block_id,cwd,model,description,state,blocked_kind,state_reason,trust_tier,created_by,seed_tree_hash,seed_trace_id,env_cursor_trace_id,auth_token_hash,last_activity_at,created_at,updated_at)
+		_, e = t.db.Exec(`INSERT INTO sessions(id,group_id,host,environment,harness,provider,mode,transport,native_id,resume_command_json,rex_session_id,rex_block_id,cwd,model,description,state,blocked_kind,state_reason,trust_tier,created_by,seed_tree_hash,seed_trace_id,wake_cursor_trace_id,auth_token_hash,last_activity_at,created_at,updated_at)
  VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, g.ID, a.Host, a.Environment, a.Harness, nullable(a.Provider), a.Mode, a.Transport, nullable(a.NativeID), cmd, nullable(a.RexSessionID), nullable(a.RexBlockID), a.CWD, nullable(a.Model), a.Description, a.State, nullable(a.BlockedKind), nullable(a.StateReason), a.TrustTier, or(a.CreatedBy, "human"), or(a.SeedTreeHash, g.SeedWorkTreeHash), nullable(a.SeedTraceID), g.LastTraceID, hash, at, at, at)
 		if e != nil {
 			return e
+		}
+		if a.SeedTraceID != 0 {
+			_, e = t.db.Exec(`WITH RECURSIVE lineage(id) AS (
+ VALUES(?) UNION ALL SELECT t.parent_id FROM traces t JOIN lineage l ON t.id=l.id WHERE t.parent_id IS NOT NULL)
+ INSERT INTO session_trace_access(session_id,trace_id,kind,first_accessed_at,last_accessed_at)
+ SELECT ?,id,'seed',?,? FROM lineage`, a.SeedTraceID, id, at, at)
+			if e != nil {
+				return e
+			}
 		}
 		if _, e = t.workspace("init", id, M{}); e != nil {
 			return e
@@ -509,7 +522,7 @@ func (s *Store) update(id string, b M, source string) (Session, error) {
 			return e
 		}
 		if old == "working" && (idle || a.State == "stopped" || a.State == "retired") {
-			if _, e = t.db.Exec("UPDATE sessions SET empty_wake_streak=empty_wake_streak+(? AND emitted_in_current_turn=0 AND wake_turn=1),wake_turn=0,emitted_in_current_turn=0 WHERE id=?", idle, id); e != nil {
+			if e = t.closeWake(id, idle || a.StopOutcome == "hibernated"); e != nil {
 				return e
 			}
 		}

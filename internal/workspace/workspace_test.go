@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func write(t *testing.T, name string, b []byte, mode os.FileMode) {
@@ -120,7 +121,7 @@ func TestUnicodePathCase(t *testing.T) {
 			t.Errorf("case-insensitive path match %q and %q", tc.a, tc.b)
 		}
 		match, err := Matcher(tc.a, true, true)
-		if err != nil || match(tc.b) != tc.collide {
+		if err != nil || (match(tc.b) >= 0) != tc.collide {
 			t.Errorf("case-insensitive literal match %q and %q: %v", tc.a, tc.b, err)
 		}
 	}
@@ -173,19 +174,19 @@ func TestDiff(t *testing.T) {
 		{"x\ny\nx\n", "x\nx\ny\n", "@@ -1,3 +1,3 @@\n x\n-y\n x\n+y\n"},
 		{"a\r\nx\r", "a\r\nb\r\n", "@@ -1,2 +1,2 @@\n a\r\n-x\r\n\\ No newline at end of file\n+b\r\n"},
 	} {
-		d, err := DiffSummary(one(tc.a), one(tc.b), read)
+		d, err := DiffSummary(one(tc.a), one(tc.b), read, "t2", false)
 		if err != nil || d.Diff != "--- a/x\n+++ b/x\n"+tc.want || d.Stat != "x | +1 -1" || d.Files != 1 || d.Removed != 1 || d.Added != 1 {
 			t.Error(tc, d, err)
 		}
 	}
 	for _, s := range []string{"x\x00secret", strings.Repeat("x", 256<<10+1), "\xff"} {
-		d, err := DiffSummary(nil, one(s), read)
+		d, err := DiffSummary(nil, one(s), read, "t2", false)
 		if err != nil || !strings.Contains(d.Stat, "Binary/large") {
 			t.Error(d, err)
 		}
 	}
-	d, err := DiffSummary(nil, one(string(bytes.Repeat([]byte(strings.Repeat("x", 240)+"\n"), 500))), read)
-	if err != nil || !strings.Contains(d.Diff, "diff truncated") || len(d.Diff) > 65536 || d.Added != 500 {
+	d, err := DiffSummary(nil, one(string(bytes.Repeat([]byte(strings.Repeat("x", 240)+"\n"), 500))), read, "t2", false)
+	if err != nil || len(d.Omitted) != 1 || len(d.Diff) > 65536 || d.Added != 500 {
 		t.Error(len(d.Diff), d.Added, err)
 	}
 }
@@ -206,7 +207,7 @@ func TestPatterns(t *testing.T) {
 		if _, err := Matcher(re, false, false); err == nil {
 			t.Error(re)
 		}
-		if m, err := Matcher(re, true, false); err != nil || !m(re) {
+		if m, err := Matcher(re, true, false); err != nil || m(re) < 0 {
 			t.Error(re, err)
 		}
 	}
@@ -216,11 +217,11 @@ func TestLargeDiffRetainsInteriorMatches(t *testing.T) {
 	before := "A\nshared\n" + strings.Repeat("B\n", 1050)
 	after := "C\nshared\n" + strings.Repeat("D\n", 1050)
 	one := func(text string) []Entry { return []Entry{{"x", text, int64(len(text)), 0644}} }
-	got, err := DiffSummary(one(before), one(after), func(h string) ([]byte, error) { return []byte(h), nil })
+	got, err := DiffSummary(one(before), one(after), func(h string) ([]byte, error) { return []byte(h), nil }, "t2", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "--- a/x\n+++ b/x\n@@ -1,1052 +1,1052 @@\n-A\n+C\n shared\n" + strings.Repeat("-B\n", 294) + "... (diff truncated)\n"
+	want := "--- a/x\n+++ b/x\n@@ -1,1052 +1,1052 @@\n-A\n+C\n shared\n" + strings.Repeat("-B\n", 294) + "... (file diff truncated at 300/2106 lines; use 'nest show t2:x')\n"
 	if got.Diff != want || got.Added != 1051 || got.Removed != 1051 || got.Stat != "x | +1051 -1051" {
 		t.Errorf("unexpected diff %q (%s)", got.Diff, got.Stat)
 	}
@@ -265,5 +266,32 @@ func TestDefaultSeedAndEmitLimits(t *testing.T) {
 	emit, err := Snapshot(dir, true)
 	if err != nil || emit.Entries == nil || len(emit.Entries) != 0 || len(emit.Skipped) != 1 || emit.Skipped[0] != (SkippedFile{"large", int64(len(large)), "exceeds_max_file_bytes"}) {
 		t.Fatal(emit.Entries, emit.Skipped, err)
+	}
+}
+
+func TestPatchBudgets(t *testing.T) {
+	entry := func(name, data string) Entry {
+		return Entry{Path: name, Size: int64(len(data)), SHA256: data, Mode: 0644}
+	}
+	read := func(s string) ([]byte, error) { return []byte(s), nil }
+	last := entry("zz_important_fix.go", "fix\n")
+	for _, tc := range []struct{ data, note string }{
+		{strings.Repeat("界", 80000), "line truncated: 240000 bytes"},
+		{strings.Repeat("change\n", 480), "file diff truncated at 300/"},
+	} {
+		tree := []Entry{entry("a", tc.data), last}
+		d, err := DiffSummary(nil, tree, read, "t7", false)
+		if err != nil || !strings.Contains(d.Diff, tc.note) || !strings.Contains(d.Diff, "+fix\n") || !utf8.ValidString(d.Diff) {
+			t.Fatal(err, len(d.Diff))
+		}
+	}
+	d, err := DiffSummary(nil, []Entry{entry("a", strings.Repeat(strings.Repeat("x", 1000)+"\n", 100)), last}, read, "t8", false)
+	if err != nil || len(d.Diff) > 64<<10 || len(d.Omitted) != 2 || d.Omitted[1] != "zz_important_fix.go (+1 -0)" {
+		t.Fatal(err, d.Omitted)
+	}
+	big := entry("large", strings.Repeat("a", MaxDiffFile+1))
+	d, err = DiffSummary(nil, []Entry{big}, func(string) ([]byte, error) { t.Fatal("oversize read"); return nil, nil }, "t8", true)
+	if err != nil || d.Diff != "" || d.Files != 1 {
+		t.Fatal(err, d)
 	}
 }

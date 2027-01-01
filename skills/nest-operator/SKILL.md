@@ -1,0 +1,35 @@
+---
+name: nest-operator
+description: Configure, launch, observe and stop Nest groups managed by Rex.
+---
+
+# Operate Nest
+
+Use an operator shell with a private `NEST_HOME`. Keep admin tokens, worker tokens and claim codes private. `nest help admin` lists commands. Use `--json` for structured output.
+
+## Start and check services
+
+- `nest daemon start` runs detached. Use `nest daemon run` in the foreground. Both accept `--host HOST --port PORT --public-url URL --no-rex`. Set `NEST_URL` for clients. Check `nest daemon status`.
+- `nest doctor [--host HOST] [--env ENV] [--harness NAME]` checks the intended launch target without starting a worker. Investigate failures and unknown results. Inspect `nest hosts`, `nest environments` and `nest harnesses`.
+- `nest mcp stdio` exposes read-only admin tools. For HTTP use `nest mcp start` or foreground `nest mcp serve`. Both and `nest mcp status` accept `--host HOST --port PORT`. Protect the endpoint with `NEST_MCP_TOKEN` or the token in `$NEST_HOME/mcp.token`.
+
+## Prepare a group
+
+1. Set a shared objective and budgets with `nest group set G --brief TEXT --max-sessions N --max-forks N`. The session cap limits active workers. Manual spawns and retired workers count toward the cumulative fork budget. With no explicit fork budget, Nest uses a positive session cap or disables forks. `--max-forks unlimited` permits additional forks subject to capacity.
+2. Preview `nest group seed G --input DIR --work DIR --dry-run`. Keep credentials outside both trees. Review flagged paths and exclusions. Run without `--dry-run` to publish before spawning. Allow only approved exact paths with `--allow-sensitive input/PATH` or `--allow-sensitive work/PATH`.
+3. Check `nest group ls` and `nest group show G`. Launch with `nest spawn --group G --id ID --harness NAME --host HOST --env ENV`. Optional `--model MODEL`, `--cwd DIR` and `--prompt TEXT` select a model, fresh workspace root and private entry context. Forked children receive the shared objective.
+
+## Observe and collect
+
+- `nest ls --group G --include-retired` shows worker states. Check blocked sessions on their Rex host. `nest usage --provider NAME` queries provider limits. `nest resume ID [--prompt TEXT]` resumes a session.
+- `nest dag` summarizes groups. `nest dag --group G --include-accesses` shows trace lineage, deep reads, search origins and operation counts. Access alone cannot prove influence.
+- `nest events --group G` and `nest deliveries --group G --status pending` show activity. Filter with `--host HOST` and page with `--since N --limit N` using event sequence or delivery ID.
+- `nest harvest G DEST --all-traces` saves the DAG, each author's latest tree and every published snapshot in a fresh destination. Omit `--all-traces` for latest trees only.
+
+## Stop and verify
+
+Use `nest group stop G` for one group or `nest stop-all` for all groups. Review each `stop_results` entry and report unconfirmed stops with host and session ID. Detaching can leave work running. `nest group resume G` reopens a stopped group.
+
+`nest retire ID [--reason TEXT]` permanently retires one worker. Check `nest ls --include-retired` for unresolved stops. Use `nest retire ID --confirm-stopped` only after verifying the worker stopped on the host or provider.
+
+Stop the services with `nest mcp stop` and `nest daemon stop`. Managed work can continue after daemon shutdown.

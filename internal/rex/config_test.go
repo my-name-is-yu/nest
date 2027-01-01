@@ -67,7 +67,7 @@ func TestResolveEnvironmentAndPublicProjection(t *testing.T) {
 		t.Fatal(cmd, err)
 	}
 	_, e, h, err = r.Resolve("", "remote:project", "")
-	if err != nil || h.Name != "agy" || e.EnvID != "project" {
+	if err != nil || h.Name != "agy" || e.EnvID != "project" || e.NestBin != "/tmp/nest" {
 		t.Fatal(e, h, err)
 	}
 	cmd, _, err = h.command(s, e, "", false, 0)

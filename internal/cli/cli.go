@@ -12,38 +12,12 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/my-name-is-yu/nest/internal/credentials"
 )
-
-const help = `Nest v4
-  nest init | fork [self|t<ID>|--clean]
-  nest emit [--dry-run] [--allow-sensitive PATH]...
-  nest log [--since T] [--author ID] [--ancestors T] [--leaves] [--unaccessed] [--stat] [--limit N]
-  nest search PATTERN [--path GLOB] [--trace T] [--leaves] [--heads] [--fixed] [--ignore-case] [--limit N]
-  nest diff A [B] [--stat] [--path PREFIX_OR_GLOB]   (work, seed, parent, self, t<ID>, t<ID>^)
-  nest pull T
-  nest claim <code> | bootstrap <code>
-  nest group ls | show|resume <id> | stop <id> [--detach-only]
-  nest group set <id> [--max-sessions N] [--max-forks N|unlimited] [--default-env E] [--brief B]
-  nest group seed <id> [--input DIR] [--work DIR] [--dry-run] [--allow-sensitive PATH]...
-    Use exact paths from --dry-run. Seed paths start with input/ or work/.
-  nest spawn --group ID [--id H] [--harness H] [--host X] [--env E] [--model M] [--cwd DIR] [--prompt TEXT] [--show-token]
-  nest ls [--include-retired] | dag | events | deliveries [--group ID] [--json]
-  nest harvest <group_id> <dest_dir> [--all-traces]
-  nest resume <id> | stop-all | hosts | environments | harnesses | usage
-  nest retire <id> [--reason TEXT | --confirm-stopped]
-    Only confirm a retired session after verifying the stop on the host or provider.
-  Global options: --url URL --as ID --token TOKEN --home DIR --json`
-const serviceHelp = `  nest doctor [--host NAME] [--env ENV] [--harness NAME] [--json]
-    Check a spawn target without starting a session. Unknown checks do not fail the command.
-  nest daemon start|run|stop|status [--host HOST] [--port PORT] [--public-url URL] [--no-rex]
-    Stopping the daemon does not stop managed work. Use group stop or stop-all first.
-  nest mcp start|serve|stdio|stop|status [--host HOST] [--port PORT]`
 
 type Flags struct {
 	Home, URL, Token, Session string
@@ -61,6 +35,29 @@ func Env(key, fallback string) string {
 	}
 	return fallback
 }
+
+var short = map[string]string{"-h": "help", "-n": "limit", "-p": "path", "-s": "stat", "-i": "ignore-case", "-F": "fixed"}
+
+func optionName(arg string) string {
+	if k, ok := short[arg]; ok {
+		return k
+	}
+	return strings.TrimPrefix(arg, "--")
+}
+
+func takesValue(a string) bool {
+	if !strings.HasPrefix(a, "-") || strings.Contains(a, "=") {
+		return false
+	}
+	switch optionName(a) {
+	case "-m", "message":
+		return true
+	case "limit", "offset", "path", "after", "before", "trace", "author", "ancestors", "lines", "prompt", "reason", "allow-sensitive", "group", "id", "host", "env", "harness", "model", "cwd", "input", "work", "brief", "max-sessions", "max-forks", "default-env", "provider", "since", "port", "public-url", "status":
+		return true
+	}
+	return false
+}
+
 func globals(args []string) (Flags, []string, error) {
 	f := Flags{
 		URL:     Env("NEST_URL", "http://"+net.JoinHostPort(Env("NEST_CONNECT_HOST", "127.0.0.1"), Env("NEST_PORT", "7431"))),
@@ -78,20 +75,31 @@ func globals(args []string) (Flags, []string, error) {
 			f.JSON = true
 			continue
 		}
-		dst, ok := flags[a]
+		key, v, has := strings.Cut(a, "=")
+		dst, ok := flags[key]
 		if !ok {
 			rest = append(rest, a)
+			if takesValue(a) && i+1 < len(args) {
+				i++
+				rest = append(rest, args[i])
+			}
 			continue
 		}
 		if dst == nil {
-			return f, nil, fmt.Errorf("duplicate option %s", a)
+			return f, nil, fmt.Errorf("duplicate option %s", key)
 		}
-		i++
-		if i == len(args) || strings.TrimSpace(args[i]) == "" || strings.HasPrefix(args[i], "--") || args[i] == "-h" {
-			return f, nil, fmt.Errorf("%s requires a value", a)
+		if !has {
+			i++
+			if i == len(args) || strings.HasPrefix(args[i], "--") || args[i] == "-h" {
+				return f, nil, fmt.Errorf("%s requires a value", key)
+			}
+			v = args[i]
 		}
-		*dst = args[i]
-		flags[a] = nil
+		if strings.TrimSpace(v) == "" {
+			return f, nil, fmt.Errorf("%s requires a value", key)
+		}
+		*dst = v
+		flags[key] = nil
 	}
 	f.URL = strings.TrimRight(f.URL, "/")
 	return f, rest, nil
@@ -112,13 +120,14 @@ func Parse(args []string, keys string, min, max int) (object, []string, error) {
 			pos = append(pos, arg)
 			continue
 		}
-		k, v, has := strings.Cut(strings.TrimPrefix(arg, "--"), "=")
+		k, v, has := strings.Cut(arg, "=")
+		k = optionName(k)
 		if !slices.Contains(allowed, k) {
 			return nil, nil, fmt.Errorf("unknown option %s", arg)
 		}
 		name := strings.ReplaceAll(k, "-", "_")
 		switch k {
-		case "stat", "leaves", "heads", "fixed", "unaccessed", "ignore-case", "all-traces", "dry-run", "no-rex", "detach-only", "include-retired", "confirm-stopped", "show-token":
+		case "reverse", "include-accesses", "stat", "leaves", "heads", "fixed", "unaccessed", "ignore-case", "all-traces", "dry-run", "no-rex", "detach-only", "include-retired", "confirm-stopped", "show-token":
 			if has {
 				return nil, nil, fmt.Errorf("unexpected value for --%s", k)
 			}
@@ -126,7 +135,7 @@ func Parse(args []string, keys string, min, max int) (object, []string, error) {
 		default:
 			if !has {
 				i++
-				if i == len(args) || strings.HasPrefix(args[i], "-") {
+				if i == len(args) {
 					return nil, nil, fmt.Errorf("--%s requires a value", k)
 				}
 				v = args[i]
@@ -135,7 +144,7 @@ func Parse(args []string, keys string, min, max int) (object, []string, error) {
 			case "allow-sensitive":
 				paths, _ := opts[name].([]string)
 				opts[name] = append(paths, v)
-			case "max-sessions", "max-forks", "limit":
+			case "max-sessions", "max-forks", "limit", "offset", "since":
 				if k == "max-forks" && v == "unlimited" {
 					opts[name] = v
 					continue
@@ -161,12 +170,14 @@ func dispatch(args []string, service serviceFunc) error {
 	if err != nil {
 		return err
 	}
-	if len(rest) == 0 || rest[0] == "help" || rest[0] == "-h" || slices.Contains(rest, "--help") {
-		fmt.Println(help)
-		if service != nil {
-			fmt.Println(serviceHelp)
-		}
+	if printHelp(f, rest, service != nil) {
 		return nil
+	}
+	if rest[0] == "cat" {
+		return errors.New("use 'nest show <ref>:<path>' to read a file")
+	}
+	if rest[0] == "emit" && hasFlag(rest[1:], "-m", "--message") {
+		return errors.New("snapshots have no commit message; run 'nest emit'")
 	}
 	switch rest[0] {
 	case "daemon", "mcp", "doctor", "claim":
@@ -174,7 +185,7 @@ func dispatch(args []string, service serviceFunc) error {
 	case "bootstrap":
 		// The bootstrap script exchanges the claim and installs its own token.
 	default:
-		if (rest[0] == "emit" || rest[0] == "group" && len(rest) > 1 && rest[1] == "seed") && slices.Contains(rest, "--dry-run") {
+		if (rest[0] == "emit" || rest[0] == "group" && len(rest) > 1 && rest[1] == "seed") && hasFlag(rest, "--dry-run") {
 			break // Local snapshot previews require no home or credentials.
 		}
 		if f.Token == "" {
@@ -316,14 +327,9 @@ func (f Flags) run(cmd string, args []string) error {
 		sh.Stdin, sh.Stdout, sh.Stderr = bytes.NewReader(script), os.Stdout, os.Stderr
 		return sh.Run()
 	case "fork":
-		source := "self"
-		if len(args) > 1 || len(args) == 1 && !regexp.MustCompile(`^(--clean|(self|parent|t?[0-9]+)\^*)$`).MatchString(args[0]) {
-			return errors.New("400 fork accepts only self, a trace or --clean")
-		}
-		if len(args) == 1 {
-			source = strings.TrimPrefix(args[0], "--")
-		}
-		return f.send("workspace/fork", f.session(object{"source": source}))
+		return f.fork(args)
+	case "show":
+		return f.inspect(args)
 	case "init", "emit", "pull":
 		return f.workspace(cmd, args)
 	case "log", "search":
@@ -380,7 +386,17 @@ func (f Flags) run(cmd string, args []string) error {
 		}
 		return f.stop(cmd, object{})
 	case "dag", "events", "deliveries", "ls", "hosts", "harnesses", "environments", "usage":
-		opts := "group host since limit"
+		opts := ""
+		switch cmd {
+		case "ls", "dag", "events", "deliveries":
+			opts = "group host since limit"
+		}
+		if cmd == "dag" {
+			opts += " include-accesses"
+		}
+		if cmd == "deliveries" {
+			opts += " status"
+		}
 		if cmd == "usage" {
 			opts = "provider"
 		}

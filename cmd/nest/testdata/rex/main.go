@@ -134,7 +134,9 @@ func agent() {
 		nest("pull", "t1")
 		write("solution", read(".nest/traces/t1/proof")+" + 2")
 		nest("emit")
-		nest("fork", "t2")
+		if result := nest("fork", "t2"); !bytes.HasPrefix(result, []byte("forked child=probe-")) || !bytes.HasSuffix(result, []byte(" from t2\n")) {
+			panic("unexpected fork response: " + string(result))
+		}
 	case strings.HasPrefix(id, "probe-") && strings.HasPrefix(prompt, "[nest session]"):
 		if strings.Contains(prompt, "private-note") {
 			panic("leaked entry context")

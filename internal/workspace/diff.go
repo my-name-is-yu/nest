@@ -1,17 +1,21 @@
 package workspace
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 type Summary struct {
-	Diff    string `json:"diff"`
-	Stat    string `json:"stat"`
-	Files   int    `json:"files"`
-	Added   int    `json:"added"`
-	Removed int    `json:"removed"`
+	Omitted []string   `json:"omitted_files,omitempty"`
+	Changes []FileStat `json:"-"`
+	Diff    string     `json:"diff,omitempty"`
+	Stat    string     `json:"stat"`
+	Files   int        `json:"files"`
+	Added   int        `json:"added"`
+	Removed int        `json:"removed"`
 }
 
 // edit records a common line or a line from either side of the comparison.
@@ -161,7 +165,7 @@ func writeHunks(changes []edit, write func(string)) (added, removed int) {
 		}
 		write(fmt.Sprintf("@@ -%d,%d +%d,%d @@", x, nx, y, ny))
 		for _, e := range hunk {
-			write(string(e.op) + strings.TrimSuffix(e.line, "\n"))
+			write(string(e.op) + ClipLine(strings.TrimSuffix(e.line, "\n"), ""))
 			if !strings.HasSuffix(e.line, "\n") {
 				write("\\ No newline at end of file")
 			}
@@ -174,86 +178,155 @@ func writeHunks(changes []edit, write func(string)) (added, removed int) {
 	return
 }
 
-func DiffSummary(before, after []Entry, read func(string) ([]byte, error)) (Summary, error) {
-	pairs := map[string][2]Entry{}
-	var names []string
-	for i, tree := range [][]Entry{before, after} {
-		for _, e := range tree {
-			pair, ok := pairs[e.Path]
-			if !ok {
-				names = append(names, e.Path)
-			}
-			pair[i] = e
-			pairs[e.Path] = pair
+type FileStat struct {
+	Path           string
+	Added, Removed int
+	Text           string
+}
+
+func (s Summary) ByChurn() []FileStat {
+	files := slices.Clone(s.Changes)
+	slices.SortFunc(files, func(a, b FileStat) int {
+		if c := cmp.Compare(b.Added+b.Removed, a.Added+a.Removed); c != 0 {
+			return c
+		}
+		return comparePath(a.Path, b.Path)
+	})
+	return files
+}
+
+func ClipLine(line, hint string) string {
+	if len(line) <= 1024 {
+		return line
+	}
+	end := 1024
+	for !utf8.RuneStart(line[end]) {
+		end--
+	}
+	return fmt.Sprintf("%s ... [line truncated: %d bytes%s]", line[:end], len(line), hint)
+}
+
+type change struct{ before, after Entry }
+
+func changes(before, after []Entry) []change {
+	pairs := map[string]change{}
+	for _, e := range before {
+		pairs[e.Path] = change{before: e}
+	}
+	for _, e := range after {
+		pairs[e.Path] = change{before: pairs[e.Path].before, after: e}
+	}
+	result := make([]change, 0, len(pairs))
+	for _, pair := range pairs {
+		if pair.before.SHA256 != pair.after.SHA256 || pair.before.Mode != pair.after.Mode {
+			result = append(result, pair)
 		}
 	}
-	slices.SortFunc(names, comparePath)
+	slices.SortFunc(result, func(a, b change) int { return comparePath(a.path(), b.path()) })
+	return result
+}
+
+func (c change) path() string {
+	if c.after.Path != "" {
+		return c.after.Path
+	}
+	return c.before.Path
+}
+
+func ChangedPaths(before, after []Entry) []string {
+	var names []string
+	for _, c := range changes(before, after) {
+		names = append(names, c.path())
+	}
+	return names
+}
+
+const MaxDiffFile = 256 << 10
+const maxDiffBytes = 64 << 10
+
+func DiffSummary(before, after []Entry, read func(string) ([]byte, error), to string, statOnly bool) (Summary, error) {
 	var result Summary
 	var patch strings.Builder
 	var stats []string
-	truncated, exhausted := false, false
-	for _, p := range names {
-		pair := pairs[p]
-		a, b := pair[0], pair[1]
-		if a.SHA256 == b.SHA256 && a.Mode == b.Mode {
-			continue
-		}
+	exhausted := false
+	for _, pair := range changes(before, after) {
+		a, b, p := pair.before, pair.after, pair.path()
+		file := FileStat{Path: p}
 		count := 0
-		write := func(line string) {
-			count++
-			if count <= 300 && patch.Len()+len(line)+1 > 65536-128 {
+		appendLine := func(line string) {
+			if patch.Len()+len(line)+1 > maxDiffBytes {
 				exhausted = true
-			}
-			if exhausted || count > 300 {
-				truncated = true
 				return
 			}
 			patch.WriteString(line)
 			patch.WriteByte('\n')
 		}
+		write := func(line string) {
+			count++
+			if count <= 300 && !exhausted {
+				appendLine(line)
+			}
+		}
 		var data [2]string
-		binary := false
-		for i, e := range pair {
-			if e.SHA256 == "" {
+		binary := a.Size > MaxDiffFile || b.Size > MaxDiffFile
+		for i, e := range []Entry{a, b} {
+			if binary || e.SHA256 == "" {
 				continue
 			}
 			buf, err := read(e.SHA256)
 			if err != nil {
 				return Summary{}, err
 			}
-			value, ok := Text(buf, 256<<10)
-			if !ok {
-				binary = true
-			}
+			value, ok := Text(buf, MaxDiffFile)
+			binary = !ok
 			data[i] = value
 		}
 		if binary {
-			line := fmt.Sprintf("Binary/large file %s (%dB -> %dB)", p, a.Size, b.Size)
-			stats = append(stats, line)
-			write(line)
-			continue
-		}
-		mode := func(m int) string {
-			if m == 0 {
-				return "-"
+			file.Text = fmt.Sprintf("Binary/large file %s (%dB -> %dB)", p, a.Size, b.Size)
+			if !statOnly {
+				write(file.Text)
 			}
-			return fmt.Sprintf("%o", m)
+		} else {
+			script := edits(lines(data[0]), lines(data[1]))
+			if statOnly || exhausted {
+				for _, e := range script {
+					switch e.op {
+					case '+':
+						file.Added++
+					case '-':
+						file.Removed++
+					}
+				}
+			} else {
+				mode := func(m int) string {
+					if m == 0 {
+						return "-"
+					}
+					return fmt.Sprintf("%o", m)
+				}
+				if a.Mode != b.Mode {
+					write("mode " + mode(a.Mode) + " -> " + mode(b.Mode))
+				}
+				write("--- a/" + p)
+				write("+++ b/" + p)
+				file.Added, file.Removed = writeHunks(script, write)
+				if count > 300 && !exhausted {
+					hint := "use 'nest show " + to + ":" + p + "'"
+					if to == "work" {
+						hint = "inspect $NEST_WORK_DIR/" + p
+					}
+					appendLine(fmt.Sprintf("... (file diff truncated at 300/%d lines; %s)", count, hint))
+				}
+			}
+			file.Text = fmt.Sprintf("%s | +%d -%d", p, file.Added, file.Removed)
 		}
-		if a.Mode != b.Mode {
-			write("mode " + mode(a.Mode) + " -> " + mode(b.Mode))
+		if exhausted {
+			result.Omitted = append(result.Omitted, fmt.Sprintf("%s (+%d -%d)", p, file.Added, file.Removed))
 		}
-		write("--- a/" + p)
-		write("+++ b/" + p)
-		plus, minus := writeHunks(edits(lines(data[0]), lines(data[1])), write)
-		result.Added += plus
-		result.Removed += minus
-		stats = append(stats, fmt.Sprintf("%s | +%d -%d", p, plus, minus))
-	}
-	if truncated {
-		patch.WriteString("... (diff truncated)\n")
-	}
-	if patch.Len() == 0 {
-		patch.WriteByte('\n')
+		result.Added += file.Added
+		result.Removed += file.Removed
+		result.Changes = append(result.Changes, file)
+		stats = append(stats, file.Text)
 	}
 	result.Diff = patch.String()
 	result.Stat = strings.Join(stats, "\n")

@@ -139,7 +139,7 @@ func TestAPIBlobAndTraceScope(t *testing.T) {
 	f.post("/api/workspace/emit", private, secret, 200)
 	f.post("/api/workspace/emit", author, secret, 403)
 	for op, body := range map[string]M{
-		"log": {"since": "t1"}, "search": {"pattern": "x", "trace": 1}, "pull": {"trace": "1"}, "diff": {"from": "seed", "to": "t1"}, "fork": {"source": "t1"},
+		"log": {"after": "t1"}, "search": {"pattern": "x", "trace": "t1"}, "pull": {"trace": "t1"}, "diff": {"from": "seed", "to": "t1"}, "fork": {"source": "t1"},
 	} {
 		f.post("/api/workspace/"+op, author, body, 404)
 	}
@@ -161,7 +161,7 @@ func TestAPIBlobAndTraceScope(t *testing.T) {
 		t.Fatal(got)
 	}
 	f.post("/api/cas/fetch-blobs", reader, hashes, 403)
-	f.post("/api/workspace/pull", reader, M{"trace": 2}, 200)
+	f.post("/api/workspace/pull", reader, M{"trace": "t2"}, 200)
 	got := f.post("/api/cas/fetch-blobs", reader, hashes, 200)["blobs"].(M)
 	if got[mine.SHA256] != base64.StdEncoding.EncodeToString([]byte("mine")) {
 		t.Fatal(got)
@@ -178,7 +178,7 @@ func TestAPISeedAndOmissions(t *testing.T) {
 	}
 	f.post("/api/groups/g/seed", f.admin, M{"input_tree": []any{}}, 200)
 	valid := M{"path": "dummy.npz", "size": 3 << 20, "reason": "exceeds_max_file_bytes"}
-	tooMany := make([]M, 257)
+	tooMany := make([]M, 65)
 	for i := range tooMany {
 		tooMany[i] = valid
 	}
@@ -194,7 +194,7 @@ func TestAPISeedAndOmissions(t *testing.T) {
 	f.post("/api/cas/put-blobs", tok, M{"blobs": M{h: []byte("x")}}, 200)
 	publish := M{"entries": []workspace.Entry{{Path: "x", SHA256: h, Size: 1, Mode: 0644}}, "skipped": []M{valid}}
 	result := f.post("/api/workspace/emit", tok, publish, 200)
-	if omissions := result["skipped"].([]any); len(omissions) != 1 || omissions[0].(M)["path"] != "dummy.npz" {
+	if omissions := result["trace"].(M)["skipped"].([]any); len(omissions) != 1 || omissions[0].(M)["path"] != "dummy.npz" {
 		t.Fatal(omissions)
 	}
 	if msg := str(f.post("/api/workspace/emit", tok, publish, 409)["error"]); !strings.Contains(msg, "skipped 1") {
@@ -366,5 +366,54 @@ func TestPendingPromptIsPrivateUntilDelivered(t *testing.T) {
 	rows, err := f.s.deliveries("g", "worker", "", 0, 10)
 	if err != nil || len(rows) != 1 || rows[0].Event.Payload["prompt"] != prompt {
 		t.Fatal("dispatcher lost private prompt")
+	}
+}
+
+func TestOperatorFilters(t *testing.T) {
+	f := newAPI(t, nil)
+	f.register("alpha", "g")
+	f.register("beta", "g")
+	f.register("elsewhere", "h")
+	if _, err := f.s.db.Exec("UPDATE sessions SET host='lab' WHERE id='alpha'"); err != nil {
+		t.Fatal(err)
+	}
+	for i, author := range []string{"alpha", "beta", "alpha"} {
+		data := []byte{byte(i)}
+		h := workspace.SHA256(data)
+		if err := f.s.put(author, h, data); err != nil {
+			t.Fatal(err)
+		}
+		f.post("/api/workspace/emit", f.admin, M{"session_id": author, "entries": []workspace.Entry{{Path: "x", SHA256: h, Mode: 0644, Size: 1}}}, 200)
+	}
+	summaries := f.get("/api/dag", f.admin, 200)["groups"].([]any)
+	if len(summaries) != 2 || summaries[0].(M)["session_count"] != float64(2) || summaries[0].(M)["trace_count"] != float64(3) || summaries[0].(M)["traces"] != nil {
+		t.Fatal(summaries)
+	}
+	dag := f.get("/api/dag?group=g&host=lab&since=1&limit=1", f.admin, 200)
+	if len(dag["sessions"].([]any)) != 1 || dag["accesses"] != nil || len(dag["traces"].([]any)) != 1 || dag["traces"].([]any)[0].(M)["id"] != float64(3) {
+		t.Fatal(dag)
+	}
+	f.post("/api/workspace/log", f.admin, M{"session_id": "beta"}, 200)
+	if a := f.get("/api/dag?group=g&include_accesses=true&limit=1", f.admin, 200)["accesses"].([]any); len(a) != 1 {
+		t.Fatal(a)
+	}
+	for _, path := range []string{"sessions", "events"} {
+		rows := f.get("/api/"+path+"?group=g&host=lab&limit=1", f.admin, 200)[path].([]any)
+		if len(rows) != 1 {
+			t.Fatal(path, rows)
+		}
+		if rows := f.get("/api/"+path+"?group=g&host=lab&since=9999", f.admin, 200)[path].([]any); len(rows) > 0 {
+			t.Fatal(path, rows)
+		}
+	}
+	if _, err := f.s.db.Exec(`INSERT INTO deliveries(event_seq,target_session,status,created_at)
+ SELECT seq,source,'delivered',created_at FROM events WHERE type='workspace.emit' ORDER BY seq`); err != nil {
+		t.Fatal(err)
+	}
+	if rows := f.get("/api/deliveries?group=g&host=lab&since=1&limit=1&status=delivered", f.admin, 200)["deliveries"].([]any); len(rows) != 1 || rows[0].(M)["id"] != float64(3) {
+		t.Fatal(rows)
+	}
+	if rows := f.get("/api/deliveries?status=held", f.admin, 200)["deliveries"].([]any); len(rows) != 0 {
+		t.Fatal(rows)
 	}
 }

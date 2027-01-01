@@ -108,7 +108,7 @@ func TestExplicitSnapshotApprovals(t *testing.T) {
 	if out := run(false, "emit", "--allow-sensitive", ".env"); !strings.Contains(out, "unusual") {
 		t.Fatal(out)
 	}
-	run(true, "diff", "work", "--stat")
+	run(true, "diff", "--stat")
 	run(true, "emit", "--allow-sensitive", ".env", "--allow-sensitive", "unusual")
 	f.run("harvest", "g", "out")
 	requireFile(t, filepath.Join(f.home, "out", "latest", "alice", ".env"), "edited-work")

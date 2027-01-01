@@ -94,19 +94,24 @@ func (f Flags) prepareUpload(opts object, emit bool) (map[string]workspace.Snap,
 			return nil, fmt.Errorf("--allow-sensitive %q did not match a sensitive path, check --dry-run", p)
 		}
 	}
-	tooMany := emit && len(snaps["work"].Skipped) > 256
 	if dry {
-		ready := len(blocked) == 0 && !tooMany && (emit || len(snaps["work"].Skipped)+len(snaps["input"].Skipped) == 0)
-		return nil, f.show(object{
-			"dry_run": true, "ready": ready, "included": included, "excluded": excluded,
-			"sensitive": flagged, "blocked": blocked,
-		})
+		n := len(snaps["work"].Skipped) + len(snaps["input"].Skipped)
+		notes := []string{}
+		if len(blocked) > 0 {
+			notes = append(notes, "sensitive paths require --allow-sensitive PATH")
+		}
+		if n > 0 {
+			note := "seed exceeds snapshot limits"
+			if emit {
+				note = fmt.Sprintf("%d files exceed snapshot limits and will be skipped", n)
+			}
+			notes = append(notes, note)
+		}
+		ready := len(blocked) == 0 && (emit || n == 0)
+		return nil, f.show(object{"dry_run": true, "ready": ready, "reason": strings.Join(notes, "; "), "included": included, "excluded": excluded, "sensitive": flagged, "blocked": blocked})
 	}
 	if len(blocked) > 0 {
 		return nil, fmt.Errorf("sensitive paths %q, nothing sent. Review --dry-run and remove them or explicitly permit each with --allow-sensitive PATH", blocked)
-	}
-	if tooMany {
-		return nil, fmt.Errorf("too many skipped files (maximum 256)")
 	}
 	return snaps, nil
 }

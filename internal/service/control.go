@@ -159,6 +159,9 @@ func (s service) start(kind string, args []string) error {
 		cmdline = []string{"--home", s.Home, kind, "serve", "--url", s.URL}
 	}
 	cmd := exec.Command(exe, append(cmdline, args...)...)
+	if s.mcp && s.Token != "" {
+		cmd.Env = append(os.Environ(), "NEST_ADMIN_TOKEN="+s.Token)
+	}
 	log, err := os.OpenFile(s.log, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
 		return err

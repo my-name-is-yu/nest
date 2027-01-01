@@ -71,6 +71,12 @@ func TestExploration(t *testing.T) {
 	for _, id := range []string{"alice", "bob", child} {
 		requireFile(t, filepath.Join(f.home, id+".closed"), "yes")
 		raw, e := os.ReadFile(filepath.Join(f.home, id+".log"))
+		if id == child && (!strings.Contains(string(raw), "origin=fork(t2 by bob)") || strings.Contains(string(raw), "fork [")) {
+			t.Fatal(string(raw))
+		}
+		if id == "bob" && !strings.Contains(string(raw), "[nest] wake: t1 (+1; author=alice; files=1: proof)") {
+			t.Fatal(string(raw))
+		}
 		if e != nil || strings.Count(string(raw), "[nest session]") != 1 || id == "bob" && strings.Count(string(raw), "[nest] wake:") != 1 {
 			t.Fatalf("unexpected inputs for %s: %s (%v)", id, raw, e)
 		}

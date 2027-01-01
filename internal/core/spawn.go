@@ -17,9 +17,8 @@ import (
 )
 
 type forkSpec struct {
-	caller, seed, source string
+	caller, seed, origin string
 	parent               int
-	explicit             bool
 }
 
 func (d *dispatcher) fork(id, source string) (any, error) {
@@ -31,29 +30,21 @@ func (d *dispatcher) fork(id, source string) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	f := &forkSpec{caller: id, seed: g.SeedWorkTreeHash, source: source}
-	switch source {
-	case "clean":
-	case "self":
-		f.seed = a.SeedTreeHash
-		f.parent = a.SeedTraceID
-		if a.LatestTraceID != 0 {
-			t, e := d.s.trace(a.LatestTraceID)
-			if e != nil {
-				return nil, e
-			}
-			f.seed = t.TreeHash
-			f.parent = t.ID
-		}
-	default:
-		t, e := d.s.workspaceTrace(id, source)
-		if e != nil {
-			return nil, e
-		}
-		f.explicit = true
-		f.seed = t.TreeHash
-		f.parent = t.ID
+	t, e := d.s.resolveTrace(a, source)
+	if e != nil {
+		return nil, e
 	}
+	label, hash := snapshot(t, g)
+	f := &forkSpec{caller: id, seed: hash, origin: label}
+	if t != nil {
+		f.parent = t.ID
+		f.origin += " by " + t.Author
+	}
+	self, e := d.s.resolveTrace(a, "self")
+	if e != nil {
+		return nil, e
+	}
+	_, base := snapshot(self, g)
 	if e := d.do(func() error { return d.checkFork(g, nil) }); e != nil {
 		return nil, e
 	}
@@ -65,7 +56,7 @@ func (d *dispatcher) fork(id, source string) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	return M{"forked": true, "source": source, "limits": result["limits"]}, nil
+	return M{"child_id": result["session"].(Session).ID, "source": label, "resolved_trace_id": nullable(f.parent), "self_tree_hash": base, "limits": result["limits"]}, nil
 }
 
 var safeCommand = regexp.MustCompile("^[a-zA-Z0-9_./-]+$")
@@ -78,9 +69,6 @@ func (d *dispatcher) cli(a Session) (cmd, ctx, base string, ok bool, note string
 		cmd = quote(bin)
 	}
 	ctx = "cli=" + quote(bin) + " --as " + a.ID
-	if _, env, _, err := d.r.Resolve(a.Host, a.Environment, a.Harness); err == nil && env.Kind != "local" && base != "" {
-		ctx += " url=" + base
-	}
 	return
 }
 
@@ -110,7 +98,7 @@ func (d *dispatcher) setup(root string, g Group, id, seed string, parent int) er
 		}
 	}
 	meta := filepath.Join(work, ".nest")
-	if e := workspace.Directory(meta); e != nil {
+	if e := workspace.Metadata(meta); e != nil {
 		return e
 	}
 	raw, e := json.Marshal(M{"session_id": id, "group_id": g.ID, "parent_trace_id": nullable(parent), "seq": 0, "input_tree_hash": g.InputTreeHash, "input_dir": input})
@@ -244,6 +232,7 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 		cwd = or(cwd, host.DefaultCWD)
 	}
 	var a Session
+	var launchLimits groupLimits
 	var tok string
 	e = d.do(func() error {
 		if d.busy[id] != op {
@@ -265,6 +254,9 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 		op.slot = false
 		op.fork = false
 		registered = err == nil
+		if registered {
+			launchLimits, err = d.limits(current, nil)
+		}
 		return err
 	})
 	if e != nil {
@@ -278,6 +270,9 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 	if a.Environment != "local" {
 		header += " env=" + a.Environment
 	}
+	if f != nil {
+		header += " origin=fork(" + f.origin + ")"
+	}
 	header += " " + ctx
 	result := M{"token": tok, "callback_reachable": reachable}
 	if note != "" {
@@ -288,14 +283,13 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 	if e == nil && env.Kind != "local" && reachable {
 		var code, expiry string
 		code, expiry, e = d.s.issue(id, env.EnvSecret)
-		header += " claim=" + code
 		result["claim_expires_at"] = expiry
 		boot = "Bootstrap: curl -fsSL " + quote(dist.BootstrapURL(base)) + " | sh -s -- " + code + " | "
 	}
 	if g.Brief != nil && *g.Brief != "" {
 		header += " | Shared objective: " + strings.Join(strings.Fields(*g.Brief), " ")
 	}
-	prompt := header + " | " + boot + fmt.Sprintf("Workspace: input/ (read-only), work/ (private). Use %[1]s emit to publish a snapshot, %[1]s log to inspect history, search to find files, diff to compare, pull t<ID> to read under .nest/traces/, or fork [self|t<ID>|--clean] to start a peer. Resting sessions can wake on unseen peer changes.", cmd)
+	prompt := header + " | " + boot + workspacePrompt(cmd, launchLimits)
 	if text := strings.TrimSpace(str(b["prompt"])); f == nil && text != "" {
 		prompt += " | Entry context: " + text
 	}
@@ -360,13 +354,19 @@ func (d *dispatcher) spawn(b M, f *forkSpec) (M, error) {
 		} else {
 			result["limits"] = limits
 		}
-		if f != nil && f.explicit {
-			_, err = d.s.workspace("pull", f.caller, M{"trace": f.parent})
-		}
 		return err
 	})
 	if errors.Is(e, context.Canceled) {
 		e = fail(409, "Launch cancelled")
 	}
 	return result, e
+}
+
+func workspacePrompt(cmd string, limits groupLimits) string {
+	prompt := "Workspace: $NEST_INPUT_DIR (read-only), $NEST_WORK_DIR (private). " + cmd + " log, search, show <ref>[:<path>], diff [A [B]], pull t<ID>, emit"
+	if limits.ForkLimit != 0 && limits.Remaining != 0 {
+		prompt += ", fork [<ref>|--clean]"
+	}
+	prompt += ". Resting sessions can wake on unseen peer changes."
+	return prompt
 }

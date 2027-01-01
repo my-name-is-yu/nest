@@ -97,7 +97,7 @@ func TestWorkspaceNumericArguments(t *testing.T) {
 	f.post("/api/cas/put-blobs", token, M{"blobs": M{h: data}}, 200)
 	f.post("/api/workspace/emit", token, M{"entries": []workspace.Entry{{Path: "x", SHA256: h, Size: int64(len(data)), Mode: 0644}}}, 200)
 	f.post("/api/workspace/log", token, M{"limit": 1_000_000}, 200)
-	search := M{"pattern": "hit", "trace": 1_000_000, "limit": 1_000_000}
+	search := M{"pattern": "hit", "trace": "t1000000", "path": "x", "limit": 1_000_000}
 	if hits := f.post("/api/workspace/search", token, search, 200)["matches"].([]any); len(hits) != 200 {
 		t.Fatalf("expected search limit to be capped at 200, got %d", len(hits))
 	}
@@ -136,7 +136,7 @@ func TestWorkspaceHistory(t *testing.T) {
 	f.state("a", "retired")
 	log := func(filters M, want ...int) {
 		t.Helper()
-		traces := f.call("log", "reader", filters)["traces"].([]Trace)
+		traces := f.call("log", "reader", filters)["traces"].([]logEntry)
 		var got []int
 		for _, tr := range traces {
 			got = append(got, tr.ID)
@@ -145,20 +145,21 @@ func TestWorkspaceHistory(t *testing.T) {
 			t.Error(filters, got, want)
 		}
 	}
-	log(M{"author": "a", "since": "t1"}, 2)
-	log(M{"ancestors": 2}, 1, 2)
-	log(M{"leaves": true}, 2, 3)
-	log(M{"limit": "2"}, 2, 3)
-	traces := f.call("log", "reader", M{"stat": true})["traces"].([]Trace)
-	if !strings.Contains(*traces[1].Stat, "+1 -1") {
-		t.Fatal(*traces[1].Stat)
+	log(M{"author": "a", "after": "t1"}, 2)
+	log(M{"ancestors": "t2"}, 2, 1)
+	log(M{"leaves": true}, 3, 2)
+	log(M{"heads": true}, 3, 2)
+	log(M{"limit": "2"}, 3, 2)
+	traces := f.call("log", "reader", M{"stat": true})["traces"].([]logEntry)
+	if !strings.Contains(traces[1].Stat, "+1 -1") {
+		t.Fatal(traces[1].Stat)
 	}
-	log(M{"unaccessed": true}, 1, 2, 3)
-	for _, ref := range []any{"t3", 3} {
-		f.call("pull", "reader", M{"trace": ref})
+	log(M{"unaccessed": true}, 3, 2, 1)
+	for range 2 {
+		f.call("pull", "reader", M{"trace": "t3"})
 	}
-	log(M{"unaccessed": true}, 1, 2)
-	dag, err := f.dag("g")
+	log(M{"unaccessed": true}, 2, 1)
+	dag, err := f.dag("g", "", 0, 50, true)
 	if err != nil || len(dag.(M)["sessions"].([]Session)) != 3 {
 		t.Fatal(err)
 	}
@@ -175,8 +176,8 @@ func TestWorkspaceHistory(t *testing.T) {
 	if !slices.Equal(first.AccessedTraceIDs, []int{3}) {
 		t.Fatal(first)
 	}
-	f.call("diff", "reader", M{"from": "self", "to": "1"})
-	if tr := f.emit("reader", "next"); !slices.Equal(tr.AccessedTraceIDs, []int{1, 3, 4}) || *tr.ParentID != first.ID {
+	f.call("diff", "reader", M{"from": "self", "to": "t1"})
+	if tr := f.emit("reader", "next"); !slices.Equal(tr.AccessedTraceIDs, []int{1, 3}) || *tr.ParentID != first.ID {
 		t.Fatal(tr)
 	}
 	if got, err := f.trace(first.ID); err != nil || !reflect.DeepEqual(first, got) {
@@ -189,14 +190,14 @@ func TestPartialLogsAndAccess(t *testing.T) {
 	f.emit("a", "one")
 	f.emit("a", "two")
 	f.emit("b", "three")
-	for _, filters := range []M{{"author": "b"}, {"ancestors": 3}, {"since": 1}, {"leaves": true}, {"limit": 1}, {"unaccessed": true, "limit": 1}} {
+	for _, filters := range []M{{"author": "b"}, {"ancestors": "t3"}, {"after": "t1"}, {"leaves": true}, {"limit": 1}, {"unaccessed": true, "limit": 1}} {
 		f.call("log", "reader", filters)
-		if f.member("reader").EnvCursorTraceID != 0 {
+		if f.member("reader").WakeCursorTraceID != 0 {
 			t.Fatal(filters)
 		}
 	}
 	f.call("log", "reader", M{"stat": true})
-	if f.member("reader").EnvCursorTraceID != 3 || len(f.emit("reader", "new").AccessedTraceIDs) != 0 {
+	if f.member("reader").WakeCursorTraceID != 3 || len(f.emit("reader", "new").AccessedTraceIDs) != 0 {
 		t.Fatal("metadata affected provenance")
 	}
 }
@@ -238,22 +239,22 @@ func TestWorkspaceGrantsAndReferences(t *testing.T) {
 	}
 	f.emit("a", "second")
 	f.emit("a", "third")
-	if d := f.call("diff", "a", M{"from": "parent^", "to": "self^^"}); d["from"] != "t3" || d["to"] != "t1" {
+	if d := f.call("diff", "a", M{"from": "self^", "to": "t3^"}); d["from"] != "t3" || d["to"] != "t1" {
 		t.Fatal(d)
 	}
-	if d := f.call("diff", "a", M{"from": "self^^^", "to": "self^"}); d["from"] != "seed" {
+	if d := f.call("diff", "a", M{"from": "t1^", "to": "self^"}); d["from"] != "seed" {
 		t.Fatal(d)
 	}
-	if got := f.call("pull", "reader", M{"trace": "t4^^"})["trace"].(Trace); got.ID != 1 {
+	if got := f.call("pull", "reader", M{"trace": "t3^"})["trace"].(Trace); got.ID != 1 {
 		t.Fatal(got)
 	}
 	f.access("reader", b, true)
 	f.access("outside", b, false)
 	f.publish("reader", b)
-	if _, err := f.workspace("pull", "reader", M{"trace": "t4^^^^"}); err == nil {
-		t.Fatal("out-of-range parent")
+	if _, err := f.workspace("pull", "reader", M{"trace": "seed"}); err == nil {
+		t.Fatal("pull needs a trace")
 	}
-	for op, b := range map[string]M{"pull": {"trace": "1"}, "log": {"since": 1}, "search": {"trace": "t1", "pattern": "x"}, "diff": {"from": "seed", "to": "t1"}} {
+	for op, b := range map[string]M{"pull": {"trace": "t1"}, "log": {"after": "t1"}, "search": {"trace": "t1", "pattern": "x"}, "diff": {"from": "seed", "to": "t1"}} {
 		if _, err := f.workspace(op, "outside", b); err == nil {
 			t.Fatal(op)
 		}
@@ -277,19 +278,19 @@ func TestSearchRevisionBoundaries(t *testing.T) {
 			t.Fatal(m)
 		}
 	}
-	if got := f.emit("reader", "report").AccessedTraceIDs; !slices.Equal(got, []int{1, 3}) {
+	if got := f.emit("reader", "report").SearchedTraceIDs; !slices.Equal(got, []int{1}) {
 		t.Fatal(got)
 	}
 	if len(search(M{"pattern": "^A.b$"})) != 3 {
 		t.Fatal("regex mismatch")
 	}
 	path := search(M{"pattern": "file", "trace": "t2"})[0]
-	if path["line"] != nil || path["origin_trace_id"] != 2 {
+	if path["line"] != nil || path["origin_trace_id"] != 1 {
 		t.Fatal(path)
 	}
 	for _, filter := range []string{"leaves", "heads"} {
-		hits := search(M{"pattern": "A", filter: true, "limit": 1})
-		if len(hits) != 1 || hits[0]["origin_trace_id"] != 3 {
+		hits := search(M{"pattern": "A", "path": "dir/file.txt", filter: true, "limit": 1})
+		if len(hits) != 1 || hits[0]["origin_trace_id"] != 1 {
 			t.Fatal(filter, hits)
 		}
 	}
@@ -299,7 +300,8 @@ func TestSearchRevisionBoundaries(t *testing.T) {
 			t.Error(body)
 		}
 	}
-	if _, err := f.searchBefore(f.member("reader"), M{"pattern": "A"}, time.Time{}); err == nil || !strings.Contains(err.Error(), "timed out") {
+	g, _ := f.group("g")
+	if r, err := f.searchBefore(f.member("reader"), g, M{"pattern": "A"}, time.Time{}); err != nil || r.(M)["timed_out"] != true {
 		t.Fatal(err)
 	}
 }

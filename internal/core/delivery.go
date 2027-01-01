@@ -29,6 +29,8 @@ func (e Event) MarshalJSON() ([]byte, error) {
 }
 
 type Delivery struct {
+	delta     []wakeTrace
+	cutoff    int
 	ID        int     `json:"id"`
 	Seq       int64   `json:"event_seq"`
 	Target    string  `json:"target_session"`
@@ -73,7 +75,7 @@ func (s *Store) target(kind, source, tier, target string, payload any) error {
 	})
 }
 
-func (s *Store) events(group string, since, limit int) ([]Event, error) {
+func (s *Store) events(group, host string, since, limit int) ([]Event, error) {
 	return collect(s.db, func(r scanner) (v Event, e error) {
 		var raw string
 		e = r.Scan(&v.Seq, &v.Type, &v.Source, &v.Group, &raw, &v.Created)
@@ -81,9 +83,12 @@ func (s *Store) events(group string, since, limit int) ([]Event, error) {
 			e = json.Unmarshal([]byte(raw), &v.Payload)
 		}
 		return
-	}, "SELECT seq,type,source,group_id,payload_json,created_at FROM events WHERE seq>? AND (?='' OR group_id=?) ORDER BY seq LIMIT ?", since, group, group, limit)
+	}, "SELECT seq,type,source,group_id,payload_json,created_at FROM events WHERE seq>? AND (?='' OR group_id=?) AND (?='' OR EXISTS(SELECT 1 FROM sessions WHERE host=? AND id=coalesce(json_extract(payload_json,'$.session_id'),source)) OR EXISTS(SELECT 1 FROM deliveries d JOIN sessions s ON s.id=d.target_session WHERE d.event_seq=events.seq AND s.host=?)) ORDER BY seq LIMIT ?", since, group, group, host, host, host, limit)
 }
 func (s *Store) deliveries(group, target, status string, id, limit int) ([]Delivery, error) {
+	return s.deliveryPage(group, target, status, "", id, 0, limit)
+}
+func (s *Store) deliveryPage(group, target, status, host string, id, since, limit int) ([]Delivery, error) {
 	return collect(s.db, func(r scanner) (v Delivery, e error) {
 		var raw string
 		ev := &v.Event
@@ -94,7 +99,7 @@ func (s *Store) deliveries(group, target, status string, id, limit int) ([]Deliv
 		}
 		return
 	}, `SELECT d.id,d.event_seq,d.target_session,d.status,d.attempts,d.last_error,d.created_at,d.delivered_at,e.type,e.source,e.group_id,e.payload_json,e.created_at
- FROM deliveries d JOIN events e ON d.event_seq=e.seq WHERE (?='' OR e.group_id=?) AND (?='' OR d.target_session=?) AND (?='' OR d.status=?) AND (?=0 OR d.id=?) ORDER BY d.id LIMIT ?`, group, group, target, target, status, status, id, id, limit)
+ FROM deliveries d JOIN events e ON d.event_seq=e.seq WHERE (?='' OR e.group_id=?) AND (?='' OR d.target_session=?) AND (?='' OR d.status=?) AND (?=0 OR d.id=?) AND d.id>? AND (?='' OR d.target_session IN (SELECT id FROM sessions WHERE host=?)) ORDER BY d.id LIMIT ?`, group, group, target, target, status, status, id, id, since, host, host, limit)
 }
 func (s *Store) review(id int, approve bool) (any, error) {
 	var result any = M{"ok": true}
@@ -150,11 +155,18 @@ func (s *Store) claimBatch(id string) (batch []Delivery, err error) {
 				continue
 			}
 			if v.Event.Type == "workspace.wake" {
-				unseen, e := t.hasUnseenPeer(id)
+				v.delta, e = t.wakeTraces(id)
+				if e == nil && len(v.delta) > 0 {
+					v.cutoff = v.delta[len(v.delta)-1].id
+					if v.Event.Payload["trace_id"] != float64(g.LastTraceID) {
+						v.Event.Payload["trace_id"] = g.LastTraceID
+						_, e = t.db.Exec("UPDATE events SET payload_json=json_set(payload_json,'$.trace_id',?) WHERE seq=?", g.LastTraceID, v.Seq)
+					}
+				}
 				if e != nil {
 					return e
 				}
-				if !unseen {
+				if len(v.delta) == 0 {
 					if _, e = t.db.Exec("UPDATE deliveries SET status='cancelled',last_error='Peer changes already observed' WHERE id=?", v.ID); e != nil {
 						return e
 					}
@@ -207,20 +219,23 @@ func (s *Store) finishTurn(batch []Delivery, status, reason string, when time.Ti
 				return e
 			}
 			if next == "delivered" && v.Event.Type == "workspace.wake" {
-				closed, emitted := false, false
-				if before != nil {
-					current, err := t.session(target)
-					if err != nil {
-						return err
-					}
-					closed = current.State == "idle" || current.State == "retired" || current.State == "stopped"
-					emitted = current.EmitSeq > before.EmitSeq
+				current, err := t.session(target)
+				if err != nil {
+					return err
 				}
-				if _, e = t.db.Exec(`UPDATE sessions SET
- env_cursor_trace_id=max(env_cursor_trace_id,(SELECT last_trace_id FROM groups WHERE id=sessions.group_id)),
- last_wake_at=?,wake_turn=?,emitted_in_current_turn=?,
- empty_wake_streak=empty_wake_streak+(? AND state='idle') WHERE id=?`, when.UnixMilli(), !closed, !closed && emitted, closed && !emitted, target); e != nil {
+				closed := before != nil && (current.State == "idle" || current.State == "retired" || current.State == "stopped")
+				base := current
+				if before != nil {
+					base = *before
+				}
+				if _, e = t.db.Exec(`UPDATE sessions SET wake_cursor_trace_id=max(wake_cursor_trace_id,?),
+ last_wake_at=?,wake_emit_seq=?,wake_read_seq=? WHERE id=?`, v.cutoff, when.UnixMilli(), base.EmitSeq, base.ReadSeq, target); e != nil {
 					return e
+				}
+				if closed {
+					if e = t.closeWake(target, current.State == "idle" || current.StopOutcome == "hibernated"); e != nil {
+						return e
+					}
 				}
 			}
 		}

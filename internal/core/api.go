@@ -177,12 +177,15 @@ func (h *server) route(r *http.Request) (any, error) {
 			}
 			return h.fork(id, src)
 		}
-		if !slices.Contains([]string{"init", "emit", "log", "search", "pull", "tree", "diff"}, op) {
+		if !slices.Contains([]string{"init", "emit", "log", "search", "pull", "tree", "diff", "show"}, op) {
 			return nil, fail(403, "Forbidden")
+		}
+		if op != "emit" {
+			return h.s.workspace(op, id, b)
 		}
 		var result any
 		e := h.do(func() error { var err error; result, err = h.s.workspace(op, id, b); return err })
-		if op == "emit" && e == nil {
+		if e == nil {
 			h.schedule()
 		}
 		return result, e
@@ -290,7 +293,6 @@ func (h *server) operator(r *http.Request, b M) (any, error) {
 	s := h.s
 	path, q := r.URL.Path, r.URL.Query()
 	ctx := r.Context()
-	group := q.Get("group")
 	if r.Method == "GET" {
 		switch path {
 		case "/api/doctor":
@@ -299,37 +301,8 @@ func (h *server) operator(r *http.Request, b M) (any, error) {
 		case "/api/groups":
 			v, e := s.groups()
 			return M{"groups": v}, e
-		case "/api/sessions":
-			a, e := s.sessions(group, q.Get("include_retired") == "1")
-			if host := strings.ToLower(q.Get("host")); host != "" {
-				a = slices.DeleteFunc(a, func(v Session) bool { return v.Host != host })
-			}
-			return M{"sessions": a}, e
-		case "/api/dag":
-			if group != "" {
-				return s.dag(group)
-			}
-			gs, e := s.groups()
-			if e != nil {
-				return nil, e
-			}
-			out := []any{}
-			for _, g := range gs {
-				x, e := s.dag(g.ID)
-				if e != nil {
-					return nil, e
-				}
-				out = append(out, x)
-			}
-			return M{"groups": out}, nil
-		case "/api/events":
-			since, _ := strconv.Atoi(q.Get("since"))
-			limit, _ := strconv.Atoi(or(q.Get("limit"), "100"))
-			v, e := s.events(group, since, limit)
-			return M{"events": v}, e
-		case "/api/deliveries":
-			v, e := s.deliveries(group, "", "", 0, 100)
-			return M{"deliveries": v}, e
+		case "/api/sessions", "/api/events", "/api/deliveries", "/api/dag":
+			return s.observe(path, q)
 		case "/api/hosts":
 			return M{"hosts": h.r.Hosts(ctx)}, nil
 		case "/api/environments":

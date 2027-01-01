@@ -189,7 +189,7 @@ func TestHibernationRequiresResumableIdlePeerAndPreservesTrace(t *testing.T) {
 			t.Fatal(err)
 		}
 		// These peers have seen the shared work. No automatic wake should compete here.
-		if _, err := f.db.Exec("UPDATE sessions SET updated_at=?,env_cursor_trace_id=? WHERE id=?", time.Unix(int64(i), 0).UTC().Format(time.RFC3339), trace.ID, id); err != nil {
+		if _, err := f.db.Exec("UPDATE sessions SET updated_at=?,wake_cursor_trace_id=? WHERE id=?", time.Unix(int64(i), 0).UTC().Format(time.RFC3339), trace.ID, id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -322,9 +322,9 @@ func TestQueuedMessageKeepsWakeNeutral(t *testing.T) {
 	f := newWorkspace(t, "a")
 	d := f.dispatcher()
 	s := f.member("a")
-	wake := Delivery{Event: Event{Type: "workspace.wake", Payload: M{"trace_id": 42, "preview": "private", "delivery_mode": "queue"}}}
+	wake := Delivery{delta: []wakeTrace{{1, "peer", s.SeedTreeHash, s.SeedTreeHash}}, Event: Event{Type: "workspace.wake", Payload: M{"delivery_mode": "queue"}}}
 	text, override, resume := d.message(s, []Delivery{wake})
-	if resume || override != "queue" || strings.Contains(text, "private") || strings.Contains(text, "42") || !strings.Contains(text, "environment changed") || !strings.Contains(text, "cli='/opt/agent'\\''s tools/nest'") {
+	if resume || override != "queue" || text != "[nest] wake: t1 (+1; author=peer; files=0)" {
 		t.Fatal(text, override, resume)
 	}
 	direct := Delivery{Event: Event{Type: "session.resume", Payload: M{"delivery_mode": "steer", "prompt": "continue"}}}
@@ -365,7 +365,7 @@ func TestDeniedForkDoesNotReadSource(t *testing.T) {
 			t.Fatalf("want %d, got %v", code, err)
 		}
 		f.access("peer", file, false)
-		if seen, err := f.hasUnseenPeer("peer"); err != nil || !seen {
+		if rows, err := f.wakeTraces("peer"); err != nil || len(rows) != 1 {
 			t.Fatal("failed fork consumed source", trace.ID, err)
 		}
 		if err := d.do(func() error { _, err := f.setGroup("g", M{"max_forks": 3}); return err }); err != nil {
@@ -402,7 +402,7 @@ func TestSharedCWDGuardCrossesGroupsAndEnvironments(t *testing.T) {
 }
 
 func TestForkBudgetIncludesPendingWorkspaces(t *testing.T) {
-	f := newWorkspace(t, "parent")
+	f := newWorkspace(t, "origin")
 	g, err := f.setGroup("g", M{"max_forks": 2})
 	if err != nil {
 		t.Fatal(err)
@@ -452,7 +452,7 @@ func TestRexAttachAndStatusPayloads(t *testing.T) {
 	hooks.Status(a, rex.Status{State: "idle"})
 	hooks.Status(a, rex.Status{State: "blocked", BlockedKind: "permission", Reason: "Trust project?"})
 	hooks.Status(a, rex.Status{State: "stopped", Outcome: "stopped", ExitCode: []byte("7")})
-	events, err := f.events("", 0, 20)
+	events, err := f.events("", "", 0, 20)
 	if err != nil {
 		t.Fatal(err)
 	}

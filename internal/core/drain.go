@@ -88,7 +88,7 @@ func (d *dispatcher) message(a Session, batch []Delivery) (text, override string
 		return str(batch[0].Event.Payload["prompt"]), "", false
 	}
 	var prompts []string
-	wake, queue := false, len(batch) > 0
+	queue := len(batch) > 0
 	for _, v := range batch {
 		if v.Event.Type == "session.resume" {
 			resume = true
@@ -97,7 +97,7 @@ func (d *dispatcher) message(a Session, batch []Delivery) (text, override string
 			}
 		}
 		if v.Event.Type == "workspace.wake" {
-			wake = true
+			prompts = append(prompts, d.s.wakeText(a.WakeCursorTraceID, v.delta))
 		}
 		m := str(v.Event.Payload["delivery_mode"])
 		if m == "steer" {
@@ -108,11 +108,8 @@ func (d *dispatcher) message(a Session, batch []Delivery) (text, override string
 	if queue {
 		override = "queue"
 	}
-	_, ctx, _, _, _ := d.cli(a)
-	if wake {
-		prompts = append([]string{"[nest] wake: environment changed (" + a.ID + " " + ctx + ")"}, prompts...)
-	}
 	if len(prompts) == 0 {
+		_, ctx, _, _, _ := d.cli(a)
 		prompts = append(prompts, "[nest] session resumed ("+a.ID+" "+ctx+")")
 	}
 	return strings.Join(prompts, "\n"), override, resume

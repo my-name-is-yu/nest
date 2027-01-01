@@ -2,10 +2,9 @@ package core
 
 import (
 	"fmt"
+	"regexp"
+	"slices"
 	"strconv"
-	"strings"
-	"time"
-	"unicode/utf16"
 
 	"github.com/my-name-is-yu/nest/internal/workspace"
 )
@@ -21,314 +20,247 @@ func resultLimit(value any, fallback, ceiling int) (int, error) {
 	return min(n, ceiling), nil
 }
 
-func traceParents(traces []Trace) map[int]bool {
-	parents := map[int]bool{}
-	for _, trace := range traces {
-		if trace.ParentID != nil {
-			parents[*trace.ParentID] = true
-		}
-	}
-	return parents
+type logEntry struct {
+	ID         int    `json:"id"`
+	Author     string `json:"author"`
+	Seq        int    `json:"seq"`
+	ParentID   *int   `json:"parent_id"`
+	Files      int    `json:"files_count"`
+	Bytes      int64  `json:"total_bytes"`
+	Changed    int    `json:"changed_files_count"`
+	Skipped    int    `json:"skipped_total"`
+	Reads      int    `json:"reads"`
+	Created    string `json:"created_at"`
+	Head       bool   `json:"head"`
+	Leaf       bool   `json:"leaf"`
+	New        bool   `json:"new"`
+	Stat       string `json:"stat,omitempty"`
+	hash, base string
 }
 
-func (s *Store) workspaceLog(m Session, g Group, body M) (any, error) {
-	limit, err := resultLimit(body["limit"], 50, 500)
-	if err != nil {
-		return nil, err
-	}
-	all, err := s.groupTraces(g.ID)
-	if err != nil {
-		return nil, err
-	}
-	byID := map[int]Trace{}
-	for _, t := range all {
-		byID[t.ID] = t
-	}
-	since := 0
-	if v, ok := body["since"]; ok {
-		t, err := s.workspaceTrace(m.ID, v)
-		if err != nil {
-			return nil, err
-		}
-		since = t.ID
-	}
-	ancestors := map[int]bool{}
-	if v, ok := body["ancestors"]; ok {
-		t, err := s.workspaceTrace(m.ID, v)
-		if err != nil {
-			return nil, err
-		}
-		for {
-			ancestors[t.ID] = true
-			if t.ParentID == nil {
-				break
-			}
-			t = byID[*t.ParentID]
-		}
-	}
-	seen := map[int]bool{}
-	if body["unaccessed"] == true {
-		ids, err := s.contentIDs(m.ID)
-		if err != nil {
-			return nil, err
-		}
-		for _, id := range ids {
-			seen[id] = true
-		}
-	}
-	parents := traceParents(all)
-	show := []Trace{}
-	for _, t := range all {
-		if t.ID <= since || body["author"] != nil && body["author"] != t.Author || len(ancestors) > 0 && !ancestors[t.ID] || body["leaves"] == true && parents[t.ID] || body["unaccessed"] == true && (t.Author == m.ID || seen[t.ID]) {
-			continue
-		}
-		show = append(show, t)
-	}
-	show = show[max(0, len(show)-limit):]
-	ids := make([]int, len(show))
-	for i, t := range show {
-		ids[i] = t.ID
-		if body["stat"] != true {
-			continue
-		}
-		parent := g.SeedWorkTreeHash
-		if t.ParentID != nil {
-			parent = byID[*t.ParentID].TreeHash
-		}
-		before, err := s.cas.Tree(parent)
-		if err != nil {
-			return nil, err
-		}
-		after, err := s.cas.Tree(t.TreeHash)
-		if err != nil {
-			return nil, err
-		}
-		summary, err := workspace.DiffSummary(before, after, s.cas.Read)
-		if err != nil {
-			return nil, err
-		}
-		show[i].Stat = &summary.Stat
-	}
-	err = s.tx(func(tx *Store) error {
-		if err := tx.recordAccess(m, "log", ids, M{"filters": body, "count": len(ids)}, nil); err != nil {
-			return err
-		}
-		unseen, err := tx.hasUnseenPeer(m.ID)
-		if err != nil || unseen {
-			return err
-		}
-		_, err = tx.db.Exec("UPDATE sessions SET env_cursor_trace_id=max(env_cursor_trace_id,?) WHERE id=?", g.LastTraceID, m.ID)
-		return err
-	})
-	return M{"group": g.ID, "total": len(all), "latest_trace_id": g.LastTraceID, "traces": show}, err
-}
+type traceRange struct{ after, before int }
 
-func (s *Store) workspaceDiff(m Session, g Group, body M, local bool) (any, error) {
-	ids := []int{}
-	endpoint := func(value any) (string, []workspace.Entry, error) {
-		if value == "work" && local {
-			return "work", nil, nil
-		}
-		t, err := s.resolveTrace(m, value)
-		if err != nil {
-			return "", nil, err
-		}
-		hash, label := g.SeedWorkTreeHash, "seed"
-		if t != nil {
-			ids = append(ids, t.ID)
-			hash = t.TreeHash
-			label = fmt.Sprintf("t%d", t.ID)
-		}
-		entries, err := s.cas.Tree(hash)
-		return label, workspace.FilterTree(entries, str(body["path"])), err
-	}
-	from, a, err := endpoint(body["from"])
-	if err != nil {
-		return nil, err
-	}
-	to, b, err := endpoint(body["to"])
-	if err != nil {
-		return nil, err
-	}
-	result := M{"from": from, "to": to}
-	var grants []workspace.Entry
-	if local {
-		if (a == nil) == (b == nil) {
-			return nil, fail(400, "Expected one work endpoint")
-		}
-		grants = a
-		if grants == nil {
-			grants = b
-		}
-		result["tree"] = grants
-	} else {
-		d, err := workspace.DiffSummary(a, b, s.cas.Read)
-		if err != nil {
-			return nil, err
-		}
-		result["diff"], result["stat"], result["files"], result["added"], result["removed"] = d.Diff, d.Stat, d.Files, d.Added, d.Removed
-	}
-	event := M{"from": from, "to": to, "stat_only": body["stat"] == true}
-	if path, ok := body["path"]; ok {
-		event["path"] = path
-	}
-	return result, s.recordAccess(m, "diff", ids, event, grants)
-}
+var timestamp = regexp.MustCompile(`^(\d{4}[-/]\d|\d{9,}|\d\d:)`)
 
-func (s *Store) workspaceSearch(m Session, body M) (any, error) {
-	return s.searchBefore(m, body, time.Now().Add(250*time.Millisecond))
-}
-
-func (s *Store) searchBefore(m Session, body M, deadline time.Time) (any, error) {
-	limit, err := resultLimit(body["limit"], 40, 200)
-	if err != nil {
-		return nil, err
-	}
-	pattern, ok := body["pattern"].(string)
-	if !ok {
-		return nil, fail(400, "Expected pattern")
-	}
-	ignoreCase := body["ignore_case"] == true
-	match, err := workspace.Matcher(pattern, body["fixed"] == true, ignoreCase)
-	if err != nil {
-		return nil, fail(400, err.Error())
-	}
-	pathMatch := workspace.PathFilter(str(body["path"]), ignoreCase)
-	var explicit *Trace
-	if v, ok := body["trace"]; ok {
-		t, err := s.workspaceTrace(m.ID, v)
-		if err != nil {
-			return nil, err
-		}
-		explicit = &t
-	}
-	all, err := s.groupTraces(m.GroupID)
-	if err != nil {
-		return nil, err
-	}
-	parents := traceParents(all)
-	heads := map[string]int{}
-	for _, t := range all {
-		heads[t.Author] = t.ID
-	}
-	if explicit != nil {
-		all = []Trace{*explicit}
-	}
-
-	// Keep insertion order while coalescing identical revisions at the same path.
-	type version struct {
-		entry       workspace.Entry
-		first, last *Trace
-	}
-	versions := []*version{}
-	byKey := map[string]*version{}
-	timeout := fail(400, "Search timed out; narrow --path/--trace or use --fixed")
-	for i := range all {
-		if time.Now().After(deadline) {
-			return nil, timeout
-		}
-		t := &all[i]
-		if body["leaves"] == true && parents[t.ID] || body["heads"] == true && heads[t.Author] != t.ID {
-			continue
-		}
-		entries, err := s.cas.Tree(t.TreeHash)
-		if err != nil {
-			return nil, err
-		}
-		for _, e := range entries {
-			if time.Now().After(deadline) {
-				return nil, timeout
-			}
-			if !pathMatch(e.Path) {
-				continue
-			}
-			key := e.SHA256 + e.Path
-			if v, ok := byKey[key]; ok {
-				v.last = t
-				continue
-			}
-			v := &version{entry: e, first: t, last: t}
-			byKey[key] = v
-			versions = append(versions, v)
-		}
-	}
-	matches := []M{}
-	ids := []int{}
-	seen := map[int]bool{}
-	if explicit != nil {
-		ids = append(ids, explicit.ID)
-		seen[explicit.ID] = true
-	}
-	for _, v := range versions {
-		if time.Now().After(deadline) {
-			return nil, timeout
-		}
-		hit := func(line any, text string) {
-			for _, id := range []int{v.first.ID, v.last.ID} {
-				if !seen[id] {
-					ids = append(ids, id)
-					seen[id] = true
-				}
-			}
-			matches = append(matches, M{"origin_trace_id": v.first.ID, "origin_author": v.first.Author,
-				"latest_trace_id": v.last.ID, "author": v.last.Author, "path": v.entry.Path, "line": line, "text": preview(text)})
-		}
-		if match(v.entry.Path) {
-			hit(nil, "[path match]")
-			if len(matches) == limit {
-				break
-			}
-		}
-		if v.entry.Size > 512<<10 {
-			continue
-		}
-		buf, err := s.cas.Read(v.entry.SHA256)
-		if err != nil {
-			return nil, err
-		}
-		text, ok := workspace.Text(buf, 512<<10)
+func (s *Store) bounds(m Session, g Group, b M) (traceRange, error) {
+	h := traceRange{before: g.LastTraceID + 1}
+	for _, key := range []string{"after", "before"} {
+		v, ok := b[key]
 		if !ok {
 			continue
 		}
-		for i := 1; text != ""; i++ {
-			if time.Now().After(deadline) {
-				return nil, timeout
-			}
-			line, rest, newline := strings.Cut(text, "\n")
-			text = rest
-			if newline {
-				line = strings.TrimSuffix(line, "\r")
-			}
-			if match(line) {
-				hit(i, line)
-				if len(matches) == limit {
-					break
-				}
-			}
+		if timestamp.MatchString(workspaceArg(v)) {
+			return h, fail(400, "--after/--before expects a trace ref (e.g. t12, self), not a timestamp")
 		}
-		if len(matches) == limit {
-			break
+		t, err := s.resolveTrace(m, v)
+		if err != nil {
+			return h, err
+		}
+		id := 0
+		if t != nil {
+			id = t.ID
+		}
+		if key == "after" {
+			h.after = id
+		} else {
+			h.before = min(h.before, id)
 		}
 	}
-	if time.Now().After(deadline) {
-		return nil, timeout
-	}
-	event := M{"pattern": pattern, "hits": len(matches), "trace_ids": ids}
-	for _, k := range []string{"path", "trace"} {
-		if v, ok := body[k]; ok {
-			event[k] = v
-		}
-	}
-	return M{"matches": matches}, s.recordAccess(m, "search", ids, event, nil)
+	return h, nil
 }
 
-func preview(s string) string {
-	n := 0
-	for i, r := range s {
-		n += utf16.RuneLen(r)
-		if n > 200 {
-			return s[:i]
+// Both classifications refer to the entire group at the snapshot boundary.
+const headExpr = `NOT EXISTS(SELECT 1 FROM traces h WHERE h.group_id=t.group_id AND h.author=t.author AND h.id>t.id AND h.id<=?)`
+const leafExpr = `NOT EXISTS(SELECT 1 FROM traces c WHERE c.parent_id=t.id AND c.id<=?)`
+
+func (s *Store) stats(from, to, path string, n int) ([]string, error) {
+	a, err := s.cas.Tree(from)
+	if err != nil {
+		return nil, err
+	}
+	b, err := s.cas.Tree(to)
+	if err != nil {
+		return nil, err
+	}
+	summary, err := workspace.DiffSummary(workspace.FilterTree(a, path), workspace.FilterTree(b, path), s.cas.Read, "", true)
+	if err != nil {
+		return nil, err
+	}
+	files := summary.ByChurn()
+	out := []string{}
+	for _, f := range files[:min(n, len(files))] {
+		out = append(out, f.Text)
+	}
+	if len(files) > n {
+		out = append(out, fmt.Sprintf("... +%d more files", len(files)-n))
+	}
+	return out, nil
+}
+
+func (s *Store) workspaceLog(m Session, g Group, b M) (any, error) {
+	limit, err := resultLimit(b["limit"], 20, 200)
+	if err != nil {
+		return nil, err
+	}
+	bounds, err := s.bounds(m, g, b)
+	if err != nil {
+		return nil, err
+	}
+	ancestor := -1
+	if v, ok := b["ancestors"]; ok {
+		t, err := s.resolveTrace(m, v)
+		if err != nil {
+			return nil, err
+		}
+		ancestor = 0
+		if t != nil {
+			ancestor = t.ID
 		}
 	}
-	return s
+	var total int
+	if err := s.db.QueryRow("SELECT count(*) FROM traces WHERE group_id=? AND id<=?", g.ID, g.LastTraceID).Scan(&total); err != nil {
+		return nil, err
+	}
+	rows, err := collect(s.db, func(r scanner) (t logEntry, err error) {
+		err = r.Scan(&t.ID, &t.Author, &t.Seq, &t.ParentID, &t.hash, &t.base, &t.Files, &t.Bytes, &t.Changed, &t.Skipped, &t.Reads, &t.Created, &t.Head, &t.Leaf, &t.New)
+		return
+	}, `WITH RECURSIVE lineage(id) AS (
+ VALUES(?) UNION ALL SELECT t.parent_id FROM traces t JOIN lineage l ON t.id=l.id WHERE t.parent_id IS NOT NULL
+ ), page AS (
+ SELECT t.id,t.author,t.seq,t.parent_id,t.tree_hash,coalesce(p.tree_hash,?) AS base,
+ t.files_count,t.total_bytes,t.changed_files_count,t.skipped_total,json_array_length(t.accessed_trace_ids_json),t.created_at,
+ `+headExpr+` AS head,`+leafExpr+` AS leaf,
+ t.author<>? AND NOT EXISTS(SELECT 1 FROM session_trace_access WHERE session_id=? AND trace_id=t.id AND kind IN ('show','diff','pull','seed')) AS unread
+ FROM traces t LEFT JOIN traces p ON p.id=t.parent_id
+ WHERE t.group_id=? AND t.id>? AND t.id<? AND (?='' OR t.author=?) AND (?=-1 OR t.id IN lineage)
+ )
+ SELECT * FROM page WHERE (? OR head) AND (? OR leaf) AND (? OR unread) ORDER BY id DESC LIMIT ?`,
+		ancestor, g.SeedWorkTreeHash, g.LastTraceID, g.LastTraceID, m.ID, m.ID, g.ID, bounds.after, bounds.before, str(b["author"]), str(b["author"]), ancestor,
+		b["heads"] != true, b["leaves"] != true, b["unaccessed"] != true, limit)
+	if err != nil {
+		return nil, err
+	}
+	result := M{"group": g.ID, "total": total, "latest_trace_id": g.LastTraceID, "traces": rows, "showing": len(rows)}
+	if len(rows) > 0 {
+		low := rows[len(rows)-1].ID
+		var count, first, last int
+		err = s.db.QueryRow(`SELECT count(*),coalesce(min(t.id),0),coalesce(max(t.id),0)
+ FROM sessions s JOIN traces t ON t.group_id=s.group_id WHERE s.id=? AND t.id<? AND `+unseenCondition, m.ID, low).Scan(&count, &first, &last)
+		if err != nil {
+			return nil, err
+		}
+		if count > 0 {
+			result["unseen_older"], result["unseen_first"], result["unseen_last"], result["cursor"] = count, first, last, m.WakeCursorTraceID
+		}
+	}
+	if b["reverse"] == true {
+		slices.Reverse(rows)
+	}
+	ids := make([]int, len(rows))
+	lines, size := 0, 0
+	for i, t := range rows {
+		ids[i] = t.ID
+		if b["stat"] != true || result["stat_truncated"] == true {
+			continue
+		}
+		stats, err := s.stats(t.base, t.hash, "", 8)
+		if err != nil {
+			return nil, err
+		}
+		for j, line := range stats {
+			if j == 8 {
+				line += fmt.Sprintf(" (use 'nest show t%d')", t.ID)
+			}
+			if lines >= 199 || size+len(line)+3 > 16<<10-80 {
+				result["stat_truncated"] = true
+				break
+			}
+			rows[i].Stat += "  " + line + "\n"
+			lines++
+			size += len(line) + 3
+		}
+	}
+	return result, s.recordAccess(m, "log", ids, M{"filters": b, "count": len(ids)}, nil)
+}
+
+func snapshot(t *Trace, g Group) (string, string) {
+	if t == nil {
+		return "seed", g.SeedWorkTreeHash
+	}
+	return fmt.Sprintf("t%d", t.ID), t.TreeHash
+}
+
+func (s *Store) workspaceDiff(m Session, g Group, b M, tree bool) (any, error) {
+	var ids []int
+	var trees [2][]workspace.Entry
+	result := M{}
+	local := b["from"] == "work" || b["to"] == "work"
+	if tree && !local || b["from"] == "work" && b["to"] == "work" {
+		return nil, fail(400, "Expected one work endpoint")
+	}
+	for i, k := range []string{"from", "to"} {
+		if b[k] == "work" {
+			result[k] = "work"
+			continue
+		}
+		t, err := s.resolveTrace(m, b[k])
+		if err != nil {
+			return nil, err
+		}
+		if t != nil {
+			ids = append(ids, t.ID)
+		}
+		label, hash := snapshot(t, g)
+		result[k] = label
+		if local && !tree {
+			continue
+		}
+		entries, err := s.cas.Tree(hash)
+		if err != nil {
+			return nil, err
+		}
+		trees[i] = workspace.FilterTree(entries, str(b["path"]))
+		if tree {
+			result["tree"] = trees[i]
+			grants := trees[i]
+			if b["stat"] == true {
+				grants = slices.DeleteFunc(slices.Clone(grants), func(e workspace.Entry) bool { return e.Size > workspace.MaxDiffFile })
+			}
+			if err := s.tx(func(tx *Store) error { return tx.grantTree(m.ID, grants) }); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if tree {
+		return result, nil
+	}
+	stat := b["stat"] == true
+	var files int
+	if local {
+		// The client reports only the count and resolved endpoints, never private entries.
+		n, err := strconv.Atoi(workspaceArg(b["files"]))
+		if err != nil || n < 0 {
+			return nil, fail(400, "Expected changed file count")
+		}
+		files = n
+	} else {
+		d, err := workspace.DiffSummary(trees[0], trees[1], s.cas.Read, str(result["to"]), stat)
+		if err != nil {
+			return nil, err
+		}
+		files = d.Files
+		result["stat"], result["added"], result["removed"] = d.Stat, d.Added, d.Removed
+		if !stat {
+			result["diff"] = d.Diff
+		}
+		if len(d.Omitted) > 0 {
+			result["omitted_files"] = d.Omitted
+		}
+	}
+	result["files"] = files
+	kind := "diff"
+	if stat || files == 0 {
+		kind = "diff_stat"
+	}
+	return result, s.recordAccess(m, kind, ids, M{"from": result["from"], "to": result["to"], "path": b["path"], "files": files}, nil)
 }

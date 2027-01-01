@@ -1,5 +1,5 @@
 PRAGMA application_id = 0x4e455354;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 
 CREATE TABLE groups (
   id TEXT PRIMARY KEY,
@@ -40,11 +40,13 @@ CREATE TABLE sessions (
   seed_trace_id INTEGER,
   latest_trace_id INTEGER,
   emit_seq INTEGER NOT NULL DEFAULT 0,
-  empty_wake_streak INTEGER NOT NULL DEFAULT 0,
-  emitted_in_current_turn INTEGER NOT NULL DEFAULT 0,
-  env_cursor_trace_id INTEGER NOT NULL DEFAULT 0,
+  read_seq INTEGER NOT NULL DEFAULT 0,
+  read_wake_streak INTEGER NOT NULL DEFAULT 0,
+  idle_wake_streak INTEGER NOT NULL DEFAULT 0,
+  wake_emit_seq INTEGER,
+  wake_read_seq INTEGER,
+  wake_cursor_trace_id INTEGER NOT NULL DEFAULT 0,
   last_wake_at INTEGER NOT NULL DEFAULT 0,
-  wake_turn INTEGER NOT NULL DEFAULT 0,
   auth_token_hash TEXT,
   last_activity_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
@@ -105,6 +107,9 @@ CREATE TABLE traces (
   tree_hash TEXT NOT NULL,
   parent_id INTEGER,
   accessed_trace_ids_json TEXT NOT NULL DEFAULT '[]',
+  searched_trace_ids_json TEXT NOT NULL DEFAULT '[]',
+  changed_files_count INTEGER NOT NULL DEFAULT 0,
+  skipped_total INTEGER NOT NULL DEFAULT 0,
   skipped_json TEXT NOT NULL DEFAULT '[]',
   files_count INTEGER NOT NULL,
   total_bytes INTEGER NOT NULL,
@@ -113,7 +118,8 @@ CREATE TABLE traces (
 );
 
 CREATE TABLE session_trace_access (
-  session_id TEXT NOT NULL, trace_id INTEGER NOT NULL, kind TEXT NOT NULL,
+  session_id TEXT NOT NULL, trace_id INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('log','show_meta','diff_stat','search','show','diff','pull','seed')),
   first_accessed_at TEXT NOT NULL, last_accessed_at TEXT NOT NULL,
   access_count INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(session_id,trace_id,kind)
 );
@@ -121,4 +127,6 @@ CREATE TABLE session_allowed_blobs (
   session_id TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY(session_id,sha256)
 );
 CREATE INDEX trace_group ON traces(group_id,id);
+CREATE INDEX trace_author ON traces(group_id,author,id);
+CREATE INDEX trace_children ON traces(parent_id,id);
 CREATE UNIQUE INDEX token_lookup ON sessions(auth_token_hash);

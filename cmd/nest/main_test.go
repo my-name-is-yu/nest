@@ -276,22 +276,22 @@ func TestCLIWorkspace(t *testing.T) {
 	bob := filepath.Join(f.home, "bob", "work")
 	mustWrite(t, filepath.Join(alice, "file"), "alpha")
 	mustWrite(t, filepath.Join(alice, "large"), strings.Repeat("x", 3<<20))
-	if !strings.Contains(a("emit"), "exceeds_max_file_bytes") {
+	if !strings.Contains(a("emit"), "skipped=1 -> .nest/skipped") {
 		t.Fatal("emit omission")
 	}
 	if !strings.Contains(b("log", "--stat"), "latest=t1 showing=1") || !strings.Contains(b("search", "ALPHA", "--fixed", "--ignore-case"), "file:1: alpha") {
 		t.Fatal("history")
 	}
-	if !strings.Contains(b("diff", "1"), "# diff work -> t1") {
+	if !strings.Contains(b("diff", "t1"), "# diff t1 -> work") {
 		t.Fatal("direction")
 	}
 	b("pull", "t1")
 	pull := filepath.Join(bob, ".nest", "traces", "t1")
-	checkMode(t, pull, 0555)
+	checkMode(t, pull, 0755)
 	checkMode(t, pull+".json", 0444)
 	requireFile(t, filepath.Join(pull, "file"), "alpha")
 	mustWrite(t, filepath.Join(bob, "file"), "beta")
-	if out := b("diff", "work"); !strings.Contains(out, "+beta") {
+	if out := b("diff"); !strings.Contains(out, "+beta") {
 		t.Fatal(out)
 	}
 	if out := b("emit", "--json"); !strings.Contains(out, `"accessed_trace_ids":[1]`) {
@@ -503,5 +503,113 @@ func TestCLIForkLimits(t *testing.T) {
 	f.run("group", "set", "g", "--max-forks=0")
 	if out := f.run("group", "show", "g", "--json"); !strings.Contains(out, `"forks_remaining":0`) {
 		t.Fatal(out)
+	}
+}
+
+func TestWorkerContext(t *testing.T) {
+	f := prepare(t)
+	f.base = f.start("daemon").URL
+	f.peer("author")
+	f.peer("reader")
+	if help := f.run("--as=reader", "help"); len(help) > 600 || strings.Contains(help, "spawn") || !strings.Contains(help, "show T") {
+		t.Fatal(help)
+	}
+	if out := f.run("--as=reader", "help", "admin"); !strings.Contains(out, "doctor") || !strings.Contains(out, "resume ID [--prompt") {
+		t.Fatal(out)
+	}
+	for _, arg := range []string{"-h", "--help"} {
+		if out := f.run("--as=reader", "show", arg); !strings.Contains(out, "--lines") || len(out) > 320 {
+			t.Fatal(out)
+		}
+	}
+	if out := f.fail("--as=reader", "diff", "work"); !strings.Contains(out, "cannot diff work against itself") {
+		t.Fatal(out)
+	}
+	run := func(id string, args ...string) string {
+		t.Helper()
+		c := f.cmd(append([]string{"--as=" + id}, args...)...)
+		c.Env = append(c.Env, "NEST_WORK_DIR="+filepath.Join(f.home, id, "work"), "NEST_MAX_FILE_BYTES=100")
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v %s %s", args, err, out)
+		}
+		return string(out)
+	}
+	run("author", "init")
+	run("reader", "init")
+	work := filepath.Join(f.home, "author", "work")
+	for _, file := range []string{".ignore", ".gitignore"} {
+		requireFile(t, filepath.Join(work, ".nest", file), "*\n")
+	}
+	if err := os.Mkdir(filepath.Join(work, "dir"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(work, "dir", "file"), "one\n--help\nthree\n")
+	mustWrite(t, filepath.Join(work, ".env.example"), "example")
+	if out := run("author", "emit", "--dry-run"); !strings.Contains(out, "sensitive paths require") || !strings.Contains(out, `"ready": false`) {
+		t.Fatal(out)
+	}
+	for i := range 270 {
+		mustWrite(t, filepath.Join(work, fmt.Sprintf("file-%03d", i)), strings.Repeat("x", 101+i))
+	}
+	if out := run("author", "diff"); !strings.Contains(out, "local_skipped=270") || !strings.Contains(out, "+three") {
+		t.Fatal(out)
+	}
+	if out := run("author", "emit", "--allow-sensitive", ".env.example"); !strings.HasPrefix(out, "emitted t1 (seq=1, parent=seed, files=2,") || strings.Count(out, "\n") != 1 || !strings.Contains(out, "skipped=270") {
+		t.Fatal(out)
+	}
+	all, err := os.ReadFile(filepath.Join(work, ".nest", "skipped"))
+	var skipped []workspace.SkippedFile
+	if err != nil || json.Unmarshal(all, &skipped) != nil || len(skipped) != 270 {
+		t.Fatal(err, len(skipped))
+	}
+	reader := func(args ...string) string { t.Helper(); return run("reader", args...) }
+	if out := reader("search", "--", "--help"); !strings.Contains(out, "dir/file:2: --help") {
+		t.Fatal(out)
+	}
+	if out := reader("search", "absent"); !strings.Contains(out, `# 0 matches for "absent" (scanned 1 traces, 2 blobs)`) {
+		t.Fatal(out)
+	}
+	if out := reader("log", "--unaccessed"); !strings.Contains(out, "t1 author#1 <- seed [head,leaf,new] Δ2f") || len(out) > 180 {
+		t.Fatal(out)
+	}
+	if out := reader("show", "t1", "-p", "dir/*"); !strings.Contains(out, "skipped_total=270") || !strings.Contains(out, "dir/file") {
+		t.Fatal(out)
+	}
+	if out := reader("diff", "t1", "--stat", "--json"); strings.Contains(out, `"diff"`) {
+		t.Fatal(out)
+	}
+	if out := reader("log", "--unaccessed"); !strings.Contains(out, "showing=1") {
+		t.Fatal(out)
+	}
+	a, b := reader("show", "t1:dir/file", "--lines", "2:2"), reader("show", "t1", "dir/file", "--lines=2:2")
+	if a != b || !strings.Contains(a, "   2: --help\n") || !strings.Contains(a, "next: --lines 3:3") {
+		t.Fatal(a, b)
+	}
+	if out := reader("log", "--unaccessed"); !strings.Contains(out, "showing=0") {
+		t.Fatal(out)
+	}
+	if out := reader("diff", "t1"); !strings.Contains(out, "-three") || !strings.Contains(out, "+work / -t1") {
+		t.Fatal(out)
+	}
+	if out := reader("diff", "work", "t1"); !strings.Contains(out, "+three") {
+		t.Fatal(out)
+	}
+	if out := reader("pull", "t1"); !strings.HasPrefix(out, ".nest/traces/t1 (author=author, 2 files,") {
+		t.Fatal(out)
+	}
+	dir := filepath.Join(f.home, "reader", "work", ".nest", "traces", "t1")
+	checkMode(t, filepath.Join(dir, "dir"), 0755)
+	checkMode(t, filepath.Join(dir, "dir", "file"), 0444)
+	raw, err := os.ReadFile(dir + ".json")
+	var tr struct {
+		Skipped []workspace.SkippedFile
+		Total   int `json:"skipped_total"`
+	}
+	if err != nil || json.Unmarshal(raw, &tr) != nil || tr.Total != 270 || len(tr.Skipped) != 64 || tr.Skipped[0].Size != 370 {
+		t.Fatal(err, tr.Total, len(tr.Skipped))
+	}
+	if err = os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
 	}
 }

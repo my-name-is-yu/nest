@@ -67,7 +67,7 @@ func (f Flags) harvest(args []string) error {
 	}
 	dest := pos[1]
 	var raw json.RawMessage
-	if err = f.api("dag?group="+url.QueryEscape(pos[0]), nil, &raw); err != nil {
+	if err = f.api("dag?include_accesses=1&group="+url.QueryEscape(pos[0]), nil, &raw); err != nil {
 		return err
 	}
 	var dag struct {
@@ -135,36 +135,121 @@ func (f Flags) harvest(args []string) error {
 	return f.show(object{"dest": dest})
 }
 
-func (f Flags) history(cmd string, args []string) error {
-	keys, n := "since author ancestors leaves unaccessed stat limit", 0
-	if cmd == "search" {
-		keys, n = "path trace leaves heads fixed ignore-case limit", 1
+type traceInfo struct {
+	ID, Seq, Reads  int
+	Author, Stat    string
+	Head, Leaf, New bool
+	Parent          int    `json:"parent_id"`
+	Group           string `json:"group_id"`
+	Count           int    `json:"files_count"`
+	Changed         int    `json:"changed_files_count"`
+	Skipped         int    `json:"skipped_total"`
+	Bytes           int64  `json:"total_bytes"`
+	Created         string `json:"created_at"`
+	Accessed        []int  `json:"accessed_trace_ids"`
+	Searched        []int  `json:"searched_trace_ids"`
+}
+
+func size(n int64) string {
+	if n < 1024 {
+		return fmt.Sprintf("%dB", n)
 	}
-	opts, pos, err := Parse(args, keys, n, n)
+	if n < 1<<20 {
+		return fmt.Sprintf("%.1fK", float64(n)/1024)
+	}
+	return fmt.Sprintf("%.1fM", float64(n)/(1<<20))
+}
+func refName(id int) string {
+	if id == 0 {
+		return "seed"
+	}
+	return "t" + strconv.Itoa(id)
+}
+func tags(head, leaf, fresh bool) string {
+	var labels []string
+	if head {
+		labels = append(labels, "head")
+	}
+	if leaf {
+		labels = append(labels, "leaf")
+	}
+	if fresh {
+		labels = append(labels, "new")
+	}
+	if len(labels) == 0 {
+		return ""
+	}
+	return " [" + strings.Join(labels, ",") + "]"
+}
+
+func (f Flags) history(cmd string, args []string) error {
+	keys, n := "author ancestors unaccessed stat reverse", 0
+	if cmd == "search" {
+		keys, n = "path trace fixed ignore-case offset", 1
+	}
+	opts, pos, err := Parse(args, keys+" heads leaves after before limit", n, n)
 	if err != nil {
 		return err
 	}
 	if cmd == "search" {
 		opts["pattern"] = pos[0]
 	}
-	path := "workspace/" + cmd
 	if f.JSON {
-		return f.send(path, f.session(opts))
+		return f.send("workspace/"+cmd, f.session(opts))
+	}
+	if cmd == "search" {
+		return f.search(opts)
 	}
 	var r struct {
-		Group  string
-		Total  int
-		Latest int `json:"latest_trace_id"`
-		Traces []struct {
-			ID, Seq      int
-			Author, Stat string
-			Parent       int    `json:"parent_id"`
-			Accessed     []int  `json:"accessed_trace_ids"`
-			Count        int    `json:"files_count"`
-			Bytes        int    `json:"total_bytes"`
-			Created      string `json:"created_at"`
-			Skipped      []workspace.SkippedFile
+		Group         string
+		Total, Cursor int
+		Latest        int  `json:"latest_trace_id"`
+		Older         int  `json:"unseen_older"`
+		First         int  `json:"unseen_first"`
+		Last          int  `json:"unseen_last"`
+		Truncated     bool `json:"stat_truncated"`
+		Traces        []traceInfo
+	}
+	if err := f.api("workspace/log", f.session(opts), &r); err != nil {
+		return err
+	}
+	latest := "none"
+	if r.Latest > 0 {
+		latest = refName(r.Latest)
+	}
+	n = len(r.Traces)
+	fmt.Printf("# group=%s total=%d latest=%s showing=%d", r.Group, r.Total, latest, n)
+	if n > 0 {
+		low, high := r.Traces[0].ID, r.Traces[n-1].ID
+		if low > high {
+			low, high = high, low
 		}
+		fmt.Printf(" (t%d..t%d)", low, high)
+		if r.Older > 0 {
+			fmt.Printf(" | unseen_older=%d (t%d..t%d; use --before t%d or --after %s)", r.Older, r.First, r.Last, low, refName(r.Cursor))
+		}
+	}
+	fmt.Println()
+	for _, t := range r.Traces {
+		clock := t.Created
+		if len(clock) >= 19 {
+			clock = clock[11:19] + "Z"
+		}
+		fmt.Printf("t%d %s#%d <- %s%s Δ%df (%df, %s) reads=%d %s", t.ID, t.Author, t.Seq, refName(t.Parent), tags(t.Head, t.Leaf, t.New), t.Changed, t.Count, size(t.Bytes), t.Reads, clock)
+		if t.Skipped > 0 {
+			fmt.Printf(" skipped=%d", t.Skipped)
+		}
+		fmt.Println()
+		fmt.Print(t.Stat)
+	}
+	if r.Truncated {
+		fmt.Println("# stat truncated (200 lines / 16 KiB)")
+	}
+	return nil
+}
+
+func (f Flags) search(opts object) error {
+	var r struct {
 		Matches []struct {
 			Latest             int    `json:"latest_trace_id"`
 			Origin             int    `json:"origin_trace_id"`
@@ -172,45 +257,122 @@ func (f Flags) history(cmd string, args []string) error {
 			Author, Path, Text string
 			Line               int
 		}
+		Traces       int  `json:"scanned_traces"`
+		Blobs        int  `json:"scanned_blobs"`
+		Skipped      int  `json:"skipped_large"`
+		Timed        bool `json:"timed_out"`
+		Capped       bool `json:"per_file_capped"`
+		Truncated    bool
+		Hits, Offset int
 	}
-	if err := f.api(path, f.session(opts), &r); err != nil {
+	if err := f.api("workspace/search", f.session(opts), &r); err != nil {
 		return err
 	}
-	if cmd == "log" {
-		latest := "none"
-		if r.Latest > 0 {
-			latest = "t" + strconv.Itoa(r.Latest)
-		}
-		fmt.Printf("group=%s total=%d latest=%s showing=%d\n", r.Group, r.Total, latest, len(r.Traces))
-		for _, t := range r.Traces {
-			parent := "seed"
-			if t.Parent != 0 {
-				parent = "t" + strconv.Itoa(t.Parent)
-			}
-			accessed := make([]string, len(t.Accessed))
-			for i, id := range t.Accessed {
-				accessed[i] = "t" + strconv.Itoa(id)
-			}
-			fmt.Printf("t%d author=%s seq=%d parent=%s accessed=[%s] files=%d bytes=%d %s", t.ID, t.Author, t.Seq, parent, strings.Join(accessed, ","), t.Count, t.Bytes, t.Created)
-			if len(t.Skipped) > 0 {
-				paths := make([]string, len(t.Skipped))
-				for i, e := range t.Skipped {
-					paths[i] = fmt.Sprintf("%s (%dB)", e.Path, e.Size)
-				}
-				fmt.Printf(" [skipped: %s]", strings.Join(paths, ", "))
-			}
-			fmt.Println()
-			if t.Stat != "" {
-				fmt.Println("  " + strings.ReplaceAll(t.Stat, "\n", "\n  "))
-			}
-		}
-	}
 	for _, m := range r.Matches {
+		author := m.Author
+		if m.Origin != m.Latest {
+			author += fmt.Sprintf(", origin t%d/%s", m.Origin, m.OriginAuthor)
+		}
 		line := ""
 		if m.Line != 0 {
 			line = ":" + strconv.Itoa(m.Line)
 		}
-		fmt.Printf("t%d (origin t%d, origin_author=%s, author=%s) %s%s: %s\n", m.Latest, m.Origin, m.OriginAuthor, m.Author, m.Path, line, m.Text)
+		fmt.Printf("%s (%s) %s%s: %s\n", refName(m.Latest), author, m.Path, line, m.Text)
+	}
+	k := len(r.Matches)
+	notes := fmt.Sprintf("scanned %d traces, %d blobs", r.Traces, r.Blobs)
+	if r.Skipped > 0 {
+		notes += fmt.Sprintf("; %d files >512 KiB skipped", r.Skipped)
+	}
+	if r.Timed {
+		notes += "; 250ms budget reached"
+	}
+	if k == 0 {
+		fmt.Printf("# 0 matches for %q (%s)\n", opts["pattern"], notes)
+		return nil
+	}
+	if r.Truncated {
+		if r.Capped {
+			notes += "; per-file cap"
+		}
+		fmt.Printf("# showing %d of %d+ hits (%s; next: --offset %d or narrow with -p/--after/--heads)\n", k, r.Hits, notes, r.Offset+k)
+	}
+	return nil
+}
+
+func (f Flags) inspect(args []string) error {
+	opts, pos, err := Parse(args, "path lines limit", 1, 2)
+	if err != nil {
+		return err
+	}
+	ref, target, colon := strings.Cut(pos[0], ":")
+	if len(pos) == 2 {
+		if colon {
+			return errors.New("use either T:PATH or T PATH")
+		}
+		target = pos[1]
+	}
+	opts["ref"], opts["target"] = ref, target
+	if f.JSON {
+		return f.send("workspace/show", f.session(opts))
+	}
+	var r struct {
+		Ref                     string
+		Trace                   traceInfo
+		Head, Leaf, Unavailable bool
+		File                    *workspace.Entry
+		Tree                    []workspace.Entry
+		Stat, Lines             []string
+		Start                   int   `json:"start_line"`
+		End                     int   `json:"end_line"`
+		Total                   int   `json:"total_lines"`
+		Count                   int   `json:"files_count"`
+		Bytes                   int64 `json:"total_bytes"`
+		Omitted                 int   `json:"omitted_files"`
+	}
+	if err = f.api("workspace/show", f.session(opts), &r); err != nil {
+		return err
+	}
+	t := r.Trace
+	if t.Author == "" {
+		t.Author = "seed"
+	}
+	if r.File != nil {
+		if r.Unavailable {
+			hint := "inspect the seeded files in $NEST_WORK_DIR"
+			if r.Ref != "seed" {
+				hint = fmt.Sprintf("use 'nest pull %s' to inspect on disk", r.Ref)
+			}
+			fmt.Printf("# %s:%s is binary or >512 KiB (%s); %s\n", r.Ref, target, size(r.File.Size), hint)
+			return nil
+		}
+		if r.Total == 0 {
+			fmt.Printf("# %s:%s (empty, %s, author=%s)\n", r.Ref, target, size(r.File.Size), t.Author)
+			return nil
+		}
+		fmt.Printf("# %s:%s (lines %d-%d of %d, %s, author=%s)\n", r.Ref, target, r.Start, r.End, r.Total, size(r.File.Size), t.Author)
+		for i, line := range r.Lines {
+			fmt.Printf("%4d: %s\n", r.Start+i, line)
+		}
+		if r.End < r.Total {
+			fmt.Printf("# truncated (showing lines %d-%d of %d; next: --lines %d:%d)\n", r.Start, r.End, r.Total, r.End+1, min(r.Total, r.End+200))
+		}
+		return nil
+	}
+	if r.Ref == "seed" {
+		fmt.Print("# id=seed")
+	} else {
+		fmt.Printf("# id=%s author=%s seq=%d parent=%s%s created_at=%s", r.Ref, t.Author, t.Seq, refName(t.Parent), tags(r.Head, r.Leaf, false), t.Created)
+	}
+	fmt.Printf(" files=%d total_bytes=%d reads=%d searches=%d skipped_total=%d\n", r.Count, r.Bytes, len(t.Accessed), len(t.Searched), t.Skipped)
+	for _, line := range r.Stat {
+		fmt.Println("  " + line)
+	}
+	for _, e := range r.Tree {
+		fmt.Printf("%8d  %s\n", e.Size, e.Path)
+	}
+	if r.Omitted > 0 {
+		fmt.Printf("... +%d more files; filter with -p GLOB\n", r.Omitted)
 	}
 	return nil
 }
