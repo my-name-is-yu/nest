@@ -20,7 +20,7 @@ func (f Flags) group(args []string) error {
 		return errors.New("missing group command")
 	}
 	sub := args[0]
-	keys, ok := map[string]string{"set": "max-sessions max-forks default-env brief authorization", "show": "", "stop": "detach-only", "resume": "", "seed": "input work dry-run allow-sensitive", "ls": ""}[sub]
+	keys, ok := map[string]string{"set": "max-sessions max-forks default-env brief authorization guidance wake-guidance", "show": "", "stop": "detach-only", "resume": "", "seed": "input work dry-run allow-sensitive", "ls": ""}[sub]
 	if !ok {
 		return errors.New("invalid group command")
 	}

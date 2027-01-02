@@ -318,17 +318,30 @@ func TestDeliveryAttemptsAndHumanReview(t *testing.T) {
 	}
 }
 
-func TestQueuedMessageKeepsWakeNeutral(t *testing.T) {
+func TestQueuedWakeGuidance(t *testing.T) {
 	f := newWorkspace(t, "a")
 	d := f.dispatcher()
 	s := f.member("a")
 	wake := Delivery{delta: []wakeTrace{{1, "peer", s.SeedTreeHash, s.SeedTreeHash}}, Event: Event{Type: "workspace.wake", Payload: M{"delivery_mode": "queue"}}}
-	text, override, resume := d.message(s, []Delivery{wake})
-	if resume || override != "queue" || text != "[nest] wake: t1 (+1; author=peer; files=0)" {
-		t.Fatal(text, override, resume)
+	const header = "[nest] wake: t1 (+1; author=peer; files=0)"
+	for _, tc := range []struct {
+		group Group
+		want  string
+	}{
+		{Group{}, header + " | " + DefaultWakeObservationPrefix + " " + DefaultGuidance},
+		{Group{Guidance: new("try again")}, header + " | " + DefaultWakeObservationPrefix + " try again"},
+		{Group{WakeGuidance: new("read\n first")}, header + " | read first"},
+		{Group{WakeGuidance: new("")}, header},
+		{Group{Guidance: new("")}, header},
+		{Group{Guidance: new(""), WakeGuidance: new("observe")}, header + " | observe"},
+	} {
+		text, override, resume := d.message(s, tc.group, []Delivery{wake})
+		if resume || override != "queue" || text != tc.want {
+			t.Fatalf("got %q %q %t, want %q queued", text, override, resume, tc.want)
+		}
 	}
 	direct := Delivery{Event: Event{Type: "session.resume", Payload: M{"delivery_mode": "steer", "prompt": "continue"}}}
-	text, override, resume = d.message(s, []Delivery{wake, direct})
+	text, override, resume := d.message(s, Group{}, []Delivery{wake, direct})
 	if !resume || override != "steer" || !strings.HasSuffix(text, "\ncontinue") {
 		t.Fatal(text, override, resume)
 	}

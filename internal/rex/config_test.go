@@ -161,10 +161,48 @@ func TestHarnessPoliciesAndExactIdentity(t *testing.T) {
 	}
 }
 
+func TestHarnessGuidance(t *testing.T) {
+	r := setup(t, nil)
+	const codexArg = `developer_instructions="Check \"A\" in C:\\work"`
+	const claudeArg = `Check "A" in C:\work`
+	recorded := []string{"claude", "--resume", validID, "--append-system-prompt", "original"}
+	for _, tc := range []struct {
+		harness, env string
+		resume       bool
+		command      []string
+		want         []string
+	}{
+		{"codex", "local", false, nil, []string{"codex", "-c", codexArg}},
+		{"codex", "local", true, nil, []string{"codex", "resume", validID, "-c", codexArg}},
+		{"claude", "local", false, nil, []string{"claude", "--append-system-prompt", claudeArg}},
+		{"claude", "local", true, nil, []string{"claude", "--resume", validID, "--append-system-prompt", claudeArg}},
+		{"claude", "local", true, recorded, recorded},
+		{"codex", "cloud", false, nil, []string{"codex", "--cloud"}},
+		{"codex", "cloud", true, nil, []string{"codex", "resume", "--cloud", validID}},
+		{"agy", "local", false, nil, []string{"agy", "--no-server", "--mode", "auto"}},
+		{"agy", "local", true, nil, []string{"agy", "--no-server", "-r", validID, "--mode", "auto"}},
+	} {
+		_, e, h, err := r.Resolve("", tc.env, tc.harness)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := worker()
+		s.NativeID, s.ResumeCommand = validID, tc.command
+		s.Guidance = "  Check \"A\"\n  in\tC:\\work  "
+		got, _, err := h.command(s, e, "", tc.resume, 0)
+		if err != nil || !slices.Equal(got, tc.want) {
+			t.Errorf("got %q, %v, want %q", got, err, tc.want)
+		}
+	}
+}
+
 func TestInvalidPolicyFailsClosed(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("NEST_HARNESSES", "")
-	for _, s := range []string{"{", "[]", `{"codex":{"permission_args":"-a never"}}`, `{"agy":{"permission_args":[null]}}`, `{"codex":{"blocked_patterns":["("]}}`} {
+	for _, s := range []string{
+		"{", "[]", `{"codex":{"permission_args":"-a never"}}`, `{"agy":{"permission_args":[null]}}`, `{"codex":{"blocked_patterns":["("]}}`,
+		`{"codex":{"instructions_args":null}}`, `{"codex":{"instructions_args":[null]}}`, `{"claude":{"instructions_args":[1]}}`,
+	} {
 		if err := os.WriteFile(filepath.Join(home, "harnesses.json"), []byte(s), 0600); err != nil {
 			t.Fatal(err)
 		}

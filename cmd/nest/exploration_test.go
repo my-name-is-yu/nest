@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/my-name-is-yu/nest/internal/core"
 )
 
 func startProbe(t *testing.T) (fixture, func(...string) string) {
@@ -18,7 +20,7 @@ func startProbe(t *testing.T) (fixture, func(...string) string) {
 	if out, err := exec.Command("go", "build", "-o", rex, "./testdata/rex").CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
-	mustWrite(t, filepath.Join(f.home, "harnesses.json"), fmt.Sprintf(`{"probe":{"start_cmd":[%q,"agent"],"osc7501":true,"submit_key":"enter","startup_timeout_ms":2000,"app_names":["probe"]}}`, rex))
+	mustWrite(t, filepath.Join(f.home, "harnesses.json"), fmt.Sprintf(`{"probe":{"start_cmd":[%q,"agent"],"instructions_args":["--instructions","{{guidance}}"],"osc7501":true,"submit_key":"enter","startup_timeout_ms":2000,"app_names":["probe"]}}`, rex))
 	run := func(args ...string) string {
 		t.Helper()
 		cmd := f.cmd(args...)
@@ -84,7 +86,10 @@ func TestExploration(t *testing.T) {
 		if id == child && (strings.Contains(string(raw), "origin=") || strings.Contains(string(raw), ", fork,")) {
 			t.Fatal(string(raw))
 		}
-		if id == "bob" && !strings.Contains(string(raw), "[nest] wake: t1 (+1; author=alice; files=1: proof)") {
+		if !strings.HasPrefix(string(raw), "[nest session] id="+id+" ") || !strings.Contains(string(raw), " | Shared objective: two prime numbers | Guidance: "+core.DefaultGuidance+" | Workspace:") {
+			t.Fatal(string(raw))
+		}
+		if id == "bob" && !strings.Contains(string(raw), "[nest] wake: t1 (+1; author=alice; files=1: proof) | "+core.DefaultWakeObservationPrefix+" "+core.DefaultGuidance+"\n") {
 			t.Fatal(string(raw))
 		}
 		if e != nil || strings.Count(string(raw), "[nest session]") != 1 || id == "bob" && strings.Count(string(raw), "[nest] wake:") != 1 {
@@ -97,7 +102,7 @@ func TestGroupLaunchAndPeerVisibility(t *testing.T) {
 	f, run := startProbe(t)
 	mustWrite(t, filepath.Join(f.home, "stay-working"), "yes")
 	for _, args := range [][]string{{"group", "-h"}, {"help", "admin"}} {
-		if !strings.Contains(run(args...), "[--authorization TEXT]") {
+		if !strings.Contains(run(args...), "[--authorization TEXT] [--guidance TEXT] [--wake-guidance TEXT]") {
 			t.Fatal(args)
 		}
 	}
@@ -109,12 +114,14 @@ func TestGroupLaunchAndPeerVisibility(t *testing.T) {
 		}
 		return string(b)
 	}
-	run("group", "set", "g", "--max-sessions", "12", "--max-forks", "24", "--authorization", "  scope\n  A only  ")
-	if out := run("group", "set", "g", "--brief", "study", "--json"); !strings.Contains(out, `"authorization":"scope\n  A only"`) {
+	run("group", "set", "g", "--max-sessions", "12", "--max-forks", "24",
+		"--authorization", "  scope\n  A only  ", "--guidance", " test\n  assumptions ", "--wake-guidance", "observe")
+	out := run("group", "set", "g", "--brief", "study", "--json")
+	if !strings.Contains(out, `"authorization":"scope\n  A only"`) || !strings.Contains(out, `"wake_guidance":"observe"`) {
 		t.Fatal(out)
 	}
 	run("spawn", "--group", "g", "--id", "parent", "--harness", "probe", "--prompt", "private-note")
-	const scope = " | Shared objective: study | Operator authorization: scope A only | "
+	const scope = " | Shared objective: study | Operator authorization: scope A only | Guidance: test assumptions | Workspace:"
 	if p := prompt("parent"); !strings.Contains(p, scope) || !strings.Contains(p, "sessions=1/12 forks_remaining=23") || !strings.Contains(p, "sharing host compute") || !strings.Contains(p, "with no active peers, an idle session stays asleep") {
 		t.Fatal(p)
 	}
@@ -155,6 +162,12 @@ func TestGroupLaunchAndPeerVisibility(t *testing.T) {
 		return child
 	}
 	child := fork("(sessions=2/12, forks_remaining=22)")
+	for _, id := range []string{"parent", child} {
+		args, err := os.ReadFile(filepath.Join(f.home, id+".argv"))
+		if err != nil || !strings.HasSuffix(string(args), `,"--instructions","test assumptions"]`) {
+			t.Fatalf("%s: missing launch instructions (%v)", id, err)
+		}
+	}
 	if p := prompt(child); !strings.Contains(p, scope) || !strings.Contains(p, "sessions=2/12 forks_remaining=22") || strings.Contains(p, "private-note") {
 		t.Fatal(p)
 	}
@@ -173,12 +186,14 @@ func TestGroupLaunchAndPeerVisibility(t *testing.T) {
 	if _, found := p["origin"]; found || len(p) != 6 || p["id"] != child || p["state"] != "working" || p["emit_seq"] != 0.0 || p["latest_trace_id"] != nil || p["age_seconds"] == nil || p["created_at"] == nil {
 		t.Fatal(p)
 	}
-	if out := run("group", "set", "g", "--authorization", "", "--max-sessions", "0", "--max-forks", "unlimited", "--json"); !strings.Contains(out, `"authorization":null`) {
+	out = run("group", "set", "g", "--authorization", "", "--guidance", "", "--wake-guidance", "",
+		"--max-sessions", "0", "--max-forks", "unlimited", "--json")
+	if !strings.Contains(out, `"authorization":null`) || !strings.Contains(out, `"guidance":""`) || !strings.Contains(out, `"wake_guidance":""`) {
 		t.Fatal(out)
 	}
 	mustWrite(t, filepath.Join(work, "file"), "two")
 	next := fork("(sessions=3, forks_remaining=unlimited)")
-	if p := prompt(next); strings.Contains(p, "Operator authorization") || !strings.Contains(p, "sessions=3 forks_remaining=unlimited") {
+	if p := prompt(next); strings.Contains(p, "Operator authorization") || strings.Contains(p, "Guidance:") || !strings.Contains(p, "sessions=3 forks_remaining=unlimited") {
 		t.Fatal(p)
 	}
 	run("group", "set", "g", "--max-forks", "0")
@@ -188,7 +203,7 @@ func TestGroupLaunchAndPeerVisibility(t *testing.T) {
 			group = "fresh"
 		}
 		run("spawn", "--group", group, "--id", id, "--harness", "probe")
-		if p := prompt(id); strings.Contains(p, "Operator authorization") || strings.Contains(p, "fork") {
+		if p := prompt(id); strings.Contains(p, "Operator authorization") || strings.Contains(p, "fork") || strings.Contains(p, "Guidance:") != (id == "unset") {
 			t.Fatal(p)
 		}
 	}

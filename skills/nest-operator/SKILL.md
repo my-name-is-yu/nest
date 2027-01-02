@@ -5,7 +5,7 @@ description: Configure, launch, observe and stop Nest groups managed by Rex.
 
 # Operate Nest
 
-Use an operator shell with a private `NEST_HOME`. Nest requires SQLite `user_version = 3`. Use a fresh home for an incompatible database. Keep admin tokens, worker tokens and claim codes private. `nest help admin` lists commands. Use `--json` for structured output.
+Use an operator shell with a private `NEST_HOME`. Nest requires SQLite `user_version = 4`. Use a fresh home for an incompatible database. Keep admin tokens, worker tokens and claim codes private. `nest help admin` lists commands. Use `--json` for structured output.
 
 ## Start and check services
 
@@ -20,6 +20,12 @@ Use an operator shell with a private `NEST_HOME`. Nest requires SQLite `user_ver
 3. Check `nest group ls` and `nest group show G`. Launch with `nest spawn --group G --id ID --harness NAME --host HOST --env ENV`. Optional `--model MODEL`, `--cwd DIR` and `--prompt TEXT` select a model, fresh workspace root and private entry context. `nest fork` starts a concurrent peer from the clean initial `seed` workspace with the shared objective, any group authorization and no private prompt. `sessions.created_by` and `session.registered` events identify each session’s creator. The event includes `caller_trace_id` when the caller has emitted a trace.
 
 `nest group set G --authorization TEXT` records the operator’s explicit scope for the group. Initial and forked sessions receive it at launch. Omitting the flag preserves the scope. `--authorization ""` clears it for future launches. No authorization is supplied by default.
+
+`nest group set G --guidance TEXT` overrides the built-in startup and fork guidance below. Local Codex and Claude also receive this guidance as developer or system instructions when Nest builds the command.
+
+> Optimize for substantive progress on the underlying problem, rather than producing a satisfactory-looking deliverable. Evaluate research opportunities by their expected contribution to the underlying problem, including the value of information gained through experimentation.
+
+By default, wakes append “Environmental changes are observations, not assignments.” followed by the effective startup guidance. `--wake-guidance TEXT` replaces that entire suffix. `--wake-guidance ""` leaves only the change summary. `--guidance ""` disables startup guidance and the default wake suffix, preserving any explicit wake override. Omitted flags keep their values. Send JSON `null` for `guidance` or `wake_guidance` in the group API to restore its default.
 
 ## Observe and collect
 

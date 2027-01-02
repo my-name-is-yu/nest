@@ -14,6 +14,7 @@ func TestStoreRefusesUnknownDatabaseWithoutMutation(t *testing.T) {
 	for _, schema := range []string{
 		"CREATE TABLE sessions(id INTEGER)",
 		"CREATE TABLE groups(id TEXT); PRAGMA application_id=0x4e455354; PRAGMA user_version=2",
+		"CREATE TABLE groups(id TEXT); PRAGMA application_id=0x4e455354; PRAGMA user_version=3",
 		"CREATE TABLE traces(id INTEGER)",
 		"CREATE TABLE other(id INTEGER); PRAGMA user_version=999",
 		"CREATE TABLE other(id INTEGER); PRAGMA user_version=1",
@@ -53,6 +54,43 @@ func TestStoreRefusesUnknownDatabaseWithoutMutation(t *testing.T) {
 				t.Fatal("initialized storage on rejected startup")
 			}
 		})
+	}
+}
+
+func TestGroupGuidance(t *testing.T) {
+	f := newAPI(t, nil)
+	const path = "/api/groups/g"
+	check := func(patch M, startup, wake any, wantStartup, wantWake string) {
+		t.Helper()
+		raw := f.post(path, f.admin, patch, 200)["group"].(M)
+		for key, want := range (M{"guidance": startup, "wake_guidance": wake}) {
+			if got, ok := raw[key]; !ok || got != want {
+				t.Fatalf("after %v: %s = %#v (present %t), want %#v", patch, key, got, ok, want)
+			}
+		}
+		g, err := f.s.group("g")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a, b := g.EffectiveGuidance(), g.EffectiveWakeGuidance(); a != wantStartup || b != wantWake {
+			t.Fatalf("after %v: got %q, %q, want %q, %q", patch, a, b, wantStartup, wantWake)
+		}
+	}
+	const prefix = DefaultWakeObservationPrefix + " "
+	check(M{}, nil, nil, DefaultGuidance, prefix+DefaultGuidance)
+	check(M{"guidance": "  test\n  ideas "}, "test\n  ideas", nil, "test ideas", prefix+"test ideas")
+	check(M{"wake_guidance": " read\t first "}, "test\n  ideas", "read\t first", "test ideas", "read first")
+	check(M{"brief": "study"}, "test\n  ideas", "read\t first", "test ideas", "read first")
+	check(M{"guidance": ""}, "", "read\t first", "", "read first")
+	check(M{"wake_guidance": nil}, "", nil, "", "")
+	check(M{"guidance": nil, "wake_guidance": ""}, nil, "", DefaultGuidance, "")
+	check(M{"guidance": " \n", "wake_guidance": "\t "}, "", "", "", "")
+	check(M{"brief": "updated"}, "", "", "", "")
+	check(M{"guidance": nil, "wake_guidance": nil}, nil, nil, DefaultGuidance, prefix+DefaultGuidance)
+	for _, key := range []string{"guidance", "wake_guidance"} {
+		if msg := f.post(path, f.admin, M{key: false}, 400)["error"]; msg != "Expected "+key+" text" {
+			t.Fatal(msg)
+		}
 	}
 }
 

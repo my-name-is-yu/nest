@@ -15,6 +15,7 @@ type Session struct {
 	Transport         string   `json:"transport"`
 	NativeID          string   `json:"native_id"`
 	ResumeCommand     []string `json:"-"`
+	Guidance          string   `json:"-"`
 	RexSessionID      string   `json:"rex_session_id"`
 	RexBlockID        string   `json:"rex_block_id"`
 	CWD               string   `json:"cwd"`

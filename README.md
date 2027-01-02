@@ -137,7 +137,7 @@ For a local session, `callback_http` checks `/api/health` at the URL the agent w
 
 For cloud and remote environments, `callback_url` checks the advertised address. From the daemon host, `callback_http` fetches the same `/cli/bootstrap` URL as the VM, including the proxy path prefix. It compares the response with the daemon's bootstrap script without executing it or issuing a claim. An HTTP 503 here means the proxy path needs investigation. Only a real session can verify connectivity from the VM, claim exchange, client download and initialization.
 
-Nest uses SQLite `PRAGMA user_version = 3`. If the local daemon is unreachable, doctor reports the failure and checks local configuration and database compatibility without creating files in `NEST_HOME`. The daemon can create a fresh home. If you set `NEST_DB` elsewhere, create its parent directory first. For an incompatible database, keep the old home intact, check any `NEST_DB` override and start with `export NEST_HOME="$(mktemp -d)"`.
+Nest uses SQLite `PRAGMA user_version = 4`. If the local daemon is unreachable, doctor reports the failure and checks local configuration and database compatibility without creating files in `NEST_HOME`. The daemon can create a fresh home. If you set `NEST_DB` elsewhere, create its parent directory first. For an incompatible database, keep the old home intact, check any `NEST_DB` override and start with `export NEST_HOME="$(mktemp -d)"`.
 
 With `--json`, stdout contains `ok` and a `checks` array. Each check has an `id`, `status` and `message`. A `fail` makes `ok` false and sets exit code 1. A `warn` or `unknown` alone allows exit code 0.
 

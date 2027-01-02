@@ -52,7 +52,7 @@ func takesValue(a string) bool {
 	switch optionName(a) {
 	case "-m", "message":
 		return true
-	case "limit", "offset", "path", "after", "before", "trace", "author", "ancestors", "lines", "prompt", "reason", "allow-sensitive", "group", "id", "host", "env", "harness", "model", "cwd", "input", "work", "brief", "authorization", "max-sessions", "max-forks", "default-env", "provider", "since", "port", "public-url", "status":
+	case "limit", "offset", "path", "after", "before", "trace", "author", "ancestors", "lines", "prompt", "reason", "allow-sensitive", "group", "id", "host", "env", "harness", "model", "cwd", "input", "work", "brief", "authorization", "guidance", "wake-guidance", "max-sessions", "max-forks", "default-env", "provider", "since", "port", "public-url", "status":
 		return true
 	}
 	return false

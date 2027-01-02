@@ -196,7 +196,7 @@ func (r *Runtime) spawn(ctx context.Context, s model.Session, token, prompt, lab
 		}
 	}
 	start := time.Now()
-	res, err = r.send(ctx, s, prompt, h, e, pre, !resume, true)
+	res, err = r.send(ctx, s, prompt, h, e, pre, true)
 	if err == nil && res.Submitted && !resume && h.codex() && e.Kind == "cloud" {
 		res.NativeID = r.captureID(ctx, s, prompt, start)
 	}
@@ -224,12 +224,12 @@ func (r *Runtime) pasteMode(ctx context.Context, k block) bool {
 	})
 }
 
-func (r *Runtime) send(ctx context.Context, s model.Session, text string, h Harness, e Environment, pre record, initial, launch bool) (Result, error) {
+func (r *Runtime) send(ctx context.Context, s model.Session, text string, h Harness, e Environment, pre record, launch bool) (Result, error) {
 	k := ref(s)
 	osc := pre.State != ""
 	cloud := e.Kind != "local" && osc
 	line := strings.TrimSpace(newlines.ReplaceAllString(text, " "))
-	framed := initial && osc && h.codex() && s.Host == "local" && len(line) >= 1024
+	framed := osc && h.codex() && s.Host == "local" && len(line) >= 1024
 	if framed {
 		if unsafePaste.MatchString(line) || !r.pasteMode(ctx, k) {
 			return Result{Permanent: true}, errors.New("cannot safely paste long Codex prompt")
@@ -423,7 +423,7 @@ func (r *Runtime) Deliver(ctx context.Context, s model.Session, text string, ret
 	if pre.State == "" && time.Since(a.sent) < time.Duration(h.Cooldown)*time.Millisecond {
 		return deferInput("Non-OSC harness cooldown")
 	}
-	return r.send(ctx, s, text, h, e, pre, false, false)
+	return r.send(ctx, s, text, h, e, pre, false)
 }
 
 func modelWithBlock(s model.Session, res Result) model.Session {

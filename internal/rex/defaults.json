@@ -19,6 +19,10 @@
         "-s",
         "workspace-write"
       ],
+      "instructions_args": [
+        "-c",
+        "developer_instructions={{guidance_toml}}"
+      ],
       "osc7501": true,
       "startup_timeout_ms": 15000,
       "working_delivery": "defer",
@@ -169,6 +173,10 @@
       "resume_last_cmd": [
         "claude",
         "--continue"
+      ],
+      "instructions_args": [
+        "--append-system-prompt",
+        "{{guidance}}"
       ],
       "model_args": [
         "--model",

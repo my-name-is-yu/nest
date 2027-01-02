@@ -19,7 +19,7 @@ Idle sessions wake only on unseen peer emits.
 
 const adminHelp = `nest claim CODE | bootstrap CODE
 nest group ls | show|resume ID | stop ID [--detach-only]
-nest group set ID [--max-sessions N] [--max-forks N|unlimited] [--default-env ENV] [--brief TEXT] [--authorization TEXT]
+nest group set ID [--max-sessions N] [--max-forks N|unlimited] [--default-env ENV] [--brief TEXT] [--authorization TEXT] [--guidance TEXT] [--wake-guidance TEXT]
 nest group seed ID [--input DIR] [--work DIR] [--dry-run] [--allow-sensitive PATH]...
 nest spawn --group ID [--id ID] [--host HOST] [--env ENV] [--harness NAME] [--model MODEL] [--cwd DIR] [--prompt TEXT] [--show-token]
 nest ls [--include-retired] | dag [--include-accesses] | events | deliveries [--status STATUS]

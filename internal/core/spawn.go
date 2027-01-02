@@ -286,6 +286,10 @@ func (d *dispatcher) spawn(b M, caller *Session) (M, error) {
 	if g.Authorization != nil && strings.TrimSpace(*g.Authorization) != "" {
 		header += " | Operator authorization: " + strings.Join(strings.Fields(*g.Authorization), " ")
 	}
+	a.Guidance = g.EffectiveGuidance()
+	if a.Guidance != "" {
+		header += " | Guidance: " + a.Guidance
+	}
 	prompt := header + " | " + boot + workspacePrompt(cmd, env.Kind, launchLimits)
 	if text := strings.TrimSpace(str(b["prompt"])); caller == nil && text != "" {
 		prompt += " | Entry context: " + text

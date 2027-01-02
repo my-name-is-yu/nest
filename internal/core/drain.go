@@ -83,7 +83,7 @@ func (d *dispatcher) drainLoop() {
 		}
 	}
 }
-func (d *dispatcher) message(a Session, batch []Delivery) (text, override string, resume bool) {
+func (d *dispatcher) message(a Session, g Group, batch []Delivery) (text, override string, resume bool) {
 	if len(batch) == 1 && batch[0].Event.Type == "session.init" {
 		return str(batch[0].Event.Payload["prompt"]), "", false
 	}
@@ -97,7 +97,7 @@ func (d *dispatcher) message(a Session, batch []Delivery) (text, override string
 			}
 		}
 		if v.Event.Type == "workspace.wake" {
-			prompts = append(prompts, d.s.wakeText(a.WakeCursorTraceID, v.delta))
+			prompts = append(prompts, d.s.wakeText(a.WakeCursorTraceID, v.delta, g.EffectiveWakeGuidance()))
 		}
 		m := str(v.Event.Payload["delivery_mode"])
 		if m == "steer" {
@@ -117,6 +117,7 @@ func (d *dispatcher) message(a Session, batch []Delivery) (text, override string
 func (d *dispatcher) deliverQueued(id string, retryQuota bool) bool {
 	var batch []Delivery
 	var a Session
+	var g Group
 	var op *operation
 	err := d.do(func() error {
 		if d.busy[id] != nil {
@@ -130,6 +131,10 @@ func (d *dispatcher) deliverQueued(id string, retryQuota bool) bool {
 		if d.stopping[a.GroupID] || a.State == "retired" || a.Transport == "none" || a.BlockedKind == "quota" && !retryQuota {
 			return nil
 		}
+		g, e = d.s.group(a.GroupID)
+		if e != nil {
+			return e
+		}
 		batch, e = d.s.claimBatch(id)
 		if e != nil || len(batch) == 0 {
 			return e
@@ -141,7 +146,8 @@ func (d *dispatcher) deliverQueued(id string, retryQuota bool) bool {
 		report(err)
 		return false
 	}
-	text, override, resume := d.message(a, batch)
+	a.Guidance = g.EffectiveGuidance()
+	text, override, resume := d.message(a, g, batch)
 	hibernated := a.State == "stopped" && a.StopOutcome == "hibernated"
 	resume = resume || hibernated
 	var res rex.Result
@@ -201,6 +207,7 @@ func (d *dispatcher) deliverQueued(id string, retryQuota bool) bool {
 
 func (d *dispatcher) resume(id, prompt string) (any, error) {
 	var a Session
+	var g Group
 	var op *operation
 	queued := false
 	err := d.do(func() error {
@@ -212,7 +219,7 @@ func (d *dispatcher) resume(id, prompt string) (any, error) {
 		if a.State == "retired" {
 			return fail(400, "Session is retired")
 		}
-		g, e := d.s.group(a.GroupID)
+		g, e = d.s.group(a.GroupID)
 		if e != nil {
 			return e
 		}
@@ -257,8 +264,9 @@ func (d *dispatcher) resume(id, prompt string) (any, error) {
 	if err != nil {
 		return nil, d.finishOp(op, func() error { return err })
 	}
+	a.Guidance = g.EffectiveGuidance()
 	if prompt == "" {
-		prompt, _, _ = d.message(a, nil)
+		prompt, _, _ = d.message(a, g, nil)
 	}
 	res, deliveryErr := d.r.Deliver(op.ctx, a, prompt, a.BlockedKind == "quota", true, "", d.peers(a))
 	err = d.finishOp(op, func() error {

@@ -116,6 +116,23 @@ func TestPromptFraming(t *testing.T) {
 	}
 }
 
+func TestLongWakeFraming(t *testing.T) {
+	f := setupTerm(t)
+	const prefix = "[nest] wake: t1 | "
+	text := prefix + strings.Repeat("x", 1024-len(prefix))
+	deliver := func() (Result, error) {
+		return f.Deliver(t.Context(), f.s, text, false, false, "queue", 0)
+	}
+	res, err := deliver()
+	if err != nil || !res.Submitted || !slices.Equal(f.keys, []string{"enter"}) || !slices.Equal(f.inputs, []string{"\x1b[200~" + text + "\x1b[201~"}) {
+		t.Fatalf("%+v %v %v", res, err, f.keys)
+	}
+	f.modes = "{}"
+	if res, err := deliver(); err == nil || !res.Permanent || len(f.inputs) != 1 {
+		t.Fatal("unsafe wake paste", res, err)
+	}
+}
+
 func TestWorkingQueueAndHumanInputGuard(t *testing.T) {
 	f := setupTerm(t)
 	f.s.Mode = "attached"

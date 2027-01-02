@@ -277,7 +277,7 @@ func TestWakeDeltasAndReadCooldown(t *testing.T) {
 	clock := time.Now().Truncate(time.Millisecond)
 	f.stage(clock, nil, nil)
 	batch := f.batch("reader", 1)
-	if text := f.wakeText(0, batch[0].delta); text != "[nest] wake: t1..t3 (+3; authors=a,b; files=3: x, y, z)" {
+	if text := f.wakeText(0, batch[0].delta, ""); text != "[nest] wake: t1..t3 (+3; authors=a,b; files=3: x, y, z)" {
 		t.Fatal(text)
 	}
 	for i, seconds := range []int{30, 60, 120, 240, 240} {
@@ -304,7 +304,7 @@ func TestWakeDeltasAndReadCooldown(t *testing.T) {
 		clock = clock.Add(wait)
 		f.stage(clock, nil, nil)
 		batch = f.batch("reader", 1)
-		if text := f.wakeText(i+3, batch[0].delta); !strings.Contains(text, fmt.Sprintf("+1 since t%d; author=b", i+3)) || len(text) >= 240 {
+		if text := f.wakeText(i+3, batch[0].delta, ""); !strings.Contains(text, fmt.Sprintf("+1 since t%d; author=b", i+3)) || len(text) >= 240 {
 			t.Fatal(text)
 		}
 	}
@@ -336,13 +336,17 @@ func TestWakeUnionAndByteLimit(t *testing.T) {
 		tr := f.publish(id, f.entry(fmt.Sprintf("%d.py", i), "same"))
 		changes = append(changes, wakeTrace{tr.ID, id, workspace.EmptyTreeHash, tr.TreeHash})
 	}
-	if text := f.wakeText(0, changes); text != "[nest] wake: t1..t6 (+6; authors=s0,s1,s2,s3,+2; files=6: 0.py, 1.py, 2.py, +3)" {
+	if text := f.wakeText(0, changes, ""); text != "[nest] wake: t1..t6 (+6; authors=s0,s1,s2,s3,+2; files=6: 0.py, 1.py, 2.py, +3)" {
 		t.Fatal(text)
 	}
 	for i := range changes {
 		changes[i].author += strings.Repeat("a", 46)
 	}
-	if text := f.wakeText(0, changes); len(text) >= 240 || strings.ContainsAny(text, "\r\n") {
+	header := f.wakeText(0, changes, "")
+	if len(header) >= 240 || strings.ContainsAny(header, "\r\n") {
+		t.Fatal(header)
+	}
+	if text := f.wakeText(0, changes, DefaultGuidance); text != header+" | "+DefaultGuidance {
 		t.Fatal(text)
 	}
 }

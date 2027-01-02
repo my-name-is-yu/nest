@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/my-name-is-yu/nest/internal/model"
@@ -91,6 +92,7 @@ func (h Harness) command(s model.Session, e Environment, bin string, resume bool
 	if !recorded && s.Model != "" {
 		args = append(args, mode.Model...)
 	}
+	guidance := strings.Join(strings.Fields(s.Guidance), " ")
 	if e.Kind == "local" {
 		policy := h.PermissionArgs
 		if s.TrustTier == "untrusted" {
@@ -100,6 +102,9 @@ func (h Harness) command(s model.Session, e Environment, bin string, resume bool
 			return nil, nil, errors.New("{{nest_bin}} requires an absolute Nest CLI path without spaces or special characters")
 		}
 		args = append(args, policy...)
+		if !recorded && guidance != "" && len(h.InstructionsArgs) > 0 {
+			args = append(args, h.InstructionsArgs...)
+		}
 	}
 	var warnings []string
 	if !resume && s.Model != "" && !strings.Contains(strings.Join(args, " "), "{{model}}") {
@@ -109,7 +114,11 @@ func (h Harness) command(s model.Session, e Environment, bin string, resume bool
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
-	vars := map[string]string{"nest_bin": bin, "native_id": id, "model": s.Model, "session_id": s.ID, "group_id": s.GroupID, "cwd": cwd, "environment": e.Name, "env_id": e.EnvID}
+	vars := map[string]string{
+		"nest_bin": bin, "native_id": id, "model": s.Model, "session_id": s.ID, "group_id": s.GroupID,
+		"cwd": cwd, "environment": e.Name, "env_id": e.EnvID,
+		"guidance": guidance, "guidance_toml": strconv.Quote(guidance),
+	}
 	for i, a := range args {
 		if !recorded || i >= len(tmpl) {
 			args[i] = placeholder.ReplaceAllStringFunc(a, func(k string) string { return vars[k[2:len(k)-2]] })

@@ -34,9 +34,32 @@ type Group struct {
 	SeedWorkTreeHash string  `json:"seed_work_tree_hash"`
 	Brief            *string `json:"brief"`
 	Authorization    *string `json:"authorization"`
+	Guidance         *string `json:"guidance"`
+	WakeGuidance     *string `json:"wake_guidance"`
 	DefaultEnv       *string `json:"default_env"`
 	UpdatedAt        string  `json:"updated_at"`
 }
+
+const DefaultGuidance = "Optimize for substantive progress on the underlying problem, rather than producing a satisfactory-looking deliverable. Evaluate research opportunities by their expected contribution to the underlying problem, including the value of information gained through experimentation."
+const DefaultWakeObservationPrefix = "Environmental changes are observations, not assignments."
+
+func (g Group) EffectiveGuidance() string {
+	if g.Guidance == nil {
+		return DefaultGuidance
+	}
+	return strings.Join(strings.Fields(*g.Guidance), " ")
+}
+
+func (g Group) EffectiveWakeGuidance() string {
+	if g.WakeGuidance != nil {
+		return strings.Join(strings.Fields(*g.WakeGuidance), " ")
+	}
+	if eg := g.EffectiveGuidance(); eg != "" {
+		return DefaultWakeObservationPrefix + " " + eg
+	}
+	return ""
+}
+
 type apiError struct {
 	code    int
 	msg     string
@@ -88,7 +111,7 @@ func checkSchema(db *sql.DB) (fresh bool, err error) {
 		return false, err
 	}
 	fresh = count == 0 && version == 0 && appID == 0
-	if !fresh && (count == 0 || appID != 0x4e455354 || version != 3) {
+	if !fresh && (count == 0 || appID != 0x4e455354 || version != 4) {
 		return false, errors.New("unrecognized database; use a fresh NEST_HOME")
 	}
 	return fresh, nil
@@ -244,10 +267,10 @@ func collect[T any](db DB, scan func(scanner) (T, error), query string, args ...
 	return out, rows.Err()
 }
 
-const groupSelect = "SELECT id,stopped,session_cap,max_forks,last_trace_id,input_tree_hash,seed_work_tree_hash,brief,authorization,default_env,updated_at FROM groups"
+const groupSelect = "SELECT id,stopped,session_cap,max_forks,last_trace_id,input_tree_hash,seed_work_tree_hash,brief,authorization,guidance,wake_guidance,default_env,updated_at FROM groups"
 
 func scanGroup(r scanner) (g Group, e error) {
-	e = r.Scan(&g.ID, &g.Stopped, &g.SessionCap, &g.MaxForks, &g.LastTraceID, &g.InputTreeHash, &g.SeedWorkTreeHash, &g.Brief, &g.Authorization, &g.DefaultEnv, &g.UpdatedAt)
+	e = r.Scan(&g.ID, &g.Stopped, &g.SessionCap, &g.MaxForks, &g.LastTraceID, &g.InputTreeHash, &g.SeedWorkTreeHash, &g.Brief, &g.Authorization, &g.Guidance, &g.WakeGuidance, &g.DefaultEnv, &g.UpdatedAt)
 	return
 }
 func (s *Store) group(id string) (Group, error) {
@@ -295,6 +318,18 @@ func (s *Store) setGroup(id string, b M) (Group, error) {
 			}
 			patch["authorization"] = nullable(strings.TrimSpace(text))
 		}
+		for _, key := range []string{"guidance", "wake_guidance"} {
+			if v, ok := b[key]; ok {
+				switch text := v.(type) {
+				case nil:
+					patch[key] = nil
+				case string:
+					patch[key] = strings.TrimSpace(text)
+				default:
+					return fail(400, "Expected "+key+" text")
+				}
+			}
+		}
 		raw, e := json.Marshal(patch)
 		if e != nil {
 			return e
@@ -327,7 +362,10 @@ func (s *Store) setGroup(id string, b M) (Group, error) {
 				}
 			}
 		}
-		_, e = t.db.Exec("UPDATE groups SET stopped=?,session_cap=?,max_forks=?,brief=?,authorization=?,default_env=?,input_tree_hash=?,seed_work_tree_hash=?,updated_at=? WHERE id=?", g.Stopped, g.SessionCap, g.MaxForks, g.Brief, g.Authorization, g.DefaultEnv, g.InputTreeHash, g.SeedWorkTreeHash, now(), id)
+		_, e = t.db.Exec(`UPDATE groups SET stopped=?,session_cap=?,max_forks=?,brief=?,authorization=?,
+ guidance=?,wake_guidance=?,default_env=?,input_tree_hash=?,seed_work_tree_hash=?,updated_at=? WHERE id=?`,
+			g.Stopped, g.SessionCap, g.MaxForks, g.Brief, g.Authorization,
+			g.Guidance, g.WakeGuidance, g.DefaultEnv, g.InputTreeHash, g.SeedWorkTreeHash, now(), id)
 		return e
 	})
 	if err != nil {

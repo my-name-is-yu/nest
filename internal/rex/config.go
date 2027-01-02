@@ -54,6 +54,7 @@ type Harness struct {
 	HarnessView
 	PermissionArgs        []string          `json:"permission_args"`
 	UntrustedArgs         []string          `json:"untrusted_args"`
+	InstructionsArgs      []string          `json:"instructions_args"`
 	AllowShared           bool              `json:"allow_shared_cwd_resume_last"`
 	Env                   map[string]string `json:"env"`
 	EmptyPattern          string            `json:"empty_prompt_pattern"`
@@ -167,10 +168,10 @@ func patchHarness(h *Harness, name string, data json.RawMessage) error {
 	}
 	for k, v := range obj {
 		switch key(k) {
-		case "permission_args", "untrusted_args":
+		case "permission_args", "untrusted_args", "instructions_args":
 			var args []*string
 			if json.Unmarshal(v, &args) != nil || args == nil || slices.Contains(args, nil) {
-				return configRule("Use arrays of strings for permission_args and untrusted_args")
+				return configRule("Use an array of strings for " + key(k))
 			}
 		case "env_modes":
 			h.Modes = nil

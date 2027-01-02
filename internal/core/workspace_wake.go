@@ -114,7 +114,7 @@ func (s *Store) wakeTraces(id string) ([]wakeTrace, error) {
  WHERE s.id=? AND `+unseenCondition+" ORDER BY t.id", id)
 }
 
-func (s *Store) wakeText(prev int, rows []wakeTrace) string {
+func (s *Store) wakeText(prev int, rows []wakeTrace, guidance string) string {
 	first, last := rows[0].id, rows[len(rows)-1].id
 	span := fmt.Sprintf("t%d", first)
 	if first != last {
@@ -170,7 +170,11 @@ func (s *Store) wakeText(prev int, rows []wakeTrace) string {
 			text += "; files=unknown"
 		}
 		if len(text) < 239 {
-			return text + ")"
+			text += ")"
+			if guidance != "" {
+				text += " | " + guidance
+			}
+			return text
 		}
 		if j > 0 {
 			j--
