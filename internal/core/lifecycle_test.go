@@ -159,7 +159,11 @@ func TestLifecycleTransitions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if out := f.post("/api/workspace/leave", tok, M{}, 200); out["lifecycle"] != "leaving" || w.member("worker").State != "working" {
+	f.post("/api/groups/g", f.admin, M{"max_forks": 5, "duration": "1h"}, 200)
+	out = f.post("/api/workspace/leave", tok, M{}, 200)
+	remaining, _ := out["time_remaining_seconds"].(float64)
+	if out["lifecycle"] != "leaving" || w.member("worker").State != "working" || out["other_active_peers"] != 1.0 ||
+		out["fork_limit"] != 5.0 || out["forks_remaining"] != 3.0 || remaining < 3540 || remaining > 3600 {
 		t.Fatal(out)
 	}
 	rows, err := w.deliveries("g", "worker", "cancelled", 0, 10)
@@ -236,7 +240,7 @@ func TestActiveTurns(t *testing.T) {
 	f.emit("peer", "still unseen")
 	f.stage(clock, nil, nil)
 	f.batch("worker", 0)
-	if _, err := f.changeLifecycle("worker", "continue"); err != nil {
+	if _, err := f.changeLifecycle("worker", "continue", clock); err != nil {
 		t.Fatal(err)
 	}
 	turn("failed", "Delivery uncertain")
@@ -317,7 +321,7 @@ func TestClaimTurnEligibility(t *testing.T) {
 	}
 	f.stage(clock, nil, nil)
 	batch := f.batch("b", 1)
-	if _, err := f.changeLifecycle("b", "leave"); err != nil {
+	if _, err := f.changeLifecycle("b", "leave", clock); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.finish(batch, "delivered", "", clock); err != nil || f.member("b").Lifecycle != "leaving" {

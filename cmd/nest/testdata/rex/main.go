@@ -151,7 +151,7 @@ func agent() {
 		nest("pull", "t1")
 		write("solution", read(".nest/traces/t1/proof")+" + 2")
 		nest("emit")
-		if result := nest("fork"); !bytes.HasPrefix(result, []byte("forked probe-")) || !bytes.HasSuffix(result, []byte(" (sessions=3/3, forks_remaining=0)\n")) {
+		if result := nest("fork"); string(result) != "forked peer (sessions=3/3, forks_remaining=0)\n" {
 			panic("unexpected fork response: " + string(result))
 		}
 	case strings.HasPrefix(id, "probe-") && strings.HasPrefix(prompt, "[nest session]"):

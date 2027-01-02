@@ -219,7 +219,11 @@ func peerSummary(self string, peers []model.Peer) string {
 		if p.LatestTraceID != nil {
 			latest = ", latest=" + refName(*p.LatestTraceID)
 		}
-		items = append(items, fmt.Sprintf("%s (%s/%s, emits=%d%s, age=%s)", p.ID, p.State, p.Lifecycle, p.EmitSeq, latest, model.CompactDuration(p.AgeSeconds)))
+		if p.State == "retired" {
+			items = append(items, fmt.Sprintf("%s (emits=%d%s)", p.ID, p.EmitSeq, latest))
+		} else {
+			items = append(items, fmt.Sprintf("%s (%s/%s, emits=%d%s, age=%s)", p.ID, p.State, p.Lifecycle, p.EmitSeq, latest, model.CompactDuration(p.AgeSeconds)))
+		}
 	}
 	if len(peers) > 12 {
 		items = append(items, fmt.Sprintf("+%d more", len(peers)-12))
@@ -252,6 +256,7 @@ func (f Flags) history(cmd string, args []string) error {
 		Session          string `json:"session_id"`
 		Population       object
 		Peers            []model.Peer
+		RetiredPeers     []model.Peer `json:"retired_peers"`
 		Total, Cursor    int
 		Latest           int  `json:"latest_trace_id"`
 		Older            int  `json:"unseen_older"`
@@ -277,7 +282,7 @@ func (f Flags) history(cmd string, args []string) error {
 		fmt.Print(" unattended=true")
 	}
 	fmt.Printf(" %s (working=%v idle=%v", sessionCount(p), p["working"], p["idle"])
-	for _, key := range []string{"hibernated", "blocked"} {
+	for _, key := range []string{"retired", "hibernated", "blocked"} {
 		if count, _ := p[key].(float64); count > 0 {
 			fmt.Printf(" %s=%.0f", key, count)
 		}
@@ -299,6 +304,9 @@ func (f Flags) history(cmd string, args []string) error {
 	}
 	fmt.Println()
 	fmt.Println("# peers:", peerSummary(r.Session, r.Peers))
+	if len(r.RetiredPeers) > 0 {
+		fmt.Println("# retired:", peerSummary(r.Session, r.RetiredPeers))
+	}
 	for _, t := range r.Traces {
 		clock := t.Created
 		if len(clock) >= 19 {

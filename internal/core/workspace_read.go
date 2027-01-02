@@ -99,38 +99,47 @@ func (s *Store) stats(from, to, path string, n int) ([]string, error) {
 	return out, nil
 }
 
-func (s *Store) logPopulation(m Session, g Group) (M, []model.Peer, error) {
+func (s *Store) logPopulation(m Session, g Group) (M, []model.Peer, []model.Peer, error) {
 	l := g.configuredLimits()
-	var working, idle, blocked, hibernated, active, waiting int
+	var working, idle, blocked, hibernated, retired, active, waiting int
 	err := s.db.QueryRow(`SELECT count(*) FILTER (WHERE `+activeSession+`),
 		count(*) FILTER (WHERE mode!='passive'),
 		count(*) FILTER (WHERE transport='rex' AND state='working'),
 		count(*) FILTER (WHERE transport='rex' AND state='idle'),
 		count(*) FILTER (WHERE transport='rex' AND state='blocked'),
 		count(*) FILTER (WHERE transport='rex' AND state='stopped' AND stop_outcome='hibernated'),
+		count(*) FILTER (WHERE mode!='passive' AND state='retired'),
 		count(*) FILTER (WHERE transport='rex' AND state NOT IN ('retired','stopped') AND lifecycle='active'),
 		count(*) FILTER (WHERE transport='rex' AND state NOT IN ('retired','stopped') AND lifecycle='waiting')
-		FROM sessions WHERE group_id=?`, m.GroupID).Scan(&l.Active, &l.Registered, &working, &idle, &blocked, &hibernated, &active, &waiting)
+		FROM sessions WHERE group_id=?`, m.GroupID).Scan(&l.Active, &l.Registered, &working, &idle, &blocked, &hibernated, &retired, &active, &waiting)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	population := M{
 		"active_sessions": l.Active, "session_cap": l.SessionCap, "fork_limit": l.ForkLimit, "forks_remaining": l.remaining(),
-		"active": active, "waiting": waiting, "working": working, "idle": idle, "blocked": blocked, "hibernated": hibernated, "other_active": l.Active - working - idle - blocked,
+		"active": active, "waiting": waiting, "working": working, "idle": idle, "blocked": blocked, "hibernated": hibernated, "retired": retired, "other_active": l.Active - working - idle - blocked,
 	}
-	peers, err := collect(s.db, func(r scanner) (p model.Peer, err error) {
+	scanPeer := func(r scanner) (p model.Peer, err error) {
 		err = r.Scan(&p.ID, &p.State, &p.Lifecycle, &p.EmitSeq, &p.LatestTraceID, &p.CreatedAt, &p.AgeSeconds)
 		return
-	}, `SELECT id,CASE WHEN state='stopped' THEN 'hibernated' ELSE state END,
+	}
+	peers, err := collect(s.db, scanPeer, `SELECT id,CASE WHEN state='stopped' THEN 'hibernated' ELSE state END,
 		lifecycle,emit_seq,latest_trace_id,created_at,
 		max(0,cast(unixepoch('subsec')-unixepoch(created_at,'subsec') AS INTEGER))
 		FROM sessions WHERE group_id=? AND id!=? AND mode!='passive'
 		AND (state NOT IN ('stopped','retired') OR (state='stopped' AND stop_outcome='hibernated'))
 		ORDER BY created_at,id`, m.GroupID, m.ID)
-	return population, peers, err
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	retiredPeers, err := collect(s.db, scanPeer, `SELECT id,'retired',lifecycle,emit_seq,latest_trace_id,created_at,
+		max(0,cast(unixepoch('subsec')-unixepoch(created_at,'subsec') AS INTEGER))
+		FROM sessions WHERE group_id=? AND id!=? AND mode!='passive' AND state='retired'
+		ORDER BY updated_at DESC,id`, m.GroupID, m.ID)
+	return population, peers, retiredPeers, err
 }
 
-func (s *Store) workspaceLog(m Session, g Group, b M, population M, peers []model.Peer) (any, error) {
+func (s *Store) workspaceLog(m Session, g Group, b M, population M, peers, retiredPeers []model.Peer) (any, error) {
 	limit, err := resultLimit(b["limit"], 20, 200)
 	if err != nil {
 		return nil, err
@@ -173,7 +182,7 @@ func (s *Store) workspaceLog(m Session, g Group, b M, population M, peers []mode
 	if err != nil {
 		return nil, err
 	}
-	result := M{"group": g.ID, "session_id": m.ID, "population": population, "peers": peers,
+	result := M{"group": g.ID, "session_id": m.ID, "population": population, "peers": peers, "retired_peers": retiredPeers,
 		"lifecycle": m.Lifecycle, "unattended": g.Unattended, "deadline_at": g.DeadlineAt,
 		"total": total, "latest_trace_id": g.LastTraceID, "traces": rows, "showing": len(rows)}
 	if g.DeadlineAt != nil {

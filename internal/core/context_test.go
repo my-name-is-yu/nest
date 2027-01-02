@@ -387,7 +387,7 @@ func TestWorkspacePromptPhysics(t *testing.T) {
 		"local":  "workspace process sharing host compute",
 	} {
 		got := workspacePrompt("nest", kind, groupLimits{ForkLimit: 24, Remaining: 23}, nil)
-		want := "Workspace: $NEST_INPUT_DIR (read-only, empty), $NEST_WORK_DIR (private). Tools: nest log, search, show <ref>[:<path>], diff [A [B]], pull t<ID>, checkout [--force] <ref> [path...], emit, wait, continue, leave, fork, help. Each fork starts a new active peer from the clean initial workspace and runs concurrently in a separate " + resource + " (no private prompt; published traces are shared via log/show/checkout). Active sessions continue across turns; 'nest wait' pauses turns until unseen peer emits arrive (waking to active), and 'nest leave' closes this session and releases its slot."
+		want := "Workspace: $NEST_INPUT_DIR (read-only, empty), $NEST_WORK_DIR (private). Tools: nest log, search, show <ref>[:<path>], diff [A [B]], pull t<ID>, checkout [--force] <ref> [path...], emit, wait, continue, leave, fork, help. Each fork starts an independent active peer (equal authority; no parent-child hierarchy) from the clean initial workspace and runs in a separate " + resource + " (no private prompt; published traces are shared via log/show/checkout). The research environment persists independently of individual sessions: active sessions continue across turns, 'nest wait' pauses turns until unseen peer emits arrive (waking to active), and 'nest leave' terminates only your own session and releases its slot while published traces remain available to current and future peers."
 		if got != want {
 			t.Errorf("%s: %s", kind, got)
 		}

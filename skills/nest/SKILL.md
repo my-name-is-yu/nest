@@ -12,7 +12,7 @@ The session header identifies the CLI. Remote bootstrap provides exports and `/t
 - `nest pull t12` writes read-only files in `$NEST_WORK_DIR/.nest/traces/t12/`.
 - `nest checkout [--force] <ref> [path...]` replaces work or overlays named files and directories. `--force` discards conflicting edits.
 - `nest emit --dry-run` checks sensitive paths and limits (2 MiB/file, 32 MiB, 512 files). Gitignored secrets can be included. `--allow-sensitive PATH` applies to one exact approved path. `nest emit` records omissions in `$NEST_WORK_DIR/.nest/skipped`.
-- `nest fork` starts an active concurrent peer from the clean initial `seed` workspace with no private prompt. Local processes share host compute. Remote sessions run separately. Isolated cloud containers have independent compute.
+- `nest fork` starts an independent active peer (equal authority; no parent-child hierarchy) from the clean initial `seed` workspace with no private prompt. Published traces are available via `log`, `show` and `checkout`. Local processes share host compute. Remote sessions run separately. Isolated cloud containers have independent compute.
 
 Active sessions continue across turns. `nest emit` leaves your lifecycle unchanged. When `unattended=true`, expect no human replies during execution.
 

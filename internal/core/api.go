@@ -181,7 +181,7 @@ func (h *server) route(r *http.Request) (any, error) {
 			var result M
 			err := h.do(func() error {
 				var e error
-				result, e = h.s.changeLifecycle(id, op)
+				result, e = h.s.changeLifecycle(id, op, h.clock())
 				return e
 			})
 			if err == nil && op != "wait" {

@@ -205,7 +205,7 @@ func (s *Store) workspace(op, id string, body M) (any, error) {
 	var member Session
 	var group Group
 	var population M
-	var peers []model.Peer
+	var peers, retiredPeers []model.Peer
 	err := s.tx(func(t *Store) error {
 		var err error
 		member, err = t.session(id)
@@ -214,7 +214,7 @@ func (s *Store) workspace(op, id string, body M) (any, error) {
 		}
 		group, err = t.group(member.GroupID)
 		if err == nil && op == "log" {
-			population, peers, err = t.logPopulation(member, group)
+			population, peers, retiredPeers, err = t.logPopulation(member, group)
 		}
 		return err
 	})
@@ -260,7 +260,7 @@ func (s *Store) workspace(op, id string, body M) (any, error) {
 	case "show":
 		return s.workspaceShow(member, group, body)
 	case "log":
-		return s.workspaceLog(member, group, body, population, peers)
+		return s.workspaceLog(member, group, body, population, peers, retiredPeers)
 	case "search":
 		return s.workspaceSearch(member, group, body)
 	case "diff", "tree":

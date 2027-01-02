@@ -38,7 +38,7 @@ func (d *dispatcher) fork(id string) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	return M{"child_id": result["session"].(Session).ID, "limits": result["limits"]}, nil
+	return M{"forked": true, "limits": result["limits"]}, nil
 }
 
 var safeCommand = regexp.MustCompile("^[a-zA-Z0-9_./-]+$")
@@ -220,6 +220,7 @@ func (d *dispatcher) spawn(b M, caller *Session) (M, error) {
 	}
 	var a Session
 	var launchLimits groupLimits
+	var totalTraces, retiredCount int
 	var tok string
 	e = d.do(func() error {
 		if d.busy[id] != op {
@@ -258,6 +259,13 @@ func (d *dispatcher) spawn(b M, caller *Session) (M, error) {
 			}
 			d.schedule()
 			launchLimits, err = d.limits(g, nil)
+			if err != nil {
+				return err
+			}
+			if err = d.s.db.QueryRow("SELECT count(*) FROM traces WHERE group_id=? AND id<=?", group, g.LastTraceID).Scan(&totalTraces); err != nil {
+				return err
+			}
+			err = d.s.db.QueryRow("SELECT count(*) FROM sessions WHERE group_id=? AND id<>? AND mode!='passive' AND state='retired'", group, id).Scan(&retiredCount)
 		}
 		return err
 	})
@@ -272,7 +280,14 @@ func (d *dispatcher) spawn(b M, caller *Session) (M, error) {
 	if a.Environment != "local" {
 		header += " env=" + a.Environment
 	}
-	header += " lifecycle=" + a.Lifecycle + " " + launchLimits.summary() + g.timing(d.clock())
+	header += " lifecycle=" + a.Lifecycle + " " + launchLimits.summary()
+	if totalTraces > 0 {
+		header += fmt.Sprintf(" traces=%d latest=t%d", totalTraces, g.LastTraceID)
+	}
+	if retiredCount > 0 {
+		header += fmt.Sprintf(" retired=%d", retiredCount)
+	}
+	header += g.timing(d.clock())
 	if g.Unattended {
 		header += " (no human replies during execution)"
 	}
@@ -404,7 +419,7 @@ func workspacePrompt(cmd, envKind string, limits groupLimits, input []workspace.
 	}
 	prompt += ", help."
 	if compute != "" {
-		prompt += " Each fork starts a new active peer from the clean initial workspace and runs concurrently in " + compute + " (no private prompt; published traces are shared via log/show/checkout)."
+		prompt += " Each fork starts an independent active peer (equal authority; no parent-child hierarchy) from the clean initial workspace and runs in " + compute + " (no private prompt; published traces are shared via log/show/checkout)."
 	}
-	return prompt + " Active sessions continue across turns; 'nest wait' pauses turns until unseen peer emits arrive (waking to active), and 'nest leave' closes this session and releases its slot."
+	return prompt + " The research environment persists independently of individual sessions: active sessions continue across turns, 'nest wait' pauses turns until unseen peer emits arrive (waking to active), and 'nest leave' terminates only your own session and releases its slot while published traces remain available to current and future peers."
 }

@@ -772,7 +772,7 @@ func TestLifecycleCLI(t *testing.T) {
 	if out := f.run("--as", "worker", "continue", "--json"); out != "{\"lifecycle\":\"active\",\"session_id\":\"worker\"}\n" {
 		t.Fatal(out)
 	}
-	if out := f.run("--as", "worker", "leave", "--json"); out != "{\"lifecycle\":\"leaving\",\"session_id\":\"worker\"}\n" {
+	if out := f.run("--as", "worker", "leave", "--json"); out != "{\"fork_limit\":0,\"forks_remaining\":0,\"lifecycle\":\"leaving\",\"other_active_peers\":0,\"session_id\":\"worker\"}\n" {
 		t.Fatal(out)
 	}
 }

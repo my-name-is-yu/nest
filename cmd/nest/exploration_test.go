@@ -122,7 +122,7 @@ func TestGroupLaunchAndPeerVisibility(t *testing.T) {
 	}
 	run("spawn", "--group", "g", "--id", "parent", "--harness", "probe", "--prompt", "private-note")
 	const scope = " | Shared objective: study | Operator authorization: scope A only | Guidance: test assumptions | Workspace:"
-	if p := prompt("parent"); !strings.Contains(p, scope) || !strings.Contains(p, "sessions=1/12 forks_remaining=23") || !strings.Contains(p, "sharing host compute") || !strings.Contains(p, "Active sessions continue across turns") {
+	if p := prompt("parent"); !strings.Contains(p, scope) || !strings.Contains(p, "sessions=1/12 forks_remaining=23 cli=") || !strings.Contains(p, "sharing host compute") || !strings.Contains(p, "The research environment persists independently of individual sessions") {
 		t.Fatal(p)
 	}
 	work := filepath.Join(f.home, "workspaces", "g", "parent", "work")
@@ -139,7 +139,7 @@ func TestGroupLaunchAndPeerVisibility(t *testing.T) {
 	if out := parent("log"); out != "# group=g lifecycle=active sessions=1/12 (working=1 idle=0) forks_remaining=23 total=0 latest=none showing=0\n# peers: none (only self=parent)\n" {
 		t.Fatal(out)
 	}
-	if out := parent("log", "--json"); !strings.Contains(out, `"peers":[]`) || !strings.Contains(out, `"forks_remaining":23`) {
+	if out := parent("log", "--json"); !strings.Contains(out, `"peers":[]`) || !strings.Contains(out, `"retired_peers":[]`) || !strings.Contains(out, `"forks_remaining":23`) {
 		t.Fatal(out)
 	}
 	if out := f.fail("--as", "parent", "ls"); !strings.Contains(out, "403") {
@@ -152,14 +152,20 @@ func TestGroupLaunchAndPeerVisibility(t *testing.T) {
 	}
 	mustWrite(t, filepath.Join(work, "file"), "one")
 	parent("emit")
+	var log struct {
+		Population map[string]any
+		Peers      []map[string]any
+	}
 	fork := func(suffix string) string {
 		t.Helper()
-		out := parent("fork")
-		child, _, ok := strings.Cut(strings.TrimPrefix(out, "forked "), " ")
-		if !ok || !strings.HasPrefix(child, "probe-") || out != "forked "+child+" "+suffix+"\n" {
+		if out := parent("fork"); out != "forked peer "+suffix+"\n" {
 			t.Fatal(out)
 		}
-		return child
+		raw := parent("log", "--json")
+		if err := json.Unmarshal([]byte(raw), &log); err != nil || len(log.Peers) != 1 {
+			t.Fatal(raw, err)
+		}
+		return log.Peers[0]["id"].(string)
 	}
 	child := fork("(sessions=2/12, forks_remaining=22)")
 	for _, id := range []string{"parent", child} {
@@ -168,22 +174,17 @@ func TestGroupLaunchAndPeerVisibility(t *testing.T) {
 			t.Fatalf("%s: missing launch instructions (%v)", id, err)
 		}
 	}
-	if p := prompt(child); !strings.Contains(p, scope) || !strings.Contains(p, "sessions=2/12 forks_remaining=22") || strings.Contains(p, "private-note") {
+	if p := prompt(child); !strings.Contains(p, scope) || !strings.Contains(p, "sessions=2/12 forks_remaining=22 traces=1 latest=t1 cli=") || strings.Contains(p, "private-note") {
 		t.Fatal(p)
 	}
 	if out := parent("log"); !strings.HasPrefix(out, "# group=g lifecycle=active sessions=2/12 (working=2 idle=0) forks_remaining=22 total=1 latest=t1 showing=1 (t1..t1)\n# peers: "+child+" (working/active, emits=0, age=") {
 		t.Fatal(out)
 	}
-	var log struct {
-		Population map[string]any
-		Peers      []map[string]any
-	}
-	raw := parent("log", "--json")
-	if err := json.Unmarshal([]byte(raw), &log); err != nil || len(log.Peers) != 1 || log.Population["active_sessions"] != 2.0 || log.Population["forks_remaining"] != 22.0 {
-		t.Fatal(raw, err)
+	if log.Population["active_sessions"] != 2.0 || log.Population["forks_remaining"] != 22.0 {
+		t.Fatal(log.Population)
 	}
 	p := log.Peers[0]
-	if _, found := p["origin"]; found || len(p) != 7 || p["lifecycle"] != "active" || p["id"] != child || p["state"] != "working" || p["emit_seq"] != 0.0 || p["latest_trace_id"] != nil || p["age_seconds"] == nil || p["created_at"] == nil {
+	if _, found := p["origin"]; found || len(p) != 7 || p["lifecycle"] != "active" || !strings.HasPrefix(child, "probe-") || p["state"] != "working" || p["emit_seq"] != 0.0 || p["latest_trace_id"] != nil || p["age_seconds"] == nil || p["created_at"] == nil {
 		t.Fatal(p)
 	}
 	out = run("group", "set", "g", "--authorization", "", "--guidance", "", "--wake-guidance", "",
@@ -192,9 +193,13 @@ func TestGroupLaunchAndPeerVisibility(t *testing.T) {
 		t.Fatal(out)
 	}
 	mustWrite(t, filepath.Join(work, "file"), "two")
-	next := fork("(sessions=3, forks_remaining=unlimited)")
-	if p := prompt(next); strings.Contains(p, "Operator authorization") || strings.Contains(p, "Guidance:") || !strings.Contains(p, "sessions=3 forks_remaining=unlimited") {
+	run("retire", child)
+	next := fork("(sessions=2, forks_remaining=unlimited)")
+	if p := prompt(next); strings.Contains(p, "Operator authorization") || strings.Contains(p, "Guidance:") || !strings.Contains(p, "sessions=2 forks_remaining=unlimited traces=1 latest=t1 retired=1 cli=") {
 		t.Fatal(p)
+	}
+	if out := parent("log"); !strings.Contains(out, "(working=2 idle=0 retired=1)") || !strings.Contains(out, "\n# retired: "+child+" (emits=0)\nt1 ") {
+		t.Fatal(out)
 	}
 	run("group", "set", "g", "--max-forks", "0")
 	for _, id := range []string{"cleared", "unset"} {
@@ -240,18 +245,9 @@ func TestForkCleanWorkspace(t *testing.T) {
 
 	var result map[string]any
 	raw := worker("parent", "fork", "--json")
-	if err := json.Unmarshal([]byte(raw), &result); err != nil || len(result) != 2 || result["limits"] == nil {
+	if err := json.Unmarshal([]byte(raw), &result); err != nil || len(result) != 2 || result["forked"] != true || result["limits"] == nil {
 		t.Fatal(raw, err)
 	}
-	child, ok := result["child_id"].(string)
-	if !ok || child == "" {
-		t.Fatal(raw)
-	}
-	files, err := os.ReadDir(work(child))
-	if err != nil || len(files) != 2 || files[0].Name() != ".nest" || files[1].Name() != "starter" {
-		t.Fatalf("initial workspace: %v %v", files, err)
-	}
-	requireFile(t, filepath.Join(work(child), "starter"), "initial")
 	var dag struct {
 		Sessions []map[string]any
 		Accesses []map[string]any
@@ -259,6 +255,20 @@ func TestForkCleanWorkspace(t *testing.T) {
 	if err := json.Unmarshal([]byte(run("dag", "--group", "g", "--include-accesses", "--json")), &dag); err != nil {
 		t.Fatal(err)
 	}
+	var child string
+	for _, row := range dag.Sessions {
+		if row["created_by"] == "parent" {
+			child = row["id"].(string)
+		}
+	}
+	if child == "" {
+		t.Fatal(dag.Sessions)
+	}
+	files, err := os.ReadDir(work(child))
+	if err != nil || len(files) != 2 || files[0].Name() != ".nest" || files[1].Name() != "starter" {
+		t.Fatalf("initial workspace: %v %v", files, err)
+	}
+	requireFile(t, filepath.Join(work(child), "starter"), "initial")
 	for _, access := range dag.Accesses {
 		if access["session_id"] == child {
 			t.Fatalf("unexpected access at launch: %v", access)
@@ -278,7 +288,7 @@ func TestForkCleanWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := strings.NewReplacer("id=parent", "id="+child, "--as parent", "--as "+child, "sessions=1 ", "sessions=2 ").Replace(string(parentPrompt))
+	want := strings.NewReplacer("id=parent", "id="+child, "--as parent", "--as "+child, "sessions=1 forks_remaining=unlimited", "sessions=2 forks_remaining=unlimited traces=1 latest=t1").Replace(string(parentPrompt))
 	if strings.Contains(want, "origin=") || !strings.Contains(want, "Shared objective: study | Operator authorization: scope A") {
 		t.Fatal(want)
 	}
@@ -358,7 +368,7 @@ func TestSessionLifecycle(t *testing.T) {
 	requireFile(t, file("wait"), "lifecycle=waiting (other_active_peers=1, unseen_traces=0)\n")
 	run("resume", "alice", "--prompt", "publish")
 	await("closed")
-	requireFile(t, file("leave"), "lifecycle=leaving (session will close when this turn ends)\n")
+	requireFile(t, file("leave"), "lifecycle=leaving (other_active_peers=1, forks_remaining=1, time_remaining=59m; session will close when this turn ends)\n")
 	raw, err := os.ReadFile(file("log"))
 	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
 	const continuation = "[nest] lifecycle=active sessions=2/3 forks_remaining=1 time_remaining=59m unattended=true unseen_traces=0"

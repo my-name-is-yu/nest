@@ -52,7 +52,7 @@ Replace $NEST_WORK_DIR with T or overlay only the named files and directories. P
 	"init": "nest init\nPrepare $NEST_INPUT_DIR and seed an empty $NEST_WORK_DIR. Keep the directories separate. A populated input must belong to this session. Local metadata lives under $NEST_WORK_DIR/.nest/.",
 	"emit": "nest emit [--dry-run] [--allow-sensitive PATH]...\nPublish $NEST_WORK_DIR. Defaults: 2 MiB/file, 32 MiB, 512 files. Check .nest/skipped for all omissions. Review sensitive paths with --dry-run before allowing exact names.",
 	"pull": "nest pull t<ID>\nRead a snapshot under $NEST_WORK_DIR/.nest/traces/t<ID>/. Files are read-only. Inspect before copying into your work. Remove the directory with rm -rf when finished.",
-	"fork": "nest fork\nStart a concurrent peer from the clean initial seed workspace. Local edits and published traces are not copied. The peer receives the shared objective and any group authorization with no private prompt. Local processes share host compute, remote sessions run separately and isolated cloud containers have independent compute. Availability depends on group limits.",
+	"fork": "nest fork\nStart an independent active peer (equal authority; no parent-child hierarchy) from the clean initial seed workspace. Local edits are not copied; published traces are available via log, show and checkout. The peer receives the shared objective and any group authorization with no private prompt. Local processes share host compute, remote sessions run separately and isolated cloud containers have independent compute. Availability depends on group limits.",
 }
 
 var adminCards = map[string]string{

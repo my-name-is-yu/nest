@@ -8,7 +8,7 @@ import (
 func (f *wsFixture) wait(ids ...string) {
 	f.t.Helper()
 	for _, id := range ids {
-		if _, err := f.changeLifecycle(id, "wait"); err != nil {
+		if _, err := f.changeLifecycle(id, "wait", time.Now()); err != nil {
 			f.t.Fatal(err)
 		}
 	}

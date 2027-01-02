@@ -109,7 +109,7 @@ func (s *Store) unseenCount(id string) (int, error) {
 	return n, err
 }
 
-func (s *Store) changeLifecycle(id, op string) (M, error) {
+func (s *Store) changeLifecycle(id, op string, clock time.Time) (M, error) {
 	result := M{"session_id": id}
 	err := s.tx(func(t *Store) error {
 		a, err := t.session(id)
@@ -134,6 +134,13 @@ func (s *Store) changeLifecycle(id, op string) (M, error) {
 		payload := M{"session_id": id, "from": a.Lifecycle}
 		at := now()
 		var next string
+		var peers int
+		if op == "wait" || op == "leave" {
+			if err := t.db.QueryRow("SELECT count(*) FROM sessions WHERE group_id=? AND id<>? AND "+activeSession, g.ID, id).Scan(&peers); err != nil {
+				return err
+			}
+			result["other_active_peers"] = peers
+		}
 		switch op {
 		case "wait":
 			next = "waiting"
@@ -141,12 +148,8 @@ func (s *Store) changeLifecycle(id, op string) (M, error) {
 			if err != nil {
 				return err
 			}
-			var peers int
-			if err := t.db.QueryRow("SELECT count(*) FROM sessions WHERE group_id=? AND id<>? AND "+activeSession, g.ID, id).Scan(&peers); err != nil {
-				return err
-			}
 			a.WakeCursorTraceID = max(a.WakeCursorTraceID, g.LastTraceID)
-			result["other_active_peers"], result["unseen_traces"] = peers, unseen
+			result["unseen_traces"] = unseen
 			payload["other_active_peers"], payload["unseen_traces"], payload["wake_cursor_trace_id"] = peers, unseen, a.WakeCursorTraceID
 			if _, err = t.db.Exec(`UPDATE deliveries SET status='cancelled',last_error='session entered waiting'
  WHERE target_session=? AND status='pending' AND EXISTS (SELECT 1 FROM events WHERE seq=deliveries.event_seq AND type='workspace.continue')`, id); err != nil {
@@ -156,6 +159,14 @@ func (s *Store) changeLifecycle(id, op string) (M, error) {
 			next = "active"
 		case "leave":
 			next = "leaving"
+			limits := g.configuredLimits()
+			if err := t.db.QueryRow("SELECT count(*) FROM sessions WHERE group_id=? AND mode!='passive'", g.ID).Scan(&limits.Registered); err != nil {
+				return err
+			}
+			result["fork_limit"], result["forks_remaining"] = limits.ForkLimit, limits.remaining()
+			if g.DeadlineAt != nil {
+				result["time_remaining_seconds"] = int(g.remaining(clock) / time.Second)
+			}
 			if _, err = t.db.Exec("UPDATE deliveries SET status='cancelled',last_error='session leaving' WHERE target_session=? AND status IN ('pending','held')", id); err != nil {
 				return err
 			}

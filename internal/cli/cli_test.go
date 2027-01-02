@@ -183,15 +183,17 @@ func TestLogPeerSummary(t *testing.T) {
 		}
 	}
 	peers := make([]object, 14)
+	retired := make([]object, 14)
 	for i := range peers {
 		peers[i] = object{"id": "peer", "state": "idle", "lifecycle": "waiting", "emit_seq": 1, "latest_trace_id": 7, "age_seconds": 7380}
+		retired[i] = object{"id": "past", "state": "retired", "emit_seq": 2, "latest_trace_id": 5}
 	}
-	out := historyOutput(t, object{"group": "g", "lifecycle": "active", "time_remaining_seconds": 5400, "unattended": true, "peers": peers, "population": object{
+	out := historyOutput(t, object{"group": "g", "lifecycle": "active", "time_remaining_seconds": 5400, "unattended": true, "peers": peers, "retired_peers": retired, "population": object{
 		"active_sessions": 14, "session_cap": "unlimited", "fork_limit": 0, "forks_remaining": 0,
-		"working": 1, "idle": 12, "hibernated": 1, "blocked": 1,
+		"working": 1, "idle": 12, "retired": 14, "hibernated": 1, "blocked": 1,
 	}}, "log")
 	const peer = "peer (idle/waiting, emits=1, latest=t7, age=2h3m), "
-	if out != "# group=g lifecycle=active time_remaining=1h30m unattended=true sessions=14 (working=1 idle=12 hibernated=1 blocked=1) total=0 latest=none showing=0\n# peers: "+strings.Repeat(peer, 12)+"+2 more\n" {
+	if out != "# group=g lifecycle=active time_remaining=1h30m unattended=true sessions=14 (working=1 idle=12 retired=14 hibernated=1 blocked=1) total=0 latest=none showing=0\n# peers: "+strings.Repeat(peer, 12)+"+2 more\n# retired: "+strings.Repeat("past (emits=2, latest=t5), ", 12)+"+2 more\n" {
 		t.Fatal(out)
 	}
 }

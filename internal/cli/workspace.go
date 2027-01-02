@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/my-name-is-yu/nest/internal/model"
 	"github.com/my-name-is-yu/nest/internal/workspace"
 )
 
@@ -506,10 +507,17 @@ func (f Flags) action(cmd string, args []string) error {
 		fmt.Println("lifecycle=active")
 		return nil
 	case "leave":
-		fmt.Println("lifecycle=leaving (session will close when this turn ends)")
+		fmt.Printf("lifecycle=leaving (other_active_peers=%s", limitText(out["other_active_peers"]))
+		if out["fork_limit"] != 0.0 {
+			fmt.Print(", forks_remaining=" + limitText(out["forks_remaining"]))
+		}
+		if n, ok := out["time_remaining_seconds"].(float64); ok {
+			fmt.Print(", time_remaining=" + model.CompactDuration(int(n)))
+		}
+		fmt.Println("; session will close when this turn ends)")
 		return nil
 	}
-	fmt.Printf("forked %s", out["child_id"])
+	fmt.Print("forked peer")
 	if limits, ok := out["limits"].(object); ok {
 		fmt.Printf(" (%s, forks_remaining=%s)", sessionCount(limits), limitText(limits["forks_remaining"]))
 	}
