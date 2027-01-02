@@ -23,7 +23,7 @@ Use an operator shell with a private `NEST_HOME`. Nest requires SQLite `user_ver
 
 `nest group set G --guidance TEXT` overrides the built-in startup and fork guidance below. Local Codex and Claude also receive this guidance as developer or system instructions when Nest builds the command.
 
-> Optimize for substantive progress on the underlying problem, rather than producing a satisfactory-looking deliverable. Evaluate research opportunities by their expected contribution to the underlying problem, including the value of information gained through experimentation.
+> Optimize for substantive progress on the underlying problem, prioritizing its highest-leverage unsolved bottlenecks over easy-to-verify peripheral refinements, rather than producing a satisfactory-looking deliverable. Evaluate research opportunities by their expected contribution to the underlying problem, including the value of information gained through experimentation.
 
 By default, wakes append “Environmental changes are observations, not assignments.” followed by the effective startup guidance. `--wake-guidance TEXT` replaces that entire suffix. `--wake-guidance ""` leaves only the change summary. `--guidance ""` disables startup guidance and the default wake suffix, preserving any explicit wake override. Omitted flags keep their values. Send JSON `null` for `guidance` or `wake_guidance` in the group API to restore its default.
 

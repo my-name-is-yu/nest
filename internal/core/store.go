@@ -40,7 +40,7 @@ type Group struct {
 	UpdatedAt        string  `json:"updated_at"`
 }
 
-const DefaultGuidance = "Optimize for substantive progress on the underlying problem, rather than producing a satisfactory-looking deliverable. Evaluate research opportunities by their expected contribution to the underlying problem, including the value of information gained through experimentation."
+const DefaultGuidance = "Optimize for substantive progress on the underlying problem, prioritizing its highest-leverage unsolved bottlenecks over easy-to-verify peripheral refinements, rather than producing a satisfactory-looking deliverable. Evaluate research opportunities by their expected contribution to the underlying problem, including the value of information gained through experimentation."
 const DefaultWakeObservationPrefix = "Environmental changes are observations, not assignments."
 
 func (g Group) EffectiveGuidance() string {
