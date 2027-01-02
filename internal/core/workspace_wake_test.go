@@ -5,6 +5,15 @@ import (
 	"time"
 )
 
+func (f *wsFixture) wait(ids ...string) {
+	f.t.Helper()
+	for _, id := range ids {
+		if _, err := f.changeLifecycle(id, "wait"); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+}
+
 func (f *wsFixture) stage(clock time.Time, busy map[string]bool, counts map[string]int) time.Duration {
 	f.t.Helper()
 	delay, err := f.stageWakes(busy, counts, clock)
@@ -15,7 +24,7 @@ func (f *wsFixture) stage(clock time.Time, busy map[string]bool, counts map[stri
 }
 func (f *wsFixture) batch(id string, n int) []Delivery {
 	f.t.Helper()
-	b, err := f.claimBatch(id)
+	b, err := f.claimBatch(id, time.Now())
 	if err != nil || len(b) != n {
 		f.t.Fatalf("%s expected %d got %v, err=%v", id, n, b, err)
 	}
@@ -24,6 +33,7 @@ func (f *wsFixture) batch(id string, n int) []Delivery {
 
 func TestWorkspaceDeferredWake(t *testing.T) {
 	f := newWorkspace(t, "a", "reader")
+	f.wait("reader")
 	f.state("reader", "idle")
 	f.emit("a", "change")
 	f.stage(time.Now(), nil, nil)
@@ -51,6 +61,7 @@ func TestWorkspaceDeferredWake(t *testing.T) {
 
 func TestWorkspaceWakeTurns(t *testing.T) {
 	f := newWorkspace(t, "a", "b")
+	f.wait("b")
 	clock := time.Now().Truncate(time.Millisecond)
 	if _, err := f.update("b", M{"state": "stopped", "stop_outcome": "hibernated"}, "b"); err != nil {
 		t.Fatal(err)
@@ -65,7 +76,7 @@ func TestWorkspaceWakeTurns(t *testing.T) {
 	if err := f.finish(batch, "delivered", "", clock); err != nil {
 		t.Fatal(err)
 	}
-	if m := f.member("b"); m.WakeCursorTraceID != 1 || m.LastWakeAt != int(clock.UnixMilli()) {
+	if m := f.member("b"); m.Lifecycle != "active" || m.WakeCursorTraceID != 1 || m.LastWakeAt != int(clock.UnixMilli()) {
 		t.Fatal(m)
 	}
 	f.state("b", "working")
@@ -87,6 +98,7 @@ func TestWorkspaceWakeTurns(t *testing.T) {
 		t.Fatal(m)
 	}
 	for i, wait := range []time.Duration{60 * time.Second, 180 * time.Second, 300 * time.Second, 600 * time.Second, 600 * time.Second} {
+		f.wait("b")
 		f.emit("a", string(rune('A'+i)))
 		if got := f.stage(clock, nil, nil); got != wait {
 			t.Fatal(got)
@@ -99,6 +111,7 @@ func TestWorkspaceWakeTurns(t *testing.T) {
 		f.state("b", "working")
 		f.state("b", "idle")
 	}
+	f.wait("b")
 	f.emit("a", "last")
 	f.stage(clock.Add(time.Hour), nil, nil)
 	f.batch("b", 1)
@@ -112,6 +125,7 @@ func TestWorkspaceWakeBudget(t *testing.T) {
 	f := newWorkspace(t, "a", "b", "c", "d")
 	f.add("x", "other")
 	f.add("y", "other")
+	f.wait("a", "b", "c", "d", "x", "y")
 	f.emit("a", "one")
 	f.emit("y", "two")
 	for _, id := range []string{"a", "b", "c", "d", "x", "y"} {
@@ -120,6 +134,7 @@ func TestWorkspaceWakeBudget(t *testing.T) {
 	if f.add("late", "g").WakeCursorTraceID != 1 {
 		t.Fatal("stale cursor")
 	}
+	f.wait("late")
 	f.state("late", "idle")
 	if _, err := f.db.Exec("UPDATE sessions SET last_wake_at=100 WHERE id='b'"); err != nil {
 		t.Fatal(err)
@@ -164,6 +179,7 @@ func TestWakeTurnBeforeAcknowledgement(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newWorkspace(t, "a", "reader")
+			f.wait("reader")
 			f.state("reader", "idle")
 			f.emit("a", "change")
 			f.stage(time.Now(), nil, nil)
@@ -195,6 +211,7 @@ func TestWakeTurnBeforeAcknowledgement(t *testing.T) {
 
 func TestWakeTracksLatestUnseenPeerAtStageAndClaim(t *testing.T) {
 	f := newWorkspace(t, "peer", "reader")
+	f.wait("reader")
 	clock := time.Now()
 	f.emit("peer", "one")
 	f.emit("peer", "two")

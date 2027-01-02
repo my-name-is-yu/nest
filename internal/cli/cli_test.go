@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/my-name-is-yu/nest/internal/model"
 	"github.com/my-name-is-yu/nest/internal/workspace"
 )
 
@@ -25,11 +26,13 @@ func TestGlobalOptions(t *testing.T) {
 	}
 }
 
-func TestForkRejectsArguments(t *testing.T) {
-	for _, args := range [][]string{{"t1"}, {"seed"}, {"self"}, {"--clean"}, {"--prompt", "x"}, {"--"}, {"t1", "t2"}, {"--help", "t1"}} {
-		err := dispatch(append([]string{"--token", "scoped", "fork"}, args...), nil)
-		if err == nil || err.Error() != "usage: nest fork" {
-			t.Errorf("fork %q: %v", args, err)
+func TestWorkerActionsRejectArguments(t *testing.T) {
+	for _, cmd := range []string{"fork", "wait", "continue", "leave"} {
+		for _, args := range [][]string{{"t1"}, {"seed"}, {"self"}, {"--clean"}, {"--prompt", "x"}, {"--"}, {"t1", "t2"}, {"--help", "t1"}} {
+			err := dispatch(append([]string{"--token", "scoped", cmd}, args...), nil)
+			if err == nil || err.Error() != "usage: nest "+cmd {
+				t.Errorf("%s %q: %v", cmd, args, err)
+			}
 		}
 	}
 }
@@ -175,20 +178,20 @@ func TestSearchEmptySummary(t *testing.T) {
 
 func TestLogPeerSummary(t *testing.T) {
 	for seconds, want := range map[int]string{0: "0s", 59: "59s", 60: "1m", 3599: "59m", 3600: "1h0m", 7380: "2h3m"} {
-		if got := compactAge(seconds); got != want {
+		if got := model.CompactDuration(seconds); got != want {
 			t.Errorf("%d: %s", seconds, got)
 		}
 	}
 	peers := make([]object, 14)
 	for i := range peers {
-		peers[i] = object{"id": "peer", "state": "idle", "emit_seq": 1, "latest_trace_id": 7, "age_seconds": 7380}
+		peers[i] = object{"id": "peer", "state": "idle", "lifecycle": "waiting", "emit_seq": 1, "latest_trace_id": 7, "age_seconds": 7380}
 	}
-	out := historyOutput(t, object{"group": "g", "peers": peers, "population": object{
+	out := historyOutput(t, object{"group": "g", "lifecycle": "active", "time_remaining_seconds": 5400, "unattended": true, "peers": peers, "population": object{
 		"active_sessions": 14, "session_cap": "unlimited", "fork_limit": 0, "forks_remaining": 0,
 		"working": 1, "idle": 12, "hibernated": 1, "blocked": 1,
 	}}, "log")
-	const peer = "peer (idle, emits=1, latest=t7, age=2h3m), "
-	if out != "# group=g sessions=14 (working=1 idle=12 hibernated=1 blocked=1) total=0 latest=none showing=0\n# peers: "+strings.Repeat(peer, 12)+"+2 more\n" {
+	const peer = "peer (idle/waiting, emits=1, latest=t7, age=2h3m), "
+	if out != "# group=g lifecycle=active time_remaining=1h30m unattended=true sessions=14 (working=1 idle=12 hibernated=1 blocked=1) total=0 latest=none showing=0\n# peers: "+strings.Repeat(peer, 12)+"+2 more\n" {
 		t.Fatal(out)
 	}
 }

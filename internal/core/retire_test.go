@@ -13,7 +13,7 @@ func TestRetiredBlockCannotBeReattached(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := f.dispatcher()
-	if _, err = d.retire(a.ID, "test"); err != nil {
+	if _, err = d.retireWithSource(a.ID, "test", "human"); err != nil {
 		t.Fatal(err)
 	}
 	d.hooks().Status(a, rex.Status{State: "working"})

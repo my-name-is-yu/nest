@@ -1,10 +1,14 @@
 PRAGMA application_id = 0x4e455354;
-PRAGMA user_version = 4;
+PRAGMA user_version = 5;
 
 CREATE TABLE groups (
   id TEXT PRIMARY KEY,
   stopped INTEGER NOT NULL DEFAULT 0,
   max_forks INTEGER,
+  duration_seconds INTEGER,
+  deadline_at TEXT,
+  unattended INTEGER NOT NULL DEFAULT 0,
+  initial_lifecycle TEXT NOT NULL DEFAULT 'active' CHECK(initial_lifecycle IN ('active','waiting')),
   input_tree_hash TEXT NOT NULL DEFAULT '4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945',
   seed_work_tree_hash TEXT NOT NULL DEFAULT '4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945',
   last_trace_id INTEGER NOT NULL DEFAULT 0,
@@ -34,6 +38,7 @@ CREATE TABLE sessions (
   model TEXT,
   description TEXT NOT NULL DEFAULT '',
   state TEXT NOT NULL DEFAULT 'idle',
+  lifecycle TEXT NOT NULL DEFAULT 'active' CHECK(lifecycle IN ('active','waiting','leaving')),
   blocked_kind TEXT,
   state_reason TEXT,
   stop_outcome TEXT,

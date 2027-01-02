@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/my-name-is-yu/nest/internal/credentials"
@@ -52,7 +54,7 @@ func (d *dispatcher) cli(a Session) (cmd, ctx, base string, ok bool, note string
 	return
 }
 
-func (d *dispatcher) setup(root string, g Group, id string) error {
+func (d *dispatcher) setup(root string, g Group, id string, inputs []workspace.Entry) error {
 	work, input := filepath.Join(root, "work"), filepath.Join(root, "input")
 	if e := workspace.Directory(root); e != nil {
 		return e
@@ -62,18 +64,19 @@ func (d *dispatcher) setup(root string, g Group, id string) error {
 			return fail(409, "Workspace already exists")
 		}
 	}
+	seed, e := d.s.cas.Tree(g.SeedWorkTreeHash)
+	if e != nil {
+		return e
+	}
 	for _, x := range []struct {
-		path, hash string
-		ro         bool
-	}{{input, g.InputTreeHash, true}, {work, g.SeedWorkTreeHash, false}} {
-		tree, e := d.s.cas.Tree(x.hash)
-		if e != nil {
-			return e
-		}
+		path string
+		tree []workspace.Entry
+		ro   bool
+	}{{input, inputs, true}, {work, seed, false}} {
 		if e = os.Mkdir(x.path, 0700); e != nil {
 			return e
 		}
-		if e = workspace.Materialize(x.path, tree, d.s.cas.Read, x.ro); e != nil {
+		if e = workspace.Materialize(x.path, x.tree, d.s.cas.Read, x.ro); e != nil {
 			return e
 		}
 	}
@@ -182,6 +185,10 @@ func (d *dispatcher) spawn(b M, caller *Session) (M, error) {
 	if e = d.capacity(op); e != nil {
 		return nil, e
 	}
+	input, e := d.s.cas.Tree(g.InputTreeHash)
+	if e != nil {
+		return nil, e
+	}
 	registered := false
 	cwd := str(b["cwd"])
 	if host.Endpoint == "" && env.Kind == "local" {
@@ -204,7 +211,7 @@ func (d *dispatcher) spawn(b M, caller *Session) (M, error) {
 				}
 			}()
 		}
-		if e = d.setup(root, g, id); e != nil {
+		if e = d.setup(root, g, id, input); e != nil {
 			return nil, e
 		}
 		cwd = filepath.Join(root, "work")
@@ -235,6 +242,7 @@ func (d *dispatcher) spawn(b M, caller *Session) (M, error) {
 			if err = d.checkFork(current, op); err != nil {
 				return err
 			}
+			registration["lifecycle"] = "active"
 			if caller.LatestTraceID > 0 {
 				registration["caller_trace_id"] = caller.LatestTraceID
 			}
@@ -244,7 +252,11 @@ func (d *dispatcher) spawn(b M, caller *Session) (M, error) {
 		op.fork = false
 		registered = err == nil
 		if registered {
-			g = current
+			g, err = d.s.group(group)
+			if err != nil {
+				return err
+			}
+			d.schedule()
 			launchLimits, err = d.limits(g, nil)
 		}
 		return err
@@ -260,12 +272,9 @@ func (d *dispatcher) spawn(b M, caller *Session) (M, error) {
 	if a.Environment != "local" {
 		header += " env=" + a.Environment
 	}
-	header += fmt.Sprintf(" sessions=%d", launchLimits.Active)
-	if launchLimits.SessionCap != unlimited {
-		header += "/" + launchLimits.SessionCap.String()
-	}
-	if launchLimits.ForkLimit != 0 {
-		header += " forks_remaining=" + launchLimits.Remaining.String()
+	header += " lifecycle=" + a.Lifecycle + " " + launchLimits.summary() + g.timing(d.clock())
+	if g.Unattended {
+		header += " (no human replies during execution)"
 	}
 	header += " " + ctx
 	result := M{"token": tok, "callback_reachable": reachable}
@@ -290,7 +299,7 @@ func (d *dispatcher) spawn(b M, caller *Session) (M, error) {
 	if a.Guidance != "" {
 		header += " | Guidance: " + a.Guidance
 	}
-	prompt := header + " | " + boot + workspacePrompt(cmd, env.Kind, launchLimits)
+	prompt := header + " | " + boot + workspacePrompt(cmd, env.Kind, launchLimits, input)
 	if text := strings.TrimSpace(str(b["prompt"])); caller == nil && text != "" {
 		prompt += " | Entry context: " + text
 	}
@@ -363,8 +372,24 @@ func (d *dispatcher) spawn(b M, caller *Session) (M, error) {
 	return result, e
 }
 
-func workspacePrompt(cmd, envKind string, limits groupLimits) string {
-	prompt := "Workspace: $NEST_INPUT_DIR (read-only), $NEST_WORK_DIR (private). Tools: " + cmd + " log, search, show <ref>[:<path>], diff [A [B]], pull t<ID>, checkout [--force] <ref> [path...], emit"
+func workspacePrompt(cmd, envKind string, limits groupLimits, input []workspace.Entry) string {
+	names := map[string]bool{}
+	for _, entry := range input {
+		name, _, nested := strings.Cut(entry.Path, "/")
+		if nested {
+			name += "/"
+		}
+		names[name] = true
+	}
+	preview := "read-only, empty"
+	if len(names) > 0 {
+		top := slices.Sorted(maps.Keys(names))
+		if len(top) > 4 {
+			top = append(top[:4], fmt.Sprintf("+%d", len(top)-4))
+		}
+		preview = "read-only: " + strings.Join(top, ", ")
+	}
+	prompt := "Workspace: $NEST_INPUT_DIR (" + preview + "), $NEST_WORK_DIR (private). Tools: " + cmd + " log, search, show <ref>[:<path>], diff [A [B]], pull t<ID>, checkout [--force] <ref> [path...], emit, wait, continue, leave"
 	compute := ""
 	if limits.ForkLimit != 0 && limits.Remaining != 0 {
 		prompt += ", fork"
@@ -379,7 +404,7 @@ func workspacePrompt(cmd, envKind string, limits groupLimits) string {
 	}
 	prompt += ", help."
 	if compute != "" {
-		prompt += " Each fork starts a new peer from the clean initial workspace and runs concurrently in " + compute + " (no private prompt)."
+		prompt += " Each fork starts a new active peer from the clean initial workspace and runs concurrently in " + compute + " (no private prompt; published traces are shared via log/show/checkout)."
 	}
-	return prompt + " Idle sessions consume no turns and wake only when another peer emits an unseen trace (with no active peers, an idle session stays asleep)."
+	return prompt + " Active sessions continue across turns; 'nest wait' pauses turns until unseen peer emits arrive (waking to active), and 'nest leave' closes this session and releases its slot."
 }

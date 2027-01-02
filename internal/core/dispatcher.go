@@ -243,6 +243,7 @@ func (d *dispatcher) hooks() rex.Hooks {
 				if retired {
 					return fail(409, "Block belongs to a retired session")
 				}
+				defer d.schedule()
 				_, _, e := d.s.register(M{
 					"id": a.ID, "group_id": a.GroupID, "host": a.Host, "environment": a.Environment,
 					"harness": a.Harness, "provider": a.Provider, "mode": "attached", "transport": "rex",
@@ -293,7 +294,11 @@ func (d *dispatcher) capacity(op *operation) error {
 				return e
 			}
 			for _, a := range members {
-				if skipped[a.ID] || d.busy[a.ID] != nil || a.Mode != "managed" || a.Transport != "rex" || a.State != "idle" || a.HostStatus != "online" || a.NativeID == "" && len(a.ResumeCommand) == 0 {
+				if skipped[a.ID] || d.busy[a.ID] != nil || a.Mode != "managed" || a.Transport != "rex" || a.Lifecycle != "waiting" || a.State != "idle" || a.HostStatus != "online" || a.NativeID == "" && len(a.ResumeCommand) == 0 {
+					continue
+				}
+				_, env, _, err := d.r.Resolve(a.Host, a.Environment, a.Harness)
+				if err != nil || env.Kind == "cloud" {
 					continue
 				}
 				updated, e := time.Parse(time.RFC3339Nano, a.UpdatedAt)

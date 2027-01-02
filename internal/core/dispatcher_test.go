@@ -165,7 +165,7 @@ func TestRexObservationsRequireLiveBinding(t *testing.T) {
 	if cur := f.member("a"); cur.State != "stopped" || cur.NativeID != "thread" {
 		t.Fatal(cur)
 	}
-	if _, err := d.retire(a.ID, "finished"); err != nil {
+	if _, err := d.retireWithSource(a.ID, "finished", "human"); err != nil {
 		t.Fatal(err)
 	}
 	hooks.Status(a, rex.Status{State: "idle"})
@@ -189,7 +189,7 @@ func TestHibernationRequiresResumableIdlePeerAndPreservesTrace(t *testing.T) {
 			t.Fatal(err)
 		}
 		// These peers have seen the shared work. No automatic wake should compete here.
-		if _, err := f.db.Exec("UPDATE sessions SET updated_at=?,wake_cursor_trace_id=? WHERE id=?", time.Unix(int64(i), 0).UTC().Format(time.RFC3339), trace.ID, id); err != nil {
+		if _, err := f.db.Exec("UPDATE sessions SET lifecycle='waiting',updated_at=?,wake_cursor_trace_id=? WHERE id=?", time.Unix(int64(i), 0).UTC().Format(time.RFC3339), trace.ID, id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -219,7 +219,7 @@ func TestFailedStopNeverFreesCapacity(t *testing.T) {
 	if _, err := f.update("a", M{"state": "idle", "native_id": "6b2e0265-089c-83ec-8a9e-9572ad67e0af", "rex_session_id": "s", "rex_block_id": "b"}, "system"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.db.Exec("UPDATE sessions SET updated_at='2020-01-01T00:00:00Z'"); err != nil {
+	if _, err := f.db.Exec("UPDATE sessions SET lifecycle='waiting',updated_at='2020-01-01T00:00:00Z'"); err != nil {
 		t.Fatal(err)
 	}
 	d := f.dispatcher()
@@ -323,7 +323,7 @@ func TestQueuedWakeGuidance(t *testing.T) {
 	d := f.dispatcher()
 	s := f.member("a")
 	wake := Delivery{delta: []wakeTrace{{1, "peer", s.SeedTreeHash, s.SeedTreeHash}}, Event: Event{Type: "workspace.wake", Payload: M{"delivery_mode": "queue"}}}
-	const header = "[nest] wake: t1 (+1; author=peer; files=0)"
+	const header = "[nest] wake: t1 (+1; author=peer; files=0) lifecycle=active"
 	for _, tc := range []struct {
 		group Group
 		want  string
@@ -335,14 +335,14 @@ func TestQueuedWakeGuidance(t *testing.T) {
 		{Group{Guidance: new("")}, header},
 		{Group{Guidance: new(""), WakeGuidance: new("observe")}, header + " | observe"},
 	} {
-		text, override, resume := d.message(s, tc.group, []Delivery{wake})
-		if resume || override != "queue" || text != tc.want {
+		text, override, resume, err := d.message(s, tc.group, []Delivery{wake})
+		if err != nil || resume || override != "queue" || text != tc.want {
 			t.Fatalf("got %q %q %t, want %q queued", text, override, resume, tc.want)
 		}
 	}
 	direct := Delivery{Event: Event{Type: "session.resume", Payload: M{"delivery_mode": "steer", "prompt": "continue"}}}
-	text, override, resume := d.message(s, Group{}, []Delivery{wake, direct})
-	if !resume || override != "steer" || !strings.HasSuffix(text, "\ncontinue") {
+	text, override, resume, err := d.message(s, Group{}, []Delivery{wake, direct})
+	if err != nil || !resume || override != "steer" || !strings.HasSuffix(text, "\ncontinue") {
 		t.Fatal(text, override, resume)
 	}
 }

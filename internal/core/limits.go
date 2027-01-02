@@ -107,6 +107,17 @@ func (d *dispatcher) limits(g Group, exclude *operation) (groupLimits, error) {
 	return l, nil
 }
 
+func (l groupLimits) summary() string {
+	text := fmt.Sprintf("sessions=%d", l.Active)
+	if l.SessionCap != unlimited {
+		text += "/" + l.SessionCap.String()
+	}
+	if l.ForkLimit != 0 {
+		text += " forks_remaining=" + l.Remaining.String()
+	}
+	return text
+}
+
 func (l groupLimits) denied(group, reason string) error {
 	msg := fmt.Sprintf("%s for group %q (active %d/%s, reserved %d, registered %d, fork limit %s, pending forks %d, remaining %s)",
 		reason, group, l.Active, l.SessionCap, l.Reserved, l.Registered, l.ForkLimit, l.Pending, l.Remaining)

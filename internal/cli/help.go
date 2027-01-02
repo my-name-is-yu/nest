@@ -13,13 +13,13 @@ nest show T[:PATH] [-p GLOB --lines A:B -n N]
 nest diff [A [B]] [-s -p GLOB]  self->work, A->work, A->B
 nest pull T | checkout [--force] T [PATH]... | fork
 T = self, seed, t<ID>, self^, t<ID>^
-Idle sessions wake only on unseen peer emits.
+nest wait | continue | leave
 -h --help, -n --limit, -p --path, -s --stat, -F --fixed, -i --ignore-case
 --as ID --url URL --token TOKEN --home DIR --json`
 
 const adminHelp = `nest claim CODE | bootstrap CODE
 nest group ls | show|resume ID | stop ID [--detach-only]
-nest group set ID [--max-sessions N] [--max-forks N|unlimited] [--default-env ENV] [--brief TEXT] [--authorization TEXT] [--guidance TEXT] [--wake-guidance TEXT]
+nest group set ID [--max-sessions N] [--max-forks N|unlimited] [--duration VALUE | --until RFC3339] [--unattended | --no-unattended] [--initial-lifecycle active|waiting] [--default-env ENV] [--brief TEXT] [--authorization TEXT] [--guidance TEXT] [--wake-guidance TEXT]
 nest group seed ID [--input DIR] [--work DIR] [--dry-run] [--allow-sensitive PATH]...
 nest spawn --group ID [--id ID] [--host HOST] [--env ENV] [--harness NAME] [--model MODEL] [--cwd DIR] [--prompt TEXT] [--show-token]
 nest ls [--include-retired] | dag [--include-accesses] | events | deliveries [--status STATUS]
@@ -35,6 +35,9 @@ nest mcp start|serve|status [--host HOST] [--port PORT]
 nest mcp stop|stdio`
 
 var cards = map[string]string{
+	"wait":     "nest wait\nPause automatic turns until a new unseen peer emit wakes this session to active.",
+	"continue": "nest continue\nSet this session active to continue across turns.",
+	"leave":    "nest leave\nClose this session after the current turn and release its slot.",
 	"log": `nest log [--author ID --ancestors T --unaccessed --heads --leaves --after T --before T --reverse -s|--stat -n|--limit N]
 The header shows group population, remaining forks when enabled and up to 12 peers. JSON includes all active and hibernated peers.
 Newest 20 (max 200). Reverse the page with --reverse. Stats: 8 files per trace, 200 lines / 16 KiB.`,
@@ -88,8 +91,11 @@ func hasFlag(args []string, flags ...string) bool {
 }
 
 func printHelp(f Flags, args []string, service bool) bool {
-	if len(args) > 2 && args[0] == "fork" {
-		return false
+	if len(args) > 2 {
+		switch args[0] {
+		case "fork", "wait", "continue", "leave":
+			return false
+		}
 	}
 	if len(args) > 0 && args[0] != "help" && !hasFlag(args, "--help", "-h") {
 		return false

@@ -1,6 +1,9 @@
 package model
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 // Session is a value snapshot. ResumeCommand may contain credentials.
 type Session struct {
@@ -22,6 +25,7 @@ type Session struct {
 	Model             string   `json:"model"`
 	Description       string   `json:"description"`
 	State             string   `json:"state"`
+	Lifecycle         string   `json:"lifecycle"`
 	BlockedKind       string   `json:"blocked_kind"`
 	StateReason       string   `json:"state_reason"`
 	StopOutcome       string   `json:"stop_outcome"`
@@ -69,8 +73,19 @@ func (s Session) MarshalJSON() ([]byte, error) {
 type Peer struct {
 	ID            string `json:"id"`
 	State         string `json:"state"`
+	Lifecycle     string `json:"lifecycle"`
 	EmitSeq       int    `json:"emit_seq"`
 	LatestTraceID *int   `json:"latest_trace_id"`
 	CreatedAt     string `json:"created_at"`
 	AgeSeconds    int    `json:"age_seconds"`
+}
+
+func CompactDuration(seconds int) string {
+	if seconds < 60 {
+		return fmt.Sprintf("%ds", seconds)
+	}
+	if seconds < 3600 {
+		return fmt.Sprintf("%dm", seconds/60)
+	}
+	return fmt.Sprintf("%dh%dm", seconds/3600, seconds/60%60)
 }

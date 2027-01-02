@@ -133,7 +133,7 @@ func (s *Store) review(id int, approve bool) (any, error) {
 	})
 	return result, err
 }
-func (s *Store) claimBatch(id string) (batch []Delivery, err error) {
+func (s *Store) claimBatch(id string, clock time.Time) (batch []Delivery, err error) {
 	err = s.tx(func(t *Store) error {
 		a, e := t.session(id)
 		if e != nil {
@@ -147,14 +147,32 @@ func (s *Store) claimBatch(id string) (batch []Delivery, err error) {
 		if e != nil {
 			return e
 		}
+		expired := g.DeadlineAt != nil && g.remaining(clock) == 0
+		turn := false
 		for _, v := range ds {
-			if g.Stopped || a.State == "retired" {
-				if _, e = t.db.Exec("UPDATE deliveries SET status='cancelled',last_error='group stopped' WHERE id=?", v.ID); e != nil {
+			wake, cont := v.Event.Type == "workspace.wake", v.Event.Type == "workspace.continue"
+			reason := ""
+			switch {
+			case g.Stopped || a.State == "retired":
+				reason = "group stopped"
+			case a.Lifecycle == "leaving":
+				reason = "session leaving"
+			case (wake || cont) && expired:
+				reason = "deadline expired"
+			case cont && (a.Lifecycle != "active" || a.State != "idle" || a.Mode != "managed" || a.Transport != "rex"):
+				reason = "session not active and idle"
+			case wake && a.Lifecycle != "waiting":
+				reason = "session not waiting"
+			case (wake || cont) && turn:
+				reason = "duplicate turn"
+			}
+			if reason != "" {
+				if _, e = t.db.Exec("UPDATE deliveries SET status='cancelled',last_error=? WHERE id=?", reason, v.ID); e != nil {
 					return e
 				}
 				continue
 			}
-			if v.Event.Type == "workspace.wake" {
+			if wake {
 				v.delta, e = t.wakeTraces(id)
 				if e == nil && len(v.delta) > 0 {
 					v.cutoff = v.delta[len(v.delta)-1].id
@@ -176,6 +194,7 @@ func (s *Store) claimBatch(id string) (batch []Delivery, err error) {
 			if _, e = t.db.Exec("UPDATE deliveries SET status='delivering',attempts=attempts+1 WHERE id=?", v.ID); e != nil {
 				return e
 			}
+			turn = turn || wake || cont
 			batch = append(batch, v)
 		}
 		return nil
@@ -229,7 +248,8 @@ func (s *Store) finishTurn(batch []Delivery, status, reason string, when time.Ti
 					base = *before
 				}
 				if _, e = t.db.Exec(`UPDATE sessions SET wake_cursor_trace_id=max(wake_cursor_trace_id,?),
- last_wake_at=?,wake_emit_seq=?,wake_read_seq=? WHERE id=?`, v.cutoff, when.UnixMilli(), base.EmitSeq, base.ReadSeq, target); e != nil {
+ lifecycle=CASE WHEN lifecycle='leaving' THEN lifecycle ELSE 'active' END,
+ last_wake_at=?,wake_emit_seq=?,wake_read_seq=?,updated_at=? WHERE id=?`, v.cutoff, when.UnixMilli(), base.EmitSeq, base.ReadSeq, at, target); e != nil {
 					return e
 				}
 				if closed {

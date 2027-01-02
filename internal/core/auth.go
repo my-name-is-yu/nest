@@ -15,7 +15,7 @@ func equal(a, b string) bool {
 }
 func (s *Store) issue(id, secret string) (code, expires string, err error) {
 	code = "nest_claim_" + token(18)
-	expires = time.Now().UTC().Add(15 * time.Minute).Format("2006-01-02T15:04:05.000Z")
+	expires = time.Now().UTC().Add(15 * time.Minute).Format(timeLayout)
 	var env any
 	if secret != "" {
 		env = digest(secret)
@@ -66,6 +66,9 @@ func (s *Store) exchange(home, code, secret string) (id, tok string, err error) 
 	})
 	return
 }
+
+var errRetired = fail(409, "Session is retired")
+
 func (s *Store) actor(bearer string) (string, error) {
 	var id, state string
 	err := s.db.QueryRow("SELECT id,state FROM sessions WHERE auth_token_hash=?", digest(bearer)).Scan(&id, &state)
@@ -73,7 +76,7 @@ func (s *Store) actor(bearer string) (string, error) {
 		return "", fail(401, "Authentication required")
 	}
 	if state == "retired" {
-		return "", fail(403, "Forbidden")
+		return "", errRetired
 	}
 	return id, err
 }

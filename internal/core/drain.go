@@ -1,12 +1,18 @@
 package core
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/my-name-is-yu/nest/internal/rex"
 )
+
+func (d *dispatcher) canLeave(a Session) bool {
+	return a.Lifecycle == "leaving" && a.State != "retired" && d.busy[a.ID] == nil && !d.retiring[a.ID] && !d.stopping[a.GroupID] &&
+		(a.Transport == "none" || a.Mode == "managed" && (a.State == "idle" || a.State == "stopped"))
+}
 
 func (d *dispatcher) drainLoop() {
 	var retry <-chan time.Time
@@ -22,7 +28,8 @@ func (d *dispatcher) drainLoop() {
 		failed := map[string]bool{}
 		var after time.Duration
 		for pass := 0; pass < 5; pass++ {
-			var targets []string
+			var targets, expired, leaving []string
+			var clock time.Time
 			err := d.do(func() error {
 				busy := map[string]bool{}
 				for id := range d.busy {
@@ -31,12 +38,35 @@ func (d *dispatcher) drainLoop() {
 				for id := range failed {
 					busy[id] = true
 				}
-				var e error
-				after, e = d.s.stageWakes(busy, counts, d.clock())
+				clock = d.clock()
+				groups, e := collect(d.s.db, scanGroup, groupSelect+" WHERE NOT stopped AND deadline_at IS NOT NULL")
 				if e != nil {
 					return e
 				}
-				targets, e = collect(d.s.db, func(r scanner) (v string, e error) { e = r.Scan(&v); return }, "SELECT target_session FROM deliveries WHERE status='pending' GROUP BY target_session ORDER BY min(id)")
+				members, e := collect(d.s.db, scanSession, sessionSelect+" WHERE lifecycle='leaving' AND state!='retired'")
+				if e != nil {
+					return e
+				}
+				for _, a := range members {
+					if d.canLeave(a) {
+						leaving = append(leaving, a.ID)
+					}
+				}
+				after, e = d.s.stageWakes(busy, counts, clock)
+				if e != nil {
+					return e
+				}
+				for _, g := range groups {
+					if d.stopping[g.ID] {
+						continue
+					}
+					if wait := g.remaining(clock); wait == 0 {
+						expired = append(expired, g.ID)
+					} else if after < 0 || wait < after {
+						after = wait
+					}
+				}
+				targets, e = collect(d.s.db, scanID, "SELECT target_session FROM deliveries WHERE status='pending' GROUP BY target_session ORDER BY min(id)")
 				return e
 			})
 			if err != nil {
@@ -45,6 +75,18 @@ func (d *dispatcher) drainLoop() {
 				break
 			}
 			var wg sync.WaitGroup
+			for _, group := range expired {
+				wg.Go(func() {
+					_, err := d.stopGroup(group, "deadline", false)
+					report(err)
+				})
+			}
+			for _, id := range leaving {
+				wg.Go(func() {
+					_, err := d.retireWithSource(id, "left", id)
+					report(err)
+				})
+			}
 			sem := make(chan struct{}, 8)
 			requeue := make(chan string, len(targets))
 			for _, id := range targets {
@@ -60,6 +102,9 @@ func (d *dispatcher) drainLoop() {
 				})
 			}
 			wg.Wait()
+			if after >= 0 {
+				after = max(0, clock.Add(after).Sub(d.clock()))
+			}
 			close(requeue)
 			for id := range requeue {
 				failed[id] = true
@@ -83,21 +128,37 @@ func (d *dispatcher) drainLoop() {
 		}
 	}
 }
-func (d *dispatcher) message(a Session, g Group, batch []Delivery) (text, override string, resume bool) {
+func (d *dispatcher) message(a Session, g Group, batch []Delivery) (text, override string, resume bool, err error) {
 	if len(batch) == 1 && batch[0].Event.Type == "session.init" {
-		return str(batch[0].Event.Payload["prompt"]), "", false
+		return str(batch[0].Event.Payload["prompt"]), "", false, nil
 	}
 	var prompts []string
 	queue := len(batch) > 0
 	for _, v := range batch {
-		if v.Event.Type == "session.resume" {
+		switch v.Event.Type {
+		case "session.resume":
 			resume = true
 			if p := str(v.Event.Payload["prompt"]); p != "" {
 				prompts = append(prompts, p)
 			}
-		}
-		if v.Event.Type == "workspace.wake" {
-			prompts = append(prompts, d.s.wakeText(a.WakeCursorTraceID, v.delta, g.EffectiveWakeGuidance()))
+		case "workspace.wake":
+			prompts = append(prompts, d.s.wakeText(a.WakeCursorTraceID, v.delta, g, d.clock()))
+		case "workspace.continue":
+			err = d.do(func() error {
+				limits, e := d.limits(g, nil)
+				if e != nil {
+					return e
+				}
+				unseen, e := d.s.unseenCount(a.ID)
+				if e != nil {
+					return e
+				}
+				prompts = append(prompts, fmt.Sprintf("[nest] lifecycle=active %s%s unseen_traces=%d", limits.summary(), g.timing(d.clock()), unseen))
+				return nil
+			})
+			if err != nil {
+				return "", "", false, err
+			}
 		}
 		m := str(v.Event.Payload["delivery_mode"])
 		if m == "steer" {
@@ -112,7 +173,7 @@ func (d *dispatcher) message(a Session, g Group, batch []Delivery) (text, overri
 		_, ctx, _, _, _ := d.cli(a)
 		prompts = append(prompts, "[nest] session resumed ("+a.ID+" "+ctx+")")
 	}
-	return strings.Join(prompts, "\n"), override, resume
+	return strings.Join(prompts, "\n"), override, resume, nil
 }
 func (d *dispatcher) deliverQueued(id string, retryQuota bool) bool {
 	var batch []Delivery
@@ -135,7 +196,10 @@ func (d *dispatcher) deliverQueued(id string, retryQuota bool) bool {
 		if e != nil {
 			return e
 		}
-		batch, e = d.s.claimBatch(id)
+		batch, e = d.s.claimBatch(id, d.clock())
+		if e == nil && len(batch) == 0 {
+			d.schedule()
+		}
 		if e != nil || len(batch) == 0 {
 			return e
 		}
@@ -147,11 +211,11 @@ func (d *dispatcher) deliverQueued(id string, retryQuota bool) bool {
 		return false
 	}
 	a.Guidance = g.EffectiveGuidance()
-	text, override, resume := d.message(a, g, batch)
+	text, override, resume, err := d.message(a, g, batch)
 	hibernated := a.State == "stopped" && a.StopOutcome == "hibernated"
 	resume = resume || hibernated
 	var res rex.Result
-	if resume && a.State == "stopped" {
+	if err == nil && resume && a.State == "stopped" {
 		err = d.capacity(op)
 		res.Deferred = err != nil
 	}
@@ -266,7 +330,7 @@ func (d *dispatcher) resume(id, prompt string) (any, error) {
 	}
 	a.Guidance = g.EffectiveGuidance()
 	if prompt == "" {
-		prompt, _, _ = d.message(a, g, nil)
+		prompt, _, _, _ = d.message(a, g, nil)
 	}
 	res, deliveryErr := d.r.Deliver(op.ctx, a, prompt, a.BlockedKind == "quota", true, "", d.peers(a))
 	err = d.finishOp(op, func() error {

@@ -76,6 +76,7 @@ func (h *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *server) route(r *http.Request) (any, error) {
 	p, q := r.URL.Path, r.URL.Query()
 	get, post := r.Method == "GET", r.Method == "POST"
+	lifecycle := post && slices.Contains([]string{"/api/workspace/wait", "/api/workspace/continue", "/api/workspace/leave"}, p)
 	auth := r.Header.Get("Authorization")
 	prefix, bearer, _ := strings.Cut(auth, " ")
 	if !strings.EqualFold(prefix, "Bearer") {
@@ -86,6 +87,9 @@ func (h *server) route(r *http.Request) (any, error) {
 	if bearer != "" && !admin {
 		var e error
 		actor, e = h.s.actor(bearer)
+		if e == errRetired && !lifecycle {
+			return nil, fail(403, "Forbidden")
+		}
 		if e != nil {
 			return nil, e
 		}
@@ -167,6 +171,23 @@ func (h *server) route(r *http.Request) (any, error) {
 		op := strings.TrimPrefix(p, "/api/workspace/")
 		if id == "" {
 			return nil, fail(400, "session_id required")
+		}
+		if lifecycle {
+			for k := range b {
+				if k != "session_id" {
+					return nil, fail(400, op+" takes no arguments")
+				}
+			}
+			var result M
+			err := h.do(func() error {
+				var e error
+				result, e = h.s.changeLifecycle(id, op)
+				return e
+			})
+			if err == nil && op != "wait" {
+				h.schedule()
+			}
+			return result, err
 		}
 		if op == "fork" {
 			return h.fork(id)
@@ -392,7 +413,7 @@ func (h *server) operator(r *http.Request, b M) (any, error) {
 						g, e = s.changeGroup(id, op, b)
 						return e
 					})
-					if op == "resume" && e == nil {
+					if e == nil {
 						h.schedule()
 					}
 					return M{"group": g}, e
@@ -407,7 +428,7 @@ func (h *server) operator(r *http.Request, b M) (any, error) {
 							return e
 						}
 						if prev.State == "retired" {
-							return fail(409, "Session is retired")
+							return errRetired
 						}
 						a, e = s.update(id, b, id)
 						return e
@@ -427,7 +448,7 @@ func (h *server) operator(r *http.Request, b M) (any, error) {
 					if err := validateStop(r, b, false); err != nil {
 						return nil, err
 					}
-					return h.retire(id, str(b["reason"]))
+					return h.retireWithSource(id, str(b["reason"]), "human")
 				}
 			case "deliveries":
 				if n > 0 && (op == "approve" || op == "reject") {

@@ -483,16 +483,31 @@ func skipNote(label string, n int) string {
 	return fmt.Sprintf("; %s=%d -> .nest/skipped", label, n)
 }
 
-func (f Flags) fork(args []string) error {
+func (f Flags) action(cmd string, args []string) error {
 	if len(args) != 0 {
-		return errors.New("usage: nest fork")
+		return errors.New("usage: nest " + cmd)
 	}
 	var out object
-	if err := f.api("workspace/fork", f.session(object{}), &out); err != nil {
+	if err := f.api("workspace/"+cmd, f.session(object{}), &out); err != nil {
 		return err
 	}
 	if f.JSON {
 		return f.show(out)
+	}
+	switch cmd {
+	case "wait":
+		fmt.Printf("lifecycle=waiting (other_active_peers=%v, unseen_traces=%v", out["other_active_peers"], out["unseen_traces"])
+		if out["other_active_peers"] == 0.0 {
+			fmt.Print("; no active peer exists to emit unseen traces")
+		}
+		fmt.Println(")")
+		return nil
+	case "continue":
+		fmt.Println("lifecycle=active")
+		return nil
+	case "leave":
+		fmt.Println("lifecycle=leaving (session will close when this turn ends)")
+		return nil
 	}
 	fmt.Printf("forked %s", out["child_id"])
 	if limits, ok := out["limits"].(object); ok {

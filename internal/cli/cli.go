@@ -52,7 +52,7 @@ func takesValue(a string) bool {
 	switch optionName(a) {
 	case "-m", "message":
 		return true
-	case "limit", "offset", "path", "after", "before", "trace", "author", "ancestors", "lines", "prompt", "reason", "allow-sensitive", "group", "id", "host", "env", "harness", "model", "cwd", "input", "work", "brief", "authorization", "guidance", "wake-guidance", "max-sessions", "max-forks", "default-env", "provider", "since", "port", "public-url", "status":
+	case "limit", "offset", "path", "after", "before", "trace", "author", "ancestors", "lines", "prompt", "reason", "allow-sensitive", "group", "id", "host", "env", "harness", "model", "cwd", "input", "work", "brief", "authorization", "guidance", "wake-guidance", "max-sessions", "max-forks", "duration", "until", "initial-lifecycle", "default-env", "provider", "since", "port", "public-url", "status":
 		return true
 	}
 	return false
@@ -127,7 +127,7 @@ func Parse(args []string, keys string, min, max int) (object, []string, error) {
 		}
 		name := strings.ReplaceAll(k, "-", "_")
 		switch k {
-		case "reverse", "include-accesses", "stat", "leaves", "heads", "fixed", "unaccessed", "ignore-case", "all-traces", "dry-run", "force", "no-rex", "detach-only", "include-retired", "confirm-stopped", "show-token":
+		case "reverse", "include-accesses", "stat", "leaves", "heads", "fixed", "unaccessed", "ignore-case", "all-traces", "dry-run", "force", "no-rex", "detach-only", "include-retired", "confirm-stopped", "show-token", "unattended", "no-unattended":
 			if has {
 				return nil, nil, fmt.Errorf("unexpected value for --%s", k)
 			}
@@ -329,8 +329,8 @@ func (f Flags) run(cmd string, args []string) error {
 		sh := exec.Command("sh", "-s", "--", pos[0])
 		sh.Stdin, sh.Stdout, sh.Stderr = bytes.NewReader(script), os.Stdout, os.Stderr
 		return sh.Run()
-	case "fork":
-		return f.fork(args)
+	case "fork", "wait", "continue", "leave":
+		return f.action(cmd, args)
 	case "show":
 		return f.inspect(args)
 	case "init", "emit", "pull", "checkout":

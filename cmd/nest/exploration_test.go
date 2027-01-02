@@ -42,7 +42,7 @@ func startProbe(t *testing.T) (fixture, func(...string) string) {
 
 func TestExploration(t *testing.T) {
 	f, run := startProbe(t)
-	run("group", "set", "lab", "--max-sessions", "3", "--max-forks", "3", "--brief", "two prime numbers")
+	run("group", "set", "lab", "--initial-lifecycle", "waiting", "--max-sessions", "3", "--max-forks", "3", "--brief", "two prime numbers")
 	spawn := run("spawn", "--group", "lab", "--id", "alice", "--harness", "probe", "--json")
 	for _, field := range []string{`"active_sessions":1`, `"registered_sessions":1`, `"forks_remaining":2`} {
 		if !strings.Contains(spawn, field) {
@@ -83,13 +83,13 @@ func TestExploration(t *testing.T) {
 	for _, id := range []string{"alice", "bob", child} {
 		requireFile(t, filepath.Join(f.home, id+".closed"), "yes")
 		raw, e := os.ReadFile(filepath.Join(f.home, id+".log"))
-		if id == child && (strings.Contains(string(raw), "origin=") || strings.Contains(string(raw), ", fork,")) {
+		if id == child && (!strings.Contains(string(raw), "lifecycle=active sessions=3/3") || strings.Contains(string(raw), "origin=") || strings.Contains(string(raw), ", fork,")) {
 			t.Fatal(string(raw))
 		}
 		if !strings.HasPrefix(string(raw), "[nest session] id="+id+" ") || !strings.Contains(string(raw), " | Shared objective: two prime numbers | Guidance: "+core.DefaultGuidance+" | Workspace:") {
 			t.Fatal(string(raw))
 		}
-		if id == "bob" && !strings.Contains(string(raw), "[nest] wake: t1 (+1; author=alice; files=1: proof) | "+core.DefaultWakeObservationPrefix+" "+core.DefaultGuidance+"\n") {
+		if id == "bob" && !strings.Contains(string(raw), "[nest] wake: t1 (+1; author=alice; files=1: proof) lifecycle=active | "+core.DefaultWakeObservationPrefix+" "+core.DefaultGuidance+"\n") {
 			t.Fatal(string(raw))
 		}
 		if e != nil || strings.Count(string(raw), "[nest session]") != 1 || id == "bob" && strings.Count(string(raw), "[nest] wake:") != 1 {
@@ -122,7 +122,7 @@ func TestGroupLaunchAndPeerVisibility(t *testing.T) {
 	}
 	run("spawn", "--group", "g", "--id", "parent", "--harness", "probe", "--prompt", "private-note")
 	const scope = " | Shared objective: study | Operator authorization: scope A only | Guidance: test assumptions | Workspace:"
-	if p := prompt("parent"); !strings.Contains(p, scope) || !strings.Contains(p, "sessions=1/12 forks_remaining=23") || !strings.Contains(p, "sharing host compute") || !strings.Contains(p, "with no active peers, an idle session stays asleep") {
+	if p := prompt("parent"); !strings.Contains(p, scope) || !strings.Contains(p, "sessions=1/12 forks_remaining=23") || !strings.Contains(p, "sharing host compute") || !strings.Contains(p, "Active sessions continue across turns") {
 		t.Fatal(p)
 	}
 	work := filepath.Join(f.home, "workspaces", "g", "parent", "work")
@@ -136,7 +136,7 @@ func TestGroupLaunchAndPeerVisibility(t *testing.T) {
 		}
 		return string(out)
 	}
-	if out := parent("log"); out != "# group=g sessions=1/12 (working=1 idle=0) forks_remaining=23 total=0 latest=none showing=0\n# peers: none (only self=parent)\n" {
+	if out := parent("log"); out != "# group=g lifecycle=active sessions=1/12 (working=1 idle=0) forks_remaining=23 total=0 latest=none showing=0\n# peers: none (only self=parent)\n" {
 		t.Fatal(out)
 	}
 	if out := parent("log", "--json"); !strings.Contains(out, `"peers":[]`) || !strings.Contains(out, `"forks_remaining":23`) {
@@ -171,7 +171,7 @@ func TestGroupLaunchAndPeerVisibility(t *testing.T) {
 	if p := prompt(child); !strings.Contains(p, scope) || !strings.Contains(p, "sessions=2/12 forks_remaining=22") || strings.Contains(p, "private-note") {
 		t.Fatal(p)
 	}
-	if out := parent("log"); !strings.HasPrefix(out, "# group=g sessions=2/12 (working=2 idle=0) forks_remaining=22 total=1 latest=t1 showing=1 (t1..t1)\n# peers: "+child+" (working, emits=0, age=") {
+	if out := parent("log"); !strings.HasPrefix(out, "# group=g lifecycle=active sessions=2/12 (working=2 idle=0) forks_remaining=22 total=1 latest=t1 showing=1 (t1..t1)\n# peers: "+child+" (working/active, emits=0, age=") {
 		t.Fatal(out)
 	}
 	var log struct {
@@ -183,7 +183,7 @@ func TestGroupLaunchAndPeerVisibility(t *testing.T) {
 		t.Fatal(raw, err)
 	}
 	p := log.Peers[0]
-	if _, found := p["origin"]; found || len(p) != 6 || p["id"] != child || p["state"] != "working" || p["emit_seq"] != 0.0 || p["latest_trace_id"] != nil || p["age_seconds"] == nil || p["created_at"] == nil {
+	if _, found := p["origin"]; found || len(p) != 7 || p["lifecycle"] != "active" || p["id"] != child || p["state"] != "working" || p["emit_seq"] != 0.0 || p["latest_trace_id"] != nil || p["age_seconds"] == nil || p["created_at"] == nil {
 		t.Fatal(p)
 	}
 	out = run("group", "set", "g", "--authorization", "", "--guidance", "", "--wake-guidance", "",
@@ -314,4 +314,72 @@ func TestForkCleanWorkspace(t *testing.T) {
 		}
 	}
 	run("stop-all")
+}
+
+func TestSessionLifecycle(t *testing.T) {
+	f, run := startProbe(t)
+	run("group", "set", "g", "--initial-lifecycle", "waiting", "--duration", "60m", "--max-sessions", "3", "--unattended", "--wake-guidance", "observe")
+	if out := run("group", "show", "g", "--json"); !strings.Contains(out, `"deadline_at":null`) {
+		t.Fatal(out)
+	}
+	dir := filepath.Join(f.home, "resources")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(dir, "RESOURCES.md"), "input")
+	mustWrite(t, filepath.Join(dir, "r2.py"), "pass")
+	run("group", "seed", "g", "--input", dir)
+	for _, id := range []string{"alice", "runner"} {
+		run("spawn", "--group", "g", "--id", id, "--harness", "probe")
+	}
+	if raw, err := os.ReadFile(filepath.Join(f.home, "alice.log")); err != nil || !strings.Contains(string(raw), "time_remaining=59m unattended=true") {
+		t.Fatal(string(raw), err)
+	}
+	file := func(suffix string) string { return filepath.Join(f.home, "runner."+suffix) }
+	await := func(suffix string) {
+		t.Helper()
+		for end := time.Now().Add(12 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			if data, err := os.ReadFile(file("error")); err == nil {
+				t.Fatal(string(data))
+			}
+			if stat, err := os.Stat(file(suffix)); err == nil && stat.Size() > 0 {
+				return
+			}
+		}
+		t.Fatalf("missing %s: %s %s", suffix, run("ls", "--include-retired"), run("deliveries"))
+	}
+	if out := run("--as", "runner", "log"); !strings.Contains(out, "lifecycle=waiting time_remaining=59m unattended=true sessions=2/3") || !strings.Contains(out, "alice (idle/waiting, emits=0") {
+		t.Fatal(out)
+	}
+	if out := run("--as", "runner", "continue"); out != "lifecycle=active\n" {
+		t.Fatal(out)
+	}
+	await("wait")
+	requireFile(t, file("wait"), "lifecycle=waiting (other_active_peers=1, unseen_traces=0)\n")
+	run("resume", "alice", "--prompt", "publish")
+	await("closed")
+	requireFile(t, file("leave"), "lifecycle=leaving (session will close when this turn ends)\n")
+	raw, err := os.ReadFile(file("log"))
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	const continuation = "[nest] lifecycle=active sessions=2/3 forks_remaining=1 time_remaining=59m unattended=true unseen_traces=0"
+	if err != nil || len(lines) != 4 || !strings.Contains(lines[0], "lifecycle=waiting sessions=2/3 forks_remaining=1 time_remaining=59m unattended=true (no human replies during execution)") ||
+		!strings.Contains(lines[0], "$NEST_INPUT_DIR (read-only: RESOURCES.md, r2.py)") || lines[1] != continuation ||
+		lines[2] != "[nest] wake: t1 (+1; author=alice; files=1: proof) lifecycle=active time_remaining=59m unattended=true | observe" || lines[3] != continuation {
+		t.Fatal(string(raw), err)
+	}
+	if out := run("events", "--group", "g", "--json"); !strings.Contains(out, `"type":"session.retired","source":"runner"`) || !strings.Contains(out, `"reason":"left"`) {
+		t.Fatal(out)
+	}
+	if out := run("group", "set", "g", "--no-unattended", "--until", time.Now().Add(time.Second).UTC().Format(time.RFC3339Nano), "--json"); !strings.Contains(out, `"stopped":false`) {
+		t.Fatal(out)
+	}
+	for end := time.Now().Add(8 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		if _, err := os.Stat(filepath.Join(f.home, "alice.closed")); err == nil {
+			if out := run("group", "show", "g", "--json"); !strings.Contains(out, `"stopped":true`) || !strings.Contains(out, `"unattended":false`) || !strings.Contains(out, `"duration_seconds":null`) {
+				t.Fatal(out)
+			}
+			return
+		}
+	}
+	t.Fatal(run("events", "--group", "g"))
 }

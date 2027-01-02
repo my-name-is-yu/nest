@@ -751,3 +751,28 @@ func TestCLICheckout(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+func TestLifecycleCLI(t *testing.T) {
+	f := prepare(t)
+	f.base = f.start("daemon").URL
+	f.peer("worker")
+	for _, flags := range [][]string{{"--until", "", "--duration", "0"}, {"--unattended", "--no-unattended"}} {
+		if out := f.fail(append([]string{"group", "set", "g"}, flags...)...); !strings.Contains(out, "cannot be combined") {
+			t.Fatal(out)
+		}
+	}
+	for _, args := range [][]string{{"--duration", "1ms"}, {"--initial-lifecycle", "leaving"}, {"--until", "invalid"}} {
+		if out := f.fail(append([]string{"group", "set", "g"}, args...)...); !strings.Contains(out, "400") {
+			t.Fatal(out)
+		}
+	}
+	if out := f.run("--as", "worker", "wait"); out != "lifecycle=waiting (other_active_peers=0, unseen_traces=0; no active peer exists to emit unseen traces)\n" {
+		t.Fatal(out)
+	}
+	if out := f.run("--as", "worker", "continue", "--json"); out != "{\"lifecycle\":\"active\",\"session_id\":\"worker\"}\n" {
+		t.Fatal(out)
+	}
+	if out := f.run("--as", "worker", "leave", "--json"); out != "{\"lifecycle\":\"leaving\",\"session_id\":\"worker\"}\n" {
+		t.Fatal(out)
+	}
+}

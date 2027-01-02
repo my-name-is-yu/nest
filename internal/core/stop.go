@@ -182,6 +182,7 @@ func (d *dispatcher) stopGroup(group, reason string, detach bool) (groupStop, er
 			return nil
 		})
 	})
+	d.schedule()
 	return out, err
 }
 func (d *dispatcher) stopAll(reason string) (any, error) {
@@ -232,7 +233,7 @@ func retirement(a Session) M {
 	return M{"session": a, "stop_results": results}
 }
 
-func (d *dispatcher) retire(id, reason string) (any, error) {
+func (d *dispatcher) retireWithSource(id, reason, source string) (any, error) {
 	reason = or(strings.TrimSpace(reason), "retired")
 	var prev, a Session
 	var stop bool
@@ -242,7 +243,14 @@ func (d *dispatcher) retire(id, reason string) (any, error) {
 		if err != nil {
 			return err
 		}
+		if d.retiring[id] {
+			return fail(409, "Session retirement in progress")
+		}
 		if prev.State == "retired" {
+			a = prev
+			return nil
+		}
+		if source == id && reason == "left" && !d.canLeave(prev) {
 			a = prev
 			return nil
 		}
@@ -264,11 +272,11 @@ func (d *dispatcher) retire(id, reason string) (any, error) {
 			patch["rex_block_id"] = nullable(prev.RexBlockID)
 		}
 		err = d.s.tx(func(t *Store) error {
-			a, err = t.update(id, patch, "human")
+			a, err = t.update(id, patch, source)
 			if err != nil {
 				return err
 			}
-			_, err = t.event("session.retired", "human", a.GroupID, M{
+			_, err = t.event("session.retired", source, a.GroupID, M{
 				"session_id": id, "reason": reason, "host": prev.Host, "environment": prev.Environment,
 				"rex_session_id": nullable(prev.RexSessionID), "rex_block_id": nullable(prev.RexBlockID),
 			})

@@ -19,16 +19,29 @@ type wakeCandidate struct {
 	last               int64
 }
 
+const eligibleTurn = `NOT g.stopped AND (g.deadline_at IS NULL OR g.deadline_at>?) AND s.transport='rex'
+ AND COALESCE((SELECT online FROM host_states WHERE name=s.host),1)
+ AND NOT EXISTS (SELECT 1 FROM deliveries WHERE target_session=s.id AND status IN ('pending','delivering'))`
+
+const continueCandidates = `SELECT s.id FROM sessions s JOIN groups g ON g.id=s.group_id
+ WHERE s.mode='managed' AND s.lifecycle='active' AND s.state='idle' AND ` + eligibleTurn + `
+ AND NOT EXISTS (
+ SELECT 1 FROM deliveries d JOIN events e ON e.seq=d.event_seq
+ WHERE d.target_session=s.id AND d.status='failed' AND e.type='workspace.continue'
+ AND d.last_error LIKE 'Delivery uncertain%' AND NOT EXISTS (
+ SELECT 1 FROM events newer WHERE newer.seq>e.seq AND newer.group_id=s.group_id
+ AND newer.type IN ('session.state_changed','session.lifecycle_changed')
+ AND json_extract(newer.payload_json,'$.session_id')=s.id))`
+
 // An uncertain submission may already have reached Rex. Only a newer
 // unseen peer trace can trigger another wake.
 const wakeCandidates = `WITH candidates AS MATERIALIZED (
  SELECT s.id,s.group_id,(SELECT max(t.id) FROM traces t WHERE ` + unseenCondition + `) AS peer_trace,
  s.read_wake_streak,s.idle_wake_streak,s.last_wake_at
  FROM sessions s JOIN groups g ON g.id=s.group_id
- WHERE NOT g.stopped AND s.transport='rex'
+ WHERE s.lifecycle='waiting' AND ` + eligibleTurn + `
  AND (s.state='idle' OR (s.state='stopped' AND s.stop_outcome='hibernated'))
- AND s.wake_cursor_trace_id < g.last_trace_id AND COALESCE((SELECT online FROM host_states WHERE name=s.host),1)
- AND NOT EXISTS (SELECT 1 FROM deliveries WHERE target_session=s.id AND status IN ('pending','delivering'))
+ AND s.wake_cursor_trace_id < g.last_trace_id
  )
  SELECT * FROM candidates c WHERE c.peer_trace IS NOT NULL AND NOT EXISTS (
  SELECT 1 FROM deliveries d JOIN events e ON e.seq=d.event_seq
@@ -45,10 +58,23 @@ func (s *Store) stageWakes(busy map[string]bool, counts map[string]int, clock ti
 	}
 	staged := map[string]int{}
 	err := s.tx(func(t *Store) error {
+		at := clock.UTC().Format(timeLayout)
+		active, err := collect(t.db, scanID, continueCandidates, at)
+		if err != nil {
+			return err
+		}
+		for _, id := range active {
+			if busy[id] {
+				continue
+			}
+			if err := t.target("workspace.continue", "system", "human", id, M{"delivery_mode": "queue"}); err != nil {
+				return err
+			}
+		}
 		candidates, err := collect(t.db, func(r scanner) (v wakeCandidate, e error) {
 			e = r.Scan(&v.id, &v.group, &v.trace, &v.reads, &v.idle, &v.last)
 			return v, e
-		}, wakeCandidates)
+		}, wakeCandidates, at)
 		if err != nil {
 			return err
 		}
@@ -114,7 +140,7 @@ func (s *Store) wakeTraces(id string) ([]wakeTrace, error) {
  WHERE s.id=? AND `+unseenCondition+" ORDER BY t.id", id)
 }
 
-func (s *Store) wakeText(prev int, rows []wakeTrace, guidance string) string {
+func (s *Store) wakeText(prev int, rows []wakeTrace, g Group, clock time.Time) string {
 	first, last := rows[0].id, rows[len(rows)-1].id
 	span := fmt.Sprintf("t%d", first)
 	if first != last {
@@ -170,8 +196,8 @@ func (s *Store) wakeText(prev int, rows []wakeTrace, guidance string) string {
 			text += "; files=unknown"
 		}
 		if len(text) < 239 {
-			text += ")"
-			if guidance != "" {
+			text += ") lifecycle=active" + g.timing(clock)
+			if guidance := g.EffectiveWakeGuidance(); guidance != "" {
 				text += " | " + guidance
 			}
 			return text

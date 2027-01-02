@@ -268,6 +268,7 @@ func TestSearchBreadthAndShowWindows(t *testing.T) {
 
 func TestWakeDeltasAndReadCooldown(t *testing.T) {
 	f := newWorkspace(t, "a", "b", "reader")
+	f.wait("reader")
 	f.state("reader", "idle")
 	e := f.entry("x", "one")
 	f.publish("a", e, f.entry("z", "delete"))
@@ -277,7 +278,7 @@ func TestWakeDeltasAndReadCooldown(t *testing.T) {
 	clock := time.Now().Truncate(time.Millisecond)
 	f.stage(clock, nil, nil)
 	batch := f.batch("reader", 1)
-	if text := f.wakeText(0, batch[0].delta, ""); text != "[nest] wake: t1..t3 (+3; authors=a,b; files=3: x, y, z)" {
+	if text := f.wakeText(0, batch[0].delta, Group{Guidance: new("")}, clock); text != "[nest] wake: t1..t3 (+3; authors=a,b; files=3: x, y, z) lifecycle=active" {
 		t.Fatal(text)
 	}
 	for i, seconds := range []int{30, 60, 120, 240, 240} {
@@ -296,6 +297,7 @@ func TestWakeDeltasAndReadCooldown(t *testing.T) {
 		if m := f.member("reader"); m.ReadWakeStreak != i+1 || m.IdleWakeStreak != 0 {
 			t.Fatal(m)
 		}
+		f.wait("reader")
 		f.emit("b", fmt.Sprint(i))
 		wait := time.Duration(seconds) * time.Second
 		if got := f.stage(clock, nil, nil); got != wait {
@@ -304,7 +306,7 @@ func TestWakeDeltasAndReadCooldown(t *testing.T) {
 		clock = clock.Add(wait)
 		f.stage(clock, nil, nil)
 		batch = f.batch("reader", 1)
-		if text := f.wakeText(i+3, batch[0].delta, ""); !strings.Contains(text, fmt.Sprintf("+1 since t%d; author=b", i+3)) || len(text) >= 240 {
+		if text := f.wakeText(i+3, batch[0].delta, Group{Guidance: new("")}, clock); !strings.Contains(text, fmt.Sprintf("+1 since t%d; author=b", i+3)) || len(text) >= 240 {
 			t.Fatal(text)
 		}
 	}
@@ -320,7 +322,7 @@ func TestPromptTracksForkAvailability(t *testing.T) {
 		{groupLimits{ForkLimit: 2, Remaining: 1}, true},
 		{groupLimits{ForkLimit: unlimited, Remaining: unlimited}, true},
 	} {
-		prompt := workspacePrompt("/tmp/nest", "local", tc.limits)
+		prompt := workspacePrompt("/tmp/nest", "local", tc.limits, nil)
 		if strings.Contains(prompt, ", fork, help.") != tc.enabled || !strings.Contains(prompt, "$NEST_WORK_DIR") || !strings.Contains(prompt, "$NEST_INPUT_DIR") || !strings.Contains(prompt, "show <ref>") {
 			t.Fatal(prompt)
 		}
@@ -336,17 +338,17 @@ func TestWakeUnionAndByteLimit(t *testing.T) {
 		tr := f.publish(id, f.entry(fmt.Sprintf("%d.py", i), "same"))
 		changes = append(changes, wakeTrace{tr.ID, id, workspace.EmptyTreeHash, tr.TreeHash})
 	}
-	if text := f.wakeText(0, changes, ""); text != "[nest] wake: t1..t6 (+6; authors=s0,s1,s2,s3,+2; files=6: 0.py, 1.py, 2.py, +3)" {
+	if text := f.wakeText(0, changes, Group{Guidance: new("")}, time.Now()); text != "[nest] wake: t1..t6 (+6; authors=s0,s1,s2,s3,+2; files=6: 0.py, 1.py, 2.py, +3) lifecycle=active" {
 		t.Fatal(text)
 	}
 	for i := range changes {
 		changes[i].author += strings.Repeat("a", 46)
 	}
-	header := f.wakeText(0, changes, "")
-	if len(header) >= 240 || strings.ContainsAny(header, "\r\n") {
+	header := f.wakeText(0, changes, Group{Guidance: new("")}, time.Now())
+	if len(strings.TrimSuffix(header, " lifecycle=active")) >= 240 || strings.ContainsAny(header, "\r\n") {
 		t.Fatal(header)
 	}
-	if text := f.wakeText(0, changes, DefaultGuidance); text != header+" | "+DefaultGuidance {
+	if text := f.wakeText(0, changes, Group{WakeGuidance: new(DefaultGuidance)}, time.Now()); text != header+" | "+DefaultGuidance {
 		t.Fatal(text)
 	}
 }
@@ -384,8 +386,8 @@ func TestWorkspacePromptPhysics(t *testing.T) {
 		"remote": "remote session",
 		"local":  "workspace process sharing host compute",
 	} {
-		got := workspacePrompt("nest", kind, groupLimits{ForkLimit: 24, Remaining: 23})
-		want := "Workspace: $NEST_INPUT_DIR (read-only), $NEST_WORK_DIR (private). Tools: nest log, search, show <ref>[:<path>], diff [A [B]], pull t<ID>, checkout [--force] <ref> [path...], emit, fork, help. Each fork starts a new peer from the clean initial workspace and runs concurrently in a separate " + resource + " (no private prompt). Idle sessions consume no turns and wake only when another peer emits an unseen trace (with no active peers, an idle session stays asleep)."
+		got := workspacePrompt("nest", kind, groupLimits{ForkLimit: 24, Remaining: 23}, nil)
+		want := "Workspace: $NEST_INPUT_DIR (read-only, empty), $NEST_WORK_DIR (private). Tools: nest log, search, show <ref>[:<path>], diff [A [B]], pull t<ID>, checkout [--force] <ref> [path...], emit, wait, continue, leave, fork, help. Each fork starts a new active peer from the clean initial workspace and runs concurrently in a separate " + resource + " (no private prompt; published traces are shared via log/show/checkout). Active sessions continue across turns; 'nest wait' pauses turns until unseen peer emits arrive (waking to active), and 'nest leave' closes this session and releases its slot."
 		if got != want {
 			t.Errorf("%s: %s", kind, got)
 		}

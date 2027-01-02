@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/my-name-is-yu/nest/internal/model"
 	"github.com/my-name-is-yu/nest/internal/workspace"
@@ -100,26 +101,28 @@ func (s *Store) stats(from, to, path string, n int) ([]string, error) {
 
 func (s *Store) logPopulation(m Session, g Group) (M, []model.Peer, error) {
 	l := g.configuredLimits()
-	var working, idle, blocked, hibernated int
+	var working, idle, blocked, hibernated, active, waiting int
 	err := s.db.QueryRow(`SELECT count(*) FILTER (WHERE `+activeSession+`),
 		count(*) FILTER (WHERE mode!='passive'),
 		count(*) FILTER (WHERE transport='rex' AND state='working'),
 		count(*) FILTER (WHERE transport='rex' AND state='idle'),
 		count(*) FILTER (WHERE transport='rex' AND state='blocked'),
-		count(*) FILTER (WHERE transport='rex' AND state='stopped' AND stop_outcome='hibernated')
-		FROM sessions WHERE group_id=?`, m.GroupID).Scan(&l.Active, &l.Registered, &working, &idle, &blocked, &hibernated)
+		count(*) FILTER (WHERE transport='rex' AND state='stopped' AND stop_outcome='hibernated'),
+		count(*) FILTER (WHERE transport='rex' AND state NOT IN ('retired','stopped') AND lifecycle='active'),
+		count(*) FILTER (WHERE transport='rex' AND state NOT IN ('retired','stopped') AND lifecycle='waiting')
+		FROM sessions WHERE group_id=?`, m.GroupID).Scan(&l.Active, &l.Registered, &working, &idle, &blocked, &hibernated, &active, &waiting)
 	if err != nil {
 		return nil, nil, err
 	}
 	population := M{
 		"active_sessions": l.Active, "session_cap": l.SessionCap, "fork_limit": l.ForkLimit, "forks_remaining": l.remaining(),
-		"working": working, "idle": idle, "blocked": blocked, "hibernated": hibernated, "other_active": l.Active - working - idle - blocked,
+		"active": active, "waiting": waiting, "working": working, "idle": idle, "blocked": blocked, "hibernated": hibernated, "other_active": l.Active - working - idle - blocked,
 	}
 	peers, err := collect(s.db, func(r scanner) (p model.Peer, err error) {
-		err = r.Scan(&p.ID, &p.State, &p.EmitSeq, &p.LatestTraceID, &p.CreatedAt, &p.AgeSeconds)
+		err = r.Scan(&p.ID, &p.State, &p.Lifecycle, &p.EmitSeq, &p.LatestTraceID, &p.CreatedAt, &p.AgeSeconds)
 		return
 	}, `SELECT id,CASE WHEN state='stopped' THEN 'hibernated' ELSE state END,
-		emit_seq,latest_trace_id,created_at,
+		lifecycle,emit_seq,latest_trace_id,created_at,
 		max(0,cast(unixepoch('subsec')-unixepoch(created_at,'subsec') AS INTEGER))
 		FROM sessions WHERE group_id=? AND id!=? AND mode!='passive'
 		AND (state NOT IN ('stopped','retired') OR (state='stopped' AND stop_outcome='hibernated'))
@@ -171,7 +174,11 @@ func (s *Store) workspaceLog(m Session, g Group, b M, population M, peers []mode
 		return nil, err
 	}
 	result := M{"group": g.ID, "session_id": m.ID, "population": population, "peers": peers,
+		"lifecycle": m.Lifecycle, "unattended": g.Unattended, "deadline_at": g.DeadlineAt,
 		"total": total, "latest_trace_id": g.LastTraceID, "traces": rows, "showing": len(rows)}
+	if g.DeadlineAt != nil {
+		result["time_remaining_seconds"] = int(g.remaining(time.Now()) / time.Second)
+	}
 	if len(rows) > 0 {
 		low := rows[len(rows)-1].ID
 		var count, first, last int

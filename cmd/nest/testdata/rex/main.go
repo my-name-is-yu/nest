@@ -129,6 +129,15 @@ func agent() {
 		return out
 	}
 	switch {
+	case id == "runner" && strings.HasPrefix(prompt, "[nest] lifecycle=active"):
+		if _, err := os.Stat(prefix + ".wait"); os.IsNotExist(err) {
+			write(prefix+".wait", string(nest("wait")))
+		} else {
+			write(prefix+".leave", string(nest("leave")))
+			if _, err := os.Stat(prefix + ".closed"); err == nil {
+				panic("closed during leave")
+			}
+		}
 	case id == "alice" && prompt == "publish":
 		write("proof", "prime 11")
 		nest("emit")

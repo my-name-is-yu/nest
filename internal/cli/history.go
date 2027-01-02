@@ -20,7 +20,7 @@ func (f Flags) group(args []string) error {
 		return errors.New("missing group command")
 	}
 	sub := args[0]
-	keys, ok := map[string]string{"set": "max-sessions max-forks default-env brief authorization guidance wake-guidance", "show": "", "stop": "detach-only", "resume": "", "seed": "input work dry-run allow-sensitive", "ls": ""}[sub]
+	keys, ok := map[string]string{"set": "max-sessions max-forks default-env brief authorization guidance wake-guidance duration until unattended no-unattended initial-lifecycle", "show": "", "stop": "detach-only", "resume": "", "seed": "input work dry-run allow-sensitive", "ls": ""}[sub]
 	if !ok {
 		return errors.New("invalid group command")
 	}
@@ -38,6 +38,17 @@ func (f Flags) group(args []string) error {
 	case "stop":
 		return f.stop(path+"/stop", opts)
 	case "set":
+		if opts["duration"] != nil && opts["until"] != nil {
+			return errors.New("--duration cannot be combined with --until")
+		}
+		if opts["no_unattended"] == true {
+			if opts["unattended"] == true {
+				return errors.New("--unattended cannot be combined with --no-unattended")
+			}
+			delete(opts, "no_unattended")
+			opts["unattended"] = false
+		}
+		rename(opts, "until", "deadline_at")
 		rename(opts, "max_sessions", "session_cap")
 		return f.send(path, opts)
 	case "seed":
@@ -198,16 +209,6 @@ func sessionCount(l object) string {
 	return text
 }
 
-func compactAge(seconds int) string {
-	if seconds < 60 {
-		return fmt.Sprintf("%ds", seconds)
-	}
-	if seconds < 3600 {
-		return fmt.Sprintf("%dm", seconds/60)
-	}
-	return fmt.Sprintf("%dh%dm", seconds/3600, seconds/60%60)
-}
-
 func peerSummary(self string, peers []model.Peer) string {
 	if len(peers) == 0 {
 		return "none (only self=" + self + ")"
@@ -218,7 +219,7 @@ func peerSummary(self string, peers []model.Peer) string {
 		if p.LatestTraceID != nil {
 			latest = ", latest=" + refName(*p.LatestTraceID)
 		}
-		items = append(items, fmt.Sprintf("%s (%s, emits=%d%s, age=%s)", p.ID, p.State, p.EmitSeq, latest, compactAge(p.AgeSeconds)))
+		items = append(items, fmt.Sprintf("%s (%s/%s, emits=%d%s, age=%s)", p.ID, p.State, p.Lifecycle, p.EmitSeq, latest, model.CompactDuration(p.AgeSeconds)))
 	}
 	if len(peers) > 12 {
 		items = append(items, fmt.Sprintf("+%d more", len(peers)-12))
@@ -245,17 +246,19 @@ func (f Flags) history(cmd string, args []string) error {
 		return f.search(opts)
 	}
 	var r struct {
-		Group         string
-		Session       string `json:"session_id"`
-		Population    object
-		Peers         []model.Peer
-		Total, Cursor int
-		Latest        int  `json:"latest_trace_id"`
-		Older         int  `json:"unseen_older"`
-		First         int  `json:"unseen_first"`
-		Last          int  `json:"unseen_last"`
-		Truncated     bool `json:"stat_truncated"`
-		Traces        []traceInfo
+		Group, Lifecycle string
+		Unattended       bool
+		Remaining        *int   `json:"time_remaining_seconds"`
+		Session          string `json:"session_id"`
+		Population       object
+		Peers            []model.Peer
+		Total, Cursor    int
+		Latest           int  `json:"latest_trace_id"`
+		Older            int  `json:"unseen_older"`
+		First            int  `json:"unseen_first"`
+		Last             int  `json:"unseen_last"`
+		Truncated        bool `json:"stat_truncated"`
+		Traces           []traceInfo
 	}
 	if err := f.api("workspace/log", f.session(opts), &r); err != nil {
 		return err
@@ -266,7 +269,14 @@ func (f Flags) history(cmd string, args []string) error {
 	}
 	n = len(r.Traces)
 	p := r.Population
-	fmt.Printf("# group=%s %s (working=%v idle=%v", r.Group, sessionCount(p), p["working"], p["idle"])
+	fmt.Printf("# group=%s lifecycle=%s", r.Group, r.Lifecycle)
+	if r.Remaining != nil {
+		fmt.Print(" time_remaining=" + model.CompactDuration(*r.Remaining))
+	}
+	if r.Unattended {
+		fmt.Print(" unattended=true")
+	}
+	fmt.Printf(" %s (working=%v idle=%v", sessionCount(p), p["working"], p["idle"])
 	for _, key := range []string{"hibernated", "blocked"} {
 		if count, _ := p[key].(float64); count > 0 {
 			fmt.Printf(" %s=%.0f", key, count)

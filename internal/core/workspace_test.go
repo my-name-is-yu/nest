@@ -332,7 +332,7 @@ func TestLogPopulationScopeAndStates(t *testing.T) {
 	}
 	f.emit("writer", "first")
 	log := f.call("log", "reader", M{"group_id": "other", "author": "absent"})
-	want := M{"active_sessions": 6, "session_cap": limit(10), "fork_limit": limit(10), "forks_remaining": limit(2), "working": 2, "idle": 1, "blocked": 1, "hibernated": 1, "other_active": 2}
+	want := M{"active": 5, "waiting": 0, "active_sessions": 6, "session_cap": limit(10), "fork_limit": limit(10), "forks_remaining": limit(2), "working": 2, "idle": 1, "blocked": 1, "hibernated": 1, "other_active": 2}
 	if !reflect.DeepEqual(log["population"], want) {
 		t.Fatal(log)
 	}

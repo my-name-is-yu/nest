@@ -29,6 +29,10 @@ type Group struct {
 	Stopped          bool    `json:"stopped"`
 	SessionCap       *int    `json:"session_cap"`
 	MaxForks         *limit  `json:"max_forks"`
+	DurationSeconds  *int    `json:"duration_seconds"`
+	DeadlineAt       *string `json:"deadline_at"`
+	Unattended       bool    `json:"unattended"`
+	InitialLifecycle string  `json:"initial_lifecycle"`
 	LastTraceID      int     `json:"last_trace_id"`
 	InputTreeHash    string  `json:"input_tree_hash"`
 	SeedWorkTreeHash string  `json:"seed_work_tree_hash"`
@@ -68,8 +72,11 @@ type apiError struct {
 
 func (e *apiError) Error() string     { return e.msg }
 func fail(code int, msg string) error { return &apiError{code, msg, nil} }
-func now() string                     { return time.Now().UTC().Format("2006-01-02T15:04:05.000Z") }
-func str(x any) string                { s, _ := x.(string); return s }
+
+const timeLayout = "2006-01-02T15:04:05.000Z"
+
+func now() string      { return time.Now().UTC().Format(timeLayout) }
+func str(x any) string { s, _ := x.(string); return s }
 func or(x, d string) string {
 	if x == "" {
 		return d
@@ -111,7 +118,7 @@ func checkSchema(db *sql.DB) (fresh bool, err error) {
 		return false, err
 	}
 	fresh = count == 0 && version == 0 && appID == 0
-	if !fresh && (count == 0 || appID != 0x4e455354 || version != 4) {
+	if !fresh && (count == 0 || appID != 0x4e455354 || version != 5) {
 		return false, errors.New("unrecognized database; use a fresh NEST_HOME")
 	}
 	return fresh, nil
@@ -250,6 +257,11 @@ func (s *Store) tx(fn func(*Store) error) error {
 
 type scanner interface{ Scan(...any) error }
 
+func scanID(r scanner) (id string, err error) {
+	err = r.Scan(&id)
+	return
+}
+
 func collect[T any](db DB, scan func(scanner) (T, error), query string, args ...any) ([]T, error) {
 	rows, err := db.Query(query, args...)
 	if err != nil {
@@ -267,10 +279,10 @@ func collect[T any](db DB, scan func(scanner) (T, error), query string, args ...
 	return out, rows.Err()
 }
 
-const groupSelect = "SELECT id,stopped,session_cap,max_forks,last_trace_id,input_tree_hash,seed_work_tree_hash,brief,authorization,guidance,wake_guidance,default_env,updated_at FROM groups"
+const groupSelect = "SELECT id,stopped,session_cap,max_forks,duration_seconds,deadline_at,unattended,initial_lifecycle,last_trace_id,input_tree_hash,seed_work_tree_hash,brief,authorization,guidance,wake_guidance,default_env,updated_at FROM groups"
 
 func scanGroup(r scanner) (g Group, e error) {
-	e = r.Scan(&g.ID, &g.Stopped, &g.SessionCap, &g.MaxForks, &g.LastTraceID, &g.InputTreeHash, &g.SeedWorkTreeHash, &g.Brief, &g.Authorization, &g.Guidance, &g.WakeGuidance, &g.DefaultEnv, &g.UpdatedAt)
+	e = r.Scan(&g.ID, &g.Stopped, &g.SessionCap, &g.MaxForks, &g.DurationSeconds, &g.DeadlineAt, &g.Unattended, &g.InitialLifecycle, &g.LastTraceID, &g.InputTreeHash, &g.SeedWorkTreeHash, &g.Brief, &g.Authorization, &g.Guidance, &g.WakeGuidance, &g.DefaultEnv, &g.UpdatedAt)
 	return
 }
 func (s *Store) group(id string) (Group, error) {
@@ -303,6 +315,9 @@ func (s *Store) setGroup(id string, b M) (Group, error) {
 	err := s.tx(func(t *Store) error {
 		g, e := t.ensure(id)
 		if e != nil {
+			return e
+		}
+		if e = t.configureLifecycle(&g, b); e != nil {
 			return e
 		}
 		patch := M{}
@@ -362,9 +377,10 @@ func (s *Store) setGroup(id string, b M) (Group, error) {
 				}
 			}
 		}
-		_, e = t.db.Exec(`UPDATE groups SET stopped=?,session_cap=?,max_forks=?,brief=?,authorization=?,
+		_, e = t.db.Exec(`UPDATE groups SET stopped=?,session_cap=?,max_forks=?,
+ duration_seconds=?,deadline_at=?,unattended=?,initial_lifecycle=?,brief=?,authorization=?,
  guidance=?,wake_guidance=?,default_env=?,input_tree_hash=?,seed_work_tree_hash=?,updated_at=? WHERE id=?`,
-			g.Stopped, g.SessionCap, g.MaxForks, g.Brief, g.Authorization,
+			g.Stopped, g.SessionCap, g.MaxForks, g.DurationSeconds, g.DeadlineAt, g.Unattended, g.InitialLifecycle, g.Brief, g.Authorization,
 			g.Guidance, g.WakeGuidance, g.DefaultEnv, g.InputTreeHash, g.SeedWorkTreeHash, now(), id)
 		return e
 	})
@@ -390,7 +406,7 @@ coalesce(rex_block_id,''),
 coalesce(cwd,''),
 coalesce(model,''),
 coalesce(description,''),
-coalesce(state,''),
+coalesce(state,''),lifecycle,
 coalesce(blocked_kind,''),
 coalesce(state_reason,''),
 coalesce(stop_outcome,''),
@@ -409,7 +425,7 @@ coalesce(updated_at,'') FROM sessions s`
 
 func scanSession(r scanner) (s Session, err error) {
 	var cmd string
-	err = r.Scan(&s.ID, &s.GroupID, &s.Host, &s.HostStatus, &s.Environment, &s.Harness, &s.Provider, &s.Mode, &s.Transport, &s.NativeID, &cmd, &s.RexSessionID, &s.RexBlockID, &s.CWD, &s.Model, &s.Description, &s.State, &s.BlockedKind, &s.StateReason, &s.StopOutcome, &s.TrustTier, &s.CreatedBy, &s.LatestTraceID, &s.SeedTraceID, &s.EmitSeq, &s.ReadSeq, &s.ReadWakeStreak, &s.IdleWakeStreak, &s.WakeCursorTraceID, &s.LastWakeAt, &s.SeedTreeHash, &s.LastActivityAt, &s.CreatedAt, &s.UpdatedAt)
+	err = r.Scan(&s.ID, &s.GroupID, &s.Host, &s.HostStatus, &s.Environment, &s.Harness, &s.Provider, &s.Mode, &s.Transport, &s.NativeID, &cmd, &s.RexSessionID, &s.RexBlockID, &s.CWD, &s.Model, &s.Description, &s.State, &s.Lifecycle, &s.BlockedKind, &s.StateReason, &s.StopOutcome, &s.TrustTier, &s.CreatedBy, &s.LatestTraceID, &s.SeedTraceID, &s.EmitSeq, &s.ReadSeq, &s.ReadWakeStreak, &s.IdleWakeStreak, &s.WakeCursorTraceID, &s.LastWakeAt, &s.SeedTreeHash, &s.LastActivityAt, &s.CreatedAt, &s.UpdatedAt)
 	if err == nil {
 		err = json.Unmarshal([]byte(cmd), &s.ResumeCommand)
 	}
@@ -478,6 +494,17 @@ func (s *Store) register(b M) (a Session, tok string, err error) {
 		if e != nil {
 			return e
 		}
+		switch v, ok := b["lifecycle"]; {
+		case ok:
+			if !validLifecycle(v) {
+				return fail(400, "Expected lifecycle active or waiting")
+			}
+			a.Lifecycle = str(v)
+		case a.Mode != "managed" || a.Transport != "rex":
+			a.Lifecycle = "waiting"
+		default:
+			a.Lifecycle = or(g.InitialLifecycle, "active")
+		}
 		if old, e := t.session(id); e == nil {
 			if old.GroupID != a.GroupID {
 				return fail(409, "Workspace group is immutable")
@@ -496,8 +523,13 @@ func (s *Store) register(b M) (a Session, tok string, err error) {
 			hash = digest(tok)
 		}
 		at := now()
-		_, e = t.db.Exec(`INSERT INTO sessions(id,group_id,host,environment,harness,provider,mode,transport,native_id,resume_command_json,rex_session_id,rex_block_id,cwd,model,description,state,blocked_kind,state_reason,trust_tier,created_by,seed_tree_hash,seed_trace_id,wake_cursor_trace_id,auth_token_hash,last_activity_at,created_at,updated_at)
- VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, g.ID, a.Host, a.Environment, a.Harness, nullable(a.Provider), a.Mode, a.Transport, nullable(a.NativeID), cmd, nullable(a.RexSessionID), nullable(a.RexBlockID), a.CWD, nullable(a.Model), a.Description, a.State, nullable(a.BlockedKind), nullable(a.StateReason), a.TrustTier, or(a.CreatedBy, "human"), or(a.SeedTreeHash, g.SeedWorkTreeHash), nullable(a.SeedTraceID), g.LastTraceID, hash, at, at, at)
+		if a.Mode != "passive" && g.DurationSeconds != nil && *g.DurationSeconds > 0 && g.DeadlineAt == nil {
+			if _, e = t.db.Exec("UPDATE groups SET deadline_at=?,updated_at=? WHERE id=?", deadlineAfter(*g.DurationSeconds), at, g.ID); e != nil {
+				return e
+			}
+		}
+		_, e = t.db.Exec(`INSERT INTO sessions(id,group_id,host,environment,harness,provider,mode,transport,native_id,resume_command_json,rex_session_id,rex_block_id,cwd,model,description,state,lifecycle,blocked_kind,state_reason,trust_tier,created_by,seed_tree_hash,seed_trace_id,wake_cursor_trace_id,auth_token_hash,last_activity_at,created_at,updated_at)
+ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, g.ID, a.Host, a.Environment, a.Harness, nullable(a.Provider), a.Mode, a.Transport, nullable(a.NativeID), cmd, nullable(a.RexSessionID), nullable(a.RexBlockID), a.CWD, nullable(a.Model), a.Description, a.State, a.Lifecycle, nullable(a.BlockedKind), nullable(a.StateReason), a.TrustTier, or(a.CreatedBy, "human"), or(a.SeedTreeHash, g.SeedWorkTreeHash), nullable(a.SeedTraceID), g.LastTraceID, hash, at, at, at)
 		if e != nil {
 			return e
 		}
